@@ -1,0 +1,345 @@
+@use "../../styles/scss/tokens" as t;
+@use "../../styles/scss/mixins" as m;
+
+// ==========================================================================
+// FINAL CTA SECTION (#start-pilot)
+// Atmospheric Hero-Gradient Stage + Frosted Readiness Snapshot Card
+// ==========================================================================
+
+.sectionRoot {
+  position: relative;
+  width: 100%;
+  background: var(--surface-page);
+  color: var(--text-primary);
+  border-top: 1px solid var(--border-subtle);
+  padding: 84px 0 88px;
+  overflow-x: clip;
+  contain: layout style;
+
+  @include m.down("md") {
+    padding: 56px 0 64px;
+  }
+}
+
+.container {
+  width: 100%;
+  max-width: t.$container-max;
+  margin: 0 auto;
+  padding: 0 t.$container-gutter-desktop;
+  min-width: 0;
+
+  @include m.down("lg") {
+    padding: 0 t.$container-gutter-tablet;
+  }
+
+  @include m.down("sm") {
+    padding: 0 16px;
+  }
+}
+
+.ctaBannerCard {
+  position: relative;
+  width: 100%;
+  border-radius: 26px;
+  padding: 58px 54px;
+  overflow: hidden;
+  background:
+    radial-gradient(
+      circle 380px at 14% 16%,
+      rgba(134, 87, 255, 0.18) 0%,
+      rgba(134, 87, 255, 0) 72%
+    ),
+    radial-gradient(
+      circle 420px at 88% 82%,
+      rgba(242, 108, 59, 0.18) 0%,
+      rgba(244, 63, 114, 0.08) 46%,
+      rgba(242, 108, 59, 0) 76%
+    ),
+    var(--surface-hero-gradient);
+  border: 1px solid var(--border-orbital-active);
+  box-shadow:
+    0 28px 64px -18px rgba(118, 58, 248, 0.18),
+    0 12px 32px -12px rgba(242, 108, 59, 0.14),
+    var(--shadow-lg);
+
+  // Luminous top gradient edge shimmer
+  &::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 6%;
+    right: 6%;
+    height: 2px;
+    background: var(--gradient-pill-accent);
+    opacity: 0.85;
+    pointer-events: none;
+  }
+
+  @include m.down("lg") {
+    padding: 44px 32px;
+    border-radius: 22px;
+  }
+
+  @include m.down("sm") {
+    padding: 34px 20px;
+    border-radius: 18px;
+  }
+}
+
+.ctaGrid {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1.32fr) minmax(0, 0.88fr);
+  gap: 44px;
+  align-items: center;
+  min-width: 0;
+
+  @include m.down("lg") {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 28px;
+  }
+}
+
+.copyCol {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.eyebrowPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--surface-glass-strong);
+  border: 1px solid var(--selected-violet-border);
+  color: var(--selected-violet-fg);
+  font-family: t.$font-mono;
+  font-size: 0.71rem;
+  font-weight: 600;
+  margin-bottom: 18px;
+  box-shadow: var(--shadow-xs);
+}
+
+.headline {
+  margin: 0;
+  font-family: t.$font-display;
+  font-size: clamp(1.9rem, 3.4vw, 2.85rem);
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.03em;
+  color: var(--text-primary);
+}
+
+.headlineGradient {
+  background: var(--gradient-brand-text);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.subtitle {
+  margin: 16px 0 0;
+  max-width: 540px;
+  font-size: 1rem;
+  line-height: 1.56;
+  color: var(--text-secondary);
+
+  @include m.down("sm") {
+    font-size: 0.92rem;
+  }
+}
+
+.ctaActionsRow {
+  margin-top: 26px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.primaryCtaBtn {
+  min-height: 48px;
+  padding: 0 22px 0 18px;
+  border-radius: 999px;
+  background: var(--gradient-cta-primary);
+  color: #ffffff;
+  border: 0;
+  font-size: 0.94rem;
+  font-weight: 600;
+  box-shadow: var(--shadow-cta);
+  gap: 10px;
+  transition:
+    transform 0.18s ease,
+    background 0.2s ease,
+    box-shadow 0.2s ease;
+
+  &:hover {
+    background: var(--gradient-cta-primary-hover);
+    color: #ffffff;
+    box-shadow: var(--shadow-cta-hover);
+    transform: translateY(-1px);
+  }
+
+  @include m.down("xs") {
+    width: 100%;
+    justify-content: center;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    transition: none;
+
+    &:hover {
+      transform: none;
+    }
+  }
+}
+
+.ctaArrowCircle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.secondaryCtaBtn {
+  min-height: 48px;
+  padding: 0 22px;
+  border-radius: 999px;
+  background: var(--surface-glass-strong);
+  border: 1px solid var(--border-default);
+  color: var(--text-primary);
+  font-size: 0.92rem;
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+
+  &:hover {
+    background: var(--surface-card);
+    border-color: var(--border-strong);
+  }
+
+  @include m.down("xs") {
+    width: 100%;
+    justify-content: center;
+  }
+}
+
+.trustChipsRow {
+  margin: 22px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+}
+
+.trustChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.trustCheckIcon {
+  color: var(--selected-violet-fg);
+  flex-shrink: 0;
+}
+
+// --------------------------------------------------------------------------
+// RIGHT COLUMN: FROSTED READINESS SNAPSHOT CARD
+// --------------------------------------------------------------------------
+.snapshotCard {
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  border-radius: 18px;
+  padding: 22px 22px 20px;
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+
+  @include m.down("sm") {
+    padding: 18px 16px;
+    border-radius: 14px;
+  }
+}
+
+.snapshotHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.snapshotTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: t.$font-display;
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.snapshotLiveBadge {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--verified-emerald-bg);
+  border: 1px solid var(--verified-emerald-border);
+  color: var(--verified-emerald-fg);
+  font-family: t.$font-mono;
+  font-size: 0.68rem;
+  font-weight: 600;
+}
+
+.snapshotRows {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.snapshotRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.snapshotKey {
+  font-size: 0.8rem;
+  color: var(--text-tertiary);
+}
+
+.snapshotVal {
+  font-family: t.$font-mono;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.snapshotFooterBar {
+  height: 4px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--gradient-cta-primary);
+  opacity: 0.88;
+}

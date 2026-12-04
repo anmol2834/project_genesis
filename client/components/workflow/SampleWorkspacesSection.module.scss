@@ -1,0 +1,874 @@
+@use "../../styles/scss/tokens" as t;
+@use "../../styles/scss/mixins" as m;
+
+// ==========================================================================
+// SECTION 1 (NEW BELOW WALKTHROUGH): SAME QUESTION. DIFFERENT COMPANY ANSWERS.
+// Open-Folder Two-Page Desktop Composition + Stacked Sequence on Mobile
+// ==========================================================================
+
+.sectionRoot {
+  position: relative;
+  width: 100%;
+  background: var(--surface-page);
+  color: var(--text-primary);
+  border-top: 1px solid var(--border-subtle);
+  padding: 84px 0 92px;
+  overflow-x: clip;
+  contain: layout style;
+
+  @include m.down("md") {
+    padding: 58px 0 68px;
+  }
+}
+
+.container {
+  width: 100%;
+  max-width: t.$container-max;
+  margin: 0 auto;
+  padding: 0 t.$container-gutter-desktop;
+  min-width: 0;
+
+  @include m.down("lg") {
+    padding: 0 t.$container-gutter-tablet;
+  }
+
+  @include m.down("sm") {
+    padding: 0 16px;
+  }
+}
+
+.monoInline {
+  font-family: t.$font-mono;
+  font-variant-numeric: tabular-nums;
+}
+
+// --------------------------------------------------------------------------
+// HEADER + PUBLIC DEMO LABEL ("Sample workspaces")
+// --------------------------------------------------------------------------
+.sectionHeader {
+  max-width: 720px;
+  margin-bottom: 30px;
+
+  @include m.down("md") {
+    margin-bottom: 22px;
+  }
+}
+
+.headerTopRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.demoLabelPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  background: var(--selected-violet-bg);
+  border: 1px solid var(--selected-violet-border);
+  color: var(--selected-violet-fg);
+  font-family: t.$font-mono;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.sectionTitle {
+  margin: 0;
+  font-family: t.$font-display;
+  font-size: clamp(1.75rem, 2.75vw, 2.35rem);
+  font-weight: 500;
+  line-height: 1.12;
+  letter-spacing: -0.03em;
+  color: var(--text-primary);
+}
+
+.sectionSubtitle {
+  margin: 10px 0 0;
+  font-size: 0.98rem;
+  line-height: 1.54;
+  color: var(--text-secondary);
+}
+
+// --------------------------------------------------------------------------
+// FOLDER TABS ALONG TOP OF OPEN-FOLDER COMPOSITION
+// --------------------------------------------------------------------------
+.folderComposition {
+  width: 100%;
+  min-width: 0;
+}
+
+.folderTabsRow {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding: 0 12px;
+
+  @include m.down("md") {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    padding: 0;
+    margin-bottom: 14px;
+  }
+}
+
+.folderTabBtn {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 3px;
+  min-height: 58px;
+  padding: 12px 16px;
+  border-radius: 14px 14px 0 0;
+  border: 1px solid var(--border-subtle);
+  border-bottom-color: var(--border-default);
+  background: var(--surface-sheet-muted);
+  color: var(--text-secondary);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 0.2s ease,
+    border-color 0.2s ease,
+    color 0.2s ease;
+
+  &:hover {
+    background: var(--surface-card);
+    border-color: var(--border-default);
+    color: var(--text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+    z-index: 4;
+  }
+
+  @include m.down("md") {
+    border-radius: 12px;
+    border-bottom-color: var(--border-subtle);
+    min-height: 52px;
+    padding: 10px 14px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    transition: none;
+  }
+}
+
+.folderTabBtnActive {
+  z-index: 3;
+  background: var(--surface-card);
+  border-color: var(--border-default);
+  border-bottom-color: var(--surface-card);
+  color: var(--text-primary);
+  box-shadow: 0 -6px 18px -10px rgba(17, 17, 22, 0.08);
+
+  &::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 14px;
+    right: 14px;
+    height: 2.5px;
+    border-radius: 999px;
+    background: var(--gradient-pill-accent);
+  }
+
+  &:hover {
+    border-bottom-color: var(--surface-card);
+  }
+
+  @include m.down("md") {
+    border-color: var(--selected-violet-border);
+    background: var(--selected-violet-bg);
+    box-shadow: var(--shadow-xs);
+
+    &::before {
+      display: none;
+    }
+
+    &:hover {
+      border-bottom-color: var(--selected-violet-border);
+    }
+  }
+}
+
+.tabTitleLine {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  flex-wrap: wrap;
+}
+
+.tabCompanyName {
+  font-family: t.$font-display;
+  font-size: 0.94rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.tabBusinessType {
+  font-size: 0.74rem;
+  color: var(--text-tertiary);
+}
+
+.tabSourceFile {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: t.$font-mono;
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+// --------------------------------------------------------------------------
+// WIDE OPEN FOLDER BODY (LEFT DOCUMENT PAGE + RIGHT CHAT PAGE)
+// --------------------------------------------------------------------------
+.openFolderBody {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  border-radius: 16px;
+  box-shadow: var(--shadow-md);
+  overflow: hidden;
+  min-width: 0;
+
+  // Subtle central vertical spine crease on desktop
+  &::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 54%;
+    width: 1px;
+    background: linear-gradient(
+      180deg,
+      var(--border-subtle) 0%,
+      var(--border-strong) 50%,
+      var(--border-subtle) 100%
+    );
+    pointer-events: none;
+
+    @include m.down("md") {
+      display: none;
+    }
+  }
+
+  @include m.down("md") {
+    grid-template-columns: minmax(0, 1fr);
+    border-radius: 14px;
+  }
+}
+
+// --------------------------------------------------------------------------
+// LEFT FOLDER PAGE: DISTINCT SOURCE ARTIFACT (DESKTOP / TABLET)
+// --------------------------------------------------------------------------
+.leftDocumentPage {
+  padding: 24px 26px;
+  background: var(--surface-sheet-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+
+  @include m.down("lg") {
+    padding: 20px 18px;
+  }
+
+  // Mobile order puts selector first, then question + answer with inline excerpts
+  @include m.down("md") {
+    display: none;
+  }
+}
+
+.docFrameHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.docTitleGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.docFileName {
+  font-family: t.$font-mono;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.docFormatPill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+  font-family: t.$font-mono;
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+// Format 1: Signed-off Brief (PDF Sheet)
+.briefSheetCard {
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  border-radius: 12px;
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  box-shadow: var(--shadow-xs);
+  flex: 1 1 auto;
+}
+
+.briefDocTitle {
+  margin: 0;
+  font-family: t.$font-display;
+  font-size: 0.96rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.briefParagraph {
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  font-size: 0.88rem;
+  line-height: 1.56;
+  color: var(--text-secondary);
+  transition:
+    background-color 0.18s ease,
+    border-color 0.18s ease;
+}
+
+.briefParagraphActive {
+  background: var(--surface-sheet-muted);
+  border-color: var(--evidence-border);
+  color: var(--text-primary);
+}
+
+.briefClauseNum {
+  font-family: t.$font-mono;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-tertiary);
+  margin-right: 6px;
+}
+
+.briefSignOffBar {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border-default);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.signedBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: t.$font-mono;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--verified-emerald-fg);
+}
+
+.signOffMeta {
+  font-family: t.$font-mono;
+  font-size: 0.71rem;
+  color: var(--text-tertiary);
+}
+
+// Format 2: Visible Spreadsheet Grid (XLSX)
+.sheetFrameCard {
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  border-radius: 12px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  box-shadow: var(--shadow-xs);
+  flex: 1 1 auto;
+}
+
+.sheetTableWrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.sheetTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.82rem;
+  text-align: left;
+
+  th,
+  td {
+    border: 1px solid var(--border-subtle);
+    padding: 10px 10px;
+    vertical-align: top;
+  }
+
+  thead th {
+    background: var(--surface-sheet-header);
+    font-family: t.$font-mono;
+    font-size: 0.71rem;
+    font-weight: 600;
+    color: var(--text-tertiary);
+  }
+}
+
+.sheetColLetterRow th {
+  text-align: center;
+  padding: 5px 8px;
+  font-size: 0.68rem;
+  color: var(--text-muted);
+}
+
+.rowIdxCell {
+  width: 34px;
+  text-align: center;
+  background: var(--surface-sheet-header);
+  font-family: t.$font-mono;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-tertiary);
+}
+
+.sheetCodeCell {
+  font-family: t.$font-mono;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.sheetValueCell {
+  color: var(--text-primary);
+  line-height: 1.44;
+  transition:
+    background-color 0.18s ease,
+    box-shadow 0.18s ease;
+}
+
+.sheetValueCellActive {
+  background: var(--evidence-bg);
+  color: var(--evidence-fg);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 2px var(--evidence-accent);
+}
+
+.sheetRuleCell {
+  color: var(--text-secondary);
+  line-height: 1.44;
+}
+
+.sheetTabFooter {
+  margin-top: auto;
+  padding: 8px 12px;
+  background: var(--surface-sheet-header);
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sheetTabChip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 6px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  font-family: t.$font-mono;
+  font-size: 0.71rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+// Format 3: Labeled Intake Form (PDF)
+.intakeFormCard {
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  border-radius: 12px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: var(--shadow-xs);
+  flex: 1 1 auto;
+}
+
+.formTopCodeRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.formCodeTag {
+  font-family: t.$font-mono;
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-tertiary);
+}
+
+.formHeading {
+  margin: 0;
+  font-family: t.$font-display;
+  font-size: 0.94rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.formFieldsStack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.formFieldBox {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-sheet-muted);
+  transition:
+    border-color 0.18s ease,
+    background-color 0.18s ease,
+    box-shadow 0.18s ease;
+}
+
+.formFieldBoxActive {
+  border-color: var(--evidence-accent);
+  background: var(--surface-card);
+  box-shadow: 0 0 0 2px var(--evidence-bg);
+}
+
+.formFieldCaption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: t.$font-mono;
+  font-size: 0.69rem;
+  font-weight: 600;
+  color: var(--text-tertiary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.formFieldText {
+  margin: 0;
+  font-size: 0.85rem;
+  line-height: 1.46;
+  color: var(--text-primary);
+}
+
+.formModesRow {
+  margin-top: auto;
+  padding-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.formModeOption {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+// Inline highlight span reused inside brief / form / mobile excerpt
+.evidenceMark {
+  display: inline;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--evidence-bg);
+  color: var(--evidence-fg);
+  border-bottom: 1.5px solid var(--evidence-accent);
+  font-weight: 600;
+}
+
+// --------------------------------------------------------------------------
+// RIGHT FOLDER PAGE: FIXED QUESTION + 3-ITEM SELECTABLE ANSWER
+// --------------------------------------------------------------------------
+.rightChatPage {
+  padding: 24px 26px;
+  background: var(--surface-card);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+
+  @include m.down("lg") {
+    padding: 20px 18px;
+  }
+
+  @include m.down("md") {
+    padding: 18px 16px;
+    gap: 16px;
+  }
+}
+
+.chatHeaderRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.chatBrand {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: t.$font-display;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.isolatedBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--surface-sheet-muted);
+  border: 1px solid var(--border-subtle);
+  font-family: t.$font-mono;
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.fixedQuestionBox {
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--surface-sheet-muted);
+  border: 1px solid var(--border-subtle);
+}
+
+.questionMeta {
+  display: block;
+  font-family: t.$font-mono;
+  font-size: 0.69rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-tertiary);
+  margin-bottom: 5px;
+}
+
+.fixedQuestionText {
+  margin: 0;
+  font-family: t.$font-display;
+  font-size: 1.06rem;
+  font-weight: 500;
+  line-height: 1.38;
+  color: var(--text-primary);
+}
+
+.answerBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.answerLabelRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.answerEyebrow {
+  font-family: t.$font-mono;
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--selected-violet-fg);
+}
+
+.sourceRefHint {
+  font-family: t.$font-mono;
+  font-size: 0.71rem;
+  color: var(--text-tertiary);
+}
+
+.answerProseSummary {
+  margin: 0;
+  font-size: 0.96rem;
+  line-height: 1.54;
+  color: var(--text-primary);
+}
+
+.answerItemsStack {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.answerItemGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.answerItemBtn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 48px;
+  padding: 11px 14px;
+  border-radius: 11px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-sheet-muted);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.18s ease,
+    background-color 0.18s ease,
+    box-shadow 0.18s ease;
+
+  &:hover {
+    border-color: var(--border-strong);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    transition: none;
+  }
+}
+
+.answerItemBtnActive {
+  border-color: var(--evidence-border);
+  background: var(--evidence-bg);
+  color: var(--evidence-fg);
+  box-shadow: var(--shadow-xs);
+
+  .answerItemIndex {
+    background: var(--evidence-accent);
+    color: #ffffff;
+    border-color: transparent;
+  }
+
+  .answerItemLabel {
+    color: var(--evidence-fg);
+  }
+
+  .answerItemRef {
+    color: var(--evidence-fg);
+  }
+}
+
+.answerItemLeft {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.answerItemIndex {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  font-family: t.$font-mono;
+  font-size: 0.72rem;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.answerItemLabel {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.answerItemRef {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: t.$font-mono;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+// Mobile Inline Source Excerpt beneath the tapped Answer Item
+.mobileInlineExcerpt {
+  display: none;
+
+  @include m.down("md") {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 12px 13px;
+    border-radius: 10px;
+    background: var(--surface-card);
+    border: 1px solid var(--evidence-border);
+    box-shadow: var(--shadow-xs);
+  }
+}
+
+.mobileExcerptTitle {
+  font-family: t.$font-mono;
+  font-size: 0.71rem;
+  font-weight: 600;
+  color: var(--evidence-fg);
+}
+
+.mobileExcerptBody {
+  margin: 0;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  color: var(--text-primary);
+}

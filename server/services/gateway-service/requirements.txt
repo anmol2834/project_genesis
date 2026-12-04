@@ -1,1 +1,0 @@
-# Gateway service — all deps covered by project-genesis-base

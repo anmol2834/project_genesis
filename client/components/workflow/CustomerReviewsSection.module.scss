@@ -1,0 +1,297 @@
+@use "../../styles/scss/tokens" as t;
+@use "../../styles/scss/mixins" as m;
+
+// ==========================================================================
+// CLIENT STORIES SECTION (#reviews)
+// Reference Match: Section Title Left + <- Dots -> Controls Right,
+// Speech Bubble Card with Bottom Pointer + Circular Portrait + Centered Name
+// ==========================================================================
+
+@keyframes cardReveal {
+  from {
+    opacity: 0.25;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.sectionRoot {
+  position: relative;
+  width: 100%;
+  background: var(--surface-page);
+  color: var(--text-primary);
+  border-top: 1px solid var(--border-subtle);
+  padding: 84px 0 92px;
+  overflow-x: clip;
+  contain: layout style;
+
+  @include m.down("md") {
+    padding: 58px 0 68px;
+  }
+}
+
+.container {
+  width: 100%;
+  max-width: t.$container-max;
+  margin: 0 auto;
+  padding: 0 t.$container-gutter-desktop;
+  min-width: 0;
+
+  @include m.down("lg") {
+    padding: 0 t.$container-gutter-tablet;
+  }
+
+  @include m.down("sm") {
+    padding: 0 16px;
+  }
+}
+
+// --------------------------------------------------------------------------
+// HEADER ROW: TITLE LEFT + <- DOTS -> CONTROLS RIGHT
+// --------------------------------------------------------------------------
+.headerRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  flex-wrap: wrap;
+  margin-bottom: 34px;
+
+  @include m.down("sm") {
+    margin-bottom: 24px;
+    gap: 14px;
+  }
+}
+
+.sectionTitle {
+  margin: 0;
+  font-family: t.$font-display;
+  font-size: clamp(1.65rem, 2.5vw, 2.15rem);
+  font-weight: 600;
+  line-height: 1.16;
+  letter-spacing: -0.025em;
+  color: var(--text-primary);
+}
+
+.carouselControls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.navArrowBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+  transition:
+    background-color 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease;
+
+  &:hover {
+    background: var(--surface-sheet-muted);
+    border-color: var(--border-subtle);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    transition: none;
+  }
+}
+
+.dotsRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 2px;
+}
+
+.dotBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+
+  &:hover .dotCircle {
+    transform: scale(1.15);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    &:hover .dotCircle {
+      transform: none;
+    }
+  }
+}
+
+.dotCircle {
+  display: block;
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  border: 1.5px solid var(--text-primary);
+  background: transparent;
+  transition:
+    background-color 0.18s ease,
+    transform 0.18s ease;
+
+  @media (prefers-reduced-motion: reduce) {
+    transition: none;
+  }
+}
+
+.dotCircleActive {
+  background: var(--text-primary);
+}
+
+// --------------------------------------------------------------------------
+// 3-COLUMN SPEECH BUBBLE GRID (DESKTOP 3 | TABLET 2 | MOBILE 1)
+// --------------------------------------------------------------------------
+.storiesGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 26px;
+  align-items: start;
+  min-width: 0;
+
+  @include m.down("lg") {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 22px;
+  }
+
+  @include m.down("sm") {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+  }
+}
+
+.storyCard {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+  animation: cardReveal 0.24s ease-out both;
+
+  // Hide 3rd card on Tablet (2-up), hide 2nd & 3rd on Mobile (1-up) so controls match viewport clean
+  @include m.down("lg") {
+    &:nth-child(3) {
+      display: none;
+    }
+  }
+
+  @include m.down("sm") {
+    &:nth-child(2) {
+      display: none;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+  }
+}
+
+// Speech Bubble Container with Crisp Bottom Center Pointer
+.speechBubble {
+  position: relative;
+  width: 100%;
+  min-height: 174px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 24px;
+  border-radius: 12px;
+  background: var(--surface-sheet-muted);
+  border: 1px solid var(--border-default);
+  text-align: center;
+  box-shadow: var(--shadow-xs);
+
+  @include m.down("sm") {
+    min-height: 152px;
+    padding: 24px 20px;
+  }
+}
+
+.bubblePointer {
+  position: absolute;
+  left: 50%;
+  bottom: -7px;
+  width: 13px;
+  height: 13px;
+  transform: translateX(-50%) rotate(45deg);
+  background: var(--surface-sheet-muted);
+  border-right: 1px solid var(--border-default);
+  border-bottom: 1px solid var(--border-default);
+  pointer-events: none;
+}
+
+.quoteText {
+  margin: 0;
+  font-family: t.$font-sans;
+  font-size: 0.92rem;
+  line-height: 1.56;
+  color: var(--text-secondary);
+}
+
+// Circular Indian Portrait Avatar Directly Below Speech Tip
+.avatarWrapper {
+  position: relative;
+  margin-top: 24px;
+  width: 70px;
+  height: 70px;
+  border-radius: 9999px;
+  overflow: hidden;
+  border: 2px solid var(--surface-card);
+  box-shadow: var(--shadow-sm);
+  background: var(--surface-sheet-muted);
+  flex-shrink: 0;
+}
+
+.avatarImage {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 20%;
+  display: block;
+}
+
+.authorName {
+  margin: 14px 0 0;
+  font-family: t.$font-display;
+  font-size: 0.96rem;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--text-primary);
+  text-align: center;
+}
+
+.authorRole {
+  margin: 3px 0 0;
+  font-size: 0.78rem;
+  line-height: 1.3;
+  color: var(--text-tertiary);
+  text-align: center;
+}

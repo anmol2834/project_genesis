@@ -1,0 +1,241 @@
+@use "../../styles/scss/tokens" as t;
+@use "../../styles/scss/mixins" as m;
+
+// ==========================================================================
+// SITE FOOTER
+// Clean Enterprise Navigation + Complete SEO & Legal Routes
+// Responsive Across Desktop (5-Col), Tablet (Brand + 2x2), Phone (Clean Stack)
+// ==========================================================================
+
+.footerRoot {
+  position: relative;
+  width: 100%;
+  background: var(--surface-sheet-muted);
+  color: var(--text-primary);
+  border-top: 1px solid var(--border-default);
+  padding: 68px 0 36px;
+  overflow-x: clip;
+  contain: layout style;
+
+  @include m.down("md") {
+    padding: 52px 0 32px;
+  }
+}
+
+.container {
+  width: 100%;
+  max-width: t.$container-max;
+  margin: 0 auto;
+  padding: 0 t.$container-gutter-desktop;
+  min-width: 0;
+
+  @include m.down("lg") {
+    padding: 0 t.$container-gutter-tablet;
+  }
+
+  @include m.down("sm") {
+    padding: 0 16px;
+  }
+}
+
+// --------------------------------------------------------------------------
+// TOP MULTI-COLUMN FOOTER GRID
+// --------------------------------------------------------------------------
+.footerMainGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) repeat(4, minmax(0, 1fr));
+  gap: 36px 28px;
+  padding-bottom: 48px;
+  border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
+
+  @include m.down("lg") {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 32px 24px;
+    padding-bottom: 36px;
+  }
+
+  @include m.down("xs") {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 28px;
+  }
+}
+
+// Brand Identity Column
+.brandColumn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 14px;
+  min-width: 0;
+
+  @include m.down("lg") {
+    grid-column: 1 / -1;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+}
+
+.brandLockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  text-decoration: none;
+  color: var(--text-primary);
+
+  &:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 4px;
+    border-radius: 10px;
+  }
+}
+
+.brandSquircle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
+  background: #ffffff;
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-sm);
+  flex-shrink: 0;
+}
+
+.brandTitleWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.brandWordmark {
+  font-family: t.$font-display;
+  font-size: 1.05rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.brandSubmark {
+  font-family: t.$font-mono;
+  font-size: 0.68rem;
+  color: var(--text-tertiary);
+}
+
+.brandSummary {
+  margin: 0;
+  max-width: 310px;
+  font-size: 0.86rem;
+  line-height: 1.56;
+  color: var(--text-secondary);
+}
+
+.compliancePill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  font-family: t.$font-mono;
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+// Link Columns
+.navColumn {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.navColTitle {
+  margin: 0;
+  font-family: t.$font-display;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+
+.navLinksList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.footerLink {
+  display: inline-block;
+  padding: 2px 0;
+  font-size: 0.84rem;
+  line-height: 1.44;
+  color: var(--text-secondary);
+  text-decoration: none;
+  transition: color 0.16s ease;
+
+  &:hover {
+    color: var(--text-primary);
+    text-decoration: underline;
+    text-underline-offset: 4px;
+    text-decoration-color: var(--selected-violet-accent);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 3px;
+    border-radius: 4px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    transition: none;
+  }
+}
+
+// --------------------------------------------------------------------------
+// BOTTOM COPYRIGHT, SEO SITEMAP & QUICK LEGAL STRIP
+// --------------------------------------------------------------------------
+.footerBottomBar {
+  padding-top: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.copyrightText {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--text-tertiary);
+}
+
+.bottomLinksRow {
+  display: flex;
+  align-items: center;
+  gap: 10px 18px;
+  flex-wrap: wrap;
+}
+
+.bottomMicroLink {
+  font-size: 0.8rem;
+  color: var(--text-tertiary);
+  text-decoration: none;
+  transition: color 0.16s ease;
+
+  &:hover {
+    color: var(--text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 3px;
+    border-radius: 4px;
+  }
+}

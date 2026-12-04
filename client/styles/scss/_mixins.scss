@@ -1,0 +1,72 @@
+@use "sass:map";
+@use "./tokens" as t;
+
+// ==========================================================================
+// PURE SCSS MIXINS — RESPONSIVE, GLASSMORPHISM, ELEVATION & TYPOGRAPHY
+// ==========================================================================
+
+@mixin down($bp) {
+  $width: map.get(t.$breakpoints, $bp);
+  @if $width == null {
+    @error "Unknown breakpoint `#{$bp}`.";
+  }
+  @media (max-width: $width) {
+    @content;
+  }
+}
+
+@mixin up($bp) {
+  $width: map.get(t.$breakpoints, $bp);
+  @if $width == null {
+    @error "Unknown breakpoint `#{$bp}`.";
+  }
+  @media (min-width: $width) {
+    @content;
+  }
+}
+
+@mixin gradient-text($gradient) {
+  background: $gradient;
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+@mixin glass-surface($bg, $blur: 14px, $border: var(--border-control)) {
+  background: $bg;
+  border: 1px solid $border;
+
+  @media (min-width: 769px) and (hover: hover) and (pointer: fine) {
+    backdrop-filter: blur($blur);
+    -webkit-backdrop-filter: blur($blur);
+  }
+}
+
+@mixin flex-center {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+@mixin interactive-lift($lift: -2px) {
+  transition:
+    transform 0.28s t.$ease-spring,
+    box-shadow 0.28s t.$ease-spring,
+    background-color 0.24s ease,
+    border-color 0.24s ease,
+    color 0.24s ease;
+
+  &:hover {
+    transform: translateY($lift);
+  }
+
+  &:active {
+    transform: translateY(0) scale(0.985);
+  }
+}
+
+@mixin gpu-layer {
+  will-change: transform;
+  transform: translateZ(0);
+}

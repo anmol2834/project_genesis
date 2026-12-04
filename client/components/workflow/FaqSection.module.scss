@@ -1,0 +1,693 @@
+@use "../../styles/scss/tokens" as t;
+@use "../../styles/scss/mixins" as m;
+
+// ==========================================================================
+// SECTION 2 (NEW BELOW WALKTHROUGH): WHAT HAPPENS WHEN THE DETAILS GET TRICKY?
+// #faq Anchor — Editorial Question List Left + Evidence Preview Right (Desktop)
+// Native Inline Expansion Beneath Selected Question on Mobile (< 768px)
+// Zero Autoplay, Zero Typewriter Effects
+// ==========================================================================
+
+.sectionRoot {
+  position: relative;
+  width: 100%;
+  background: var(--surface-page);
+  color: var(--text-primary);
+  border-top: 1px solid var(--border-subtle);
+  padding: 84px 0 96px;
+  overflow-x: clip;
+  contain: layout style;
+
+  @include m.down("md") {
+    padding: 58px 0 72px;
+  }
+}
+
+.container {
+  width: 100%;
+  max-width: t.$container-max;
+  margin: 0 auto;
+  padding: 0 t.$container-gutter-desktop;
+  min-width: 0;
+
+  @include m.down("lg") {
+    padding: 0 t.$container-gutter-tablet;
+  }
+
+  @include m.down("sm") {
+    padding: 0 16px;
+  }
+}
+
+.monoInline {
+  font-family: t.$font-mono;
+  font-variant-numeric: tabular-nums;
+}
+
+.sectionHeader {
+  max-width: 680px;
+  margin-bottom: 36px;
+
+  @include m.down("md") {
+    margin-bottom: 24px;
+  }
+}
+
+.sectionTitle {
+  margin: 0;
+  font-family: t.$font-display;
+  font-size: clamp(1.75rem, 2.75vw, 2.35rem);
+  font-weight: 500;
+  line-height: 1.12;
+  letter-spacing: -0.03em;
+  color: var(--text-primary);
+}
+
+.sectionSubtitle {
+  margin: 10px 0 0;
+  font-size: 0.98rem;
+  line-height: 1.54;
+  color: var(--text-secondary);
+}
+
+// --------------------------------------------------------------------------
+// TWO-COLUMN EDITORIAL SPLIT (LIST LEFT + EVIDENCE PREVIEW RIGHT)
+// --------------------------------------------------------------------------
+.faqEditorialGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.88fr) minmax(0, 1.12fr);
+  gap: 36px;
+  align-items: start;
+  min-width: 0;
+
+  @include m.down("lg") {
+    gap: 24px;
+    grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+  }
+
+  @include m.down("md") {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+}
+
+.questionListColumn {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.questionRowWrap {
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+}
+
+.questionRowBtn {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+  min-height: 68px;
+  padding: 18px 14px 18px 18px;
+  background: transparent;
+  border: 0;
+  color: var(--text-secondary);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    color 0.18s ease,
+    background-color 0.18s ease;
+
+  &::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 16px;
+    bottom: 16px;
+    width: 3px;
+    border-radius: 999px;
+    background: transparent;
+    transition: background-color 0.18s ease;
+  }
+
+  &:hover {
+    color: var(--text-primary);
+    background: var(--surface-sheet-muted);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: -2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    transition: none;
+
+    &::before {
+      transition: none;
+    }
+  }
+}
+
+.questionRowBtnActive {
+  color: var(--text-primary);
+  background: var(--surface-sheet-muted);
+
+  &::before {
+    background: var(--selected-violet-accent);
+  }
+
+  .questionRowTitle {
+    color: var(--text-primary);
+  }
+
+  .questionRowArrow {
+    color: var(--selected-violet-fg);
+    transform: translateX(2px);
+
+    @include m.down("md") {
+      transform: rotate(90deg);
+    }
+  }
+}
+
+.questionTextCol {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.questionTag {
+  font-family: t.$font-mono;
+  font-size: 0.69rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-tertiary);
+}
+
+.questionRowTitle {
+  font-family: t.$font-display;
+  font-size: 1.04rem;
+  font-weight: 500;
+  line-height: 1.32;
+  letter-spacing: -0.015em;
+  color: var(--text-secondary);
+}
+
+.questionRowArrow {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition:
+    transform 0.18s ease,
+    color 0.18s ease;
+
+  @media (prefers-reduced-motion: reduce) {
+    transition: none;
+  }
+}
+
+// Mobile inline expansion directly below active question
+.mobileInlinePanel {
+  display: none;
+
+  @include m.down("md") {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 4px 14px 20px 18px;
+    background: var(--surface-sheet-muted);
+  }
+}
+
+// Desktop large Evidence Preview column on the right
+.desktopPreviewColumn {
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  border-radius: 16px;
+  box-shadow: var(--shadow-md);
+  padding: 26px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+
+  @include m.down("lg") {
+    padding: 22px;
+  }
+
+  @include m.down("md") {
+    display: none;
+  }
+}
+
+.previewHeader {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.previewQuestionTitle {
+  margin: 0;
+  font-family: t.$font-display;
+  font-size: 1.18rem;
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.directAnswerText {
+  margin: 0;
+  font-size: 0.94rem;
+  line-height: 1.56;
+  color: var(--text-secondary);
+}
+
+// --------------------------------------------------------------------------
+// SHARED EVIDENCE VISUAL CARDS (INSIDE DESKTOP PANEL & MOBILE ACCORDION)
+// --------------------------------------------------------------------------
+.evidenceVisualBox {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+// 1. Price Conflict Comparison
+.priceCompareGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+
+  @include m.down("sm") {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.agreementCardActive {
+  padding: 15px 16px;
+  border-radius: 12px;
+  background: var(--surface-card);
+  border: 1.5px solid var(--evidence-border);
+  box-shadow: var(--shadow-xs);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.historyOfferCard {
+  padding: 15px 16px;
+  border-radius: 12px;
+  background: var(--surface-sheet-muted);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+
+  @include m.down("md") {
+    background: var(--surface-card);
+  }
+}
+
+.recordStatusApplied {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--verified-emerald-bg);
+  border: 1px solid var(--verified-emerald-border);
+  color: var(--verified-emerald-fg);
+  font-family: t.$font-mono;
+  font-size: 0.68rem;
+  font-weight: 600;
+}
+
+.recordStatusHistory {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--surface-page);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-tertiary);
+  font-family: t.$font-mono;
+  font-size: 0.68rem;
+  font-weight: 600;
+}
+
+.recordTitle {
+  margin: 0;
+  font-family: t.$font-display;
+  font-size: 0.94rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.effectiveDateLine {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.effectiveDateUnderline {
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--evidence-accent);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.eligibleRateHighlight {
+  display: inline-block;
+  align-self: flex-start;
+  padding: 5px 10px;
+  border-radius: 7px;
+  background: var(--evidence-bg);
+  color: var(--evidence-fg);
+  border-bottom: 2px solid var(--evidence-accent);
+  font-family: t.$font-mono;
+  font-size: 0.92rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.historicalRateQuiet {
+  font-family: t.$font-mono;
+  font-size: 0.88rem;
+  font-weight: 500;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.recordSubNote {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.44;
+  color: var(--text-tertiary);
+}
+
+// 2. Partial Request + Targeted Missing-Field Prompt
+.partialRequestCard {
+  border-radius: 12px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  overflow: hidden;
+}
+
+.partialHeader {
+  padding: 10px 14px;
+  background: var(--surface-sheet-header);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.partialTitle {
+  font-family: t.$font-mono;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.partialStateBadge {
+  font-family: t.$font-mono;
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--decision-amber-bg);
+  border: 1px solid var(--decision-amber-border);
+  color: var(--decision-amber-fg);
+}
+
+.partialRows {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.knownFieldRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--surface-sheet-muted);
+  font-size: 0.84rem;
+  flex-wrap: wrap;
+}
+
+.knownFieldLabel {
+  color: var(--text-tertiary);
+  font-weight: 500;
+}
+
+.knownFieldValue {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.knownCheckIcon {
+  color: var(--verified-emerald-fg);
+}
+
+.missingFieldPair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  align-items: stretch;
+
+  @include m.down("sm") {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.missingFieldBox {
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--decision-amber-bg);
+  border: 1px dashed var(--decision-amber-border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.missingFieldLabel {
+  font-family: t.$font-mono;
+  font-size: 0.69rem;
+  font-weight: 600;
+  color: var(--decision-amber-fg);
+  text-transform: uppercase;
+}
+
+.missingFieldVal {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--decision-amber-fg);
+}
+
+.targetedChatPrompt {
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--selected-violet-bg);
+  border: 1px solid var(--selected-violet-border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.chatPromptSender {
+  font-family: t.$font-mono;
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: var(--selected-violet-fg);
+  text-transform: uppercase;
+}
+
+.chatPromptQuestion {
+  margin: 0;
+  font-size: 0.86rem;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+// 3. Selectable Source Citation Excerpt
+.citationProofCard {
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.citationAnswerLine {
+  margin: 0;
+  font-size: 0.94rem;
+  line-height: 1.5;
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.citationToggleBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  align-self: flex-start;
+  min-height: 44px;
+  padding: 8px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--evidence-border);
+  background: var(--evidence-bg);
+  color: var(--evidence-fg);
+  font-family: t.$font-mono;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+
+  &:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+}
+
+.citationExcerptPaper {
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: var(--surface-sheet-muted);
+  border: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.excerptMetaHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: t.$font-mono;
+  font-size: 0.71rem;
+  font-weight: 600;
+  color: var(--text-tertiary);
+}
+
+.excerptContextMuted {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--text-tertiary);
+}
+
+.excerptSentenceActive {
+  margin: 0;
+  font-size: 0.88rem;
+  line-height: 1.54;
+  color: var(--text-primary);
+}
+
+.evidenceHighlight {
+  display: inline;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--evidence-bg);
+  color: var(--evidence-fg);
+  border-bottom: 1.5px solid var(--evidence-accent);
+  font-weight: 600;
+}
+
+// 4. Proposed Review Slot (Non-Booking)
+.meetingPreviewCard {
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.agreedWindowRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 0.84rem;
+  color: var(--text-secondary);
+}
+
+.proposedSlotBox {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--selected-violet-bg);
+  border: 1px solid var(--selected-violet-border);
+}
+
+.slotDetails {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.slotTimeLabel {
+  font-family: t.$font-display;
+  font-size: 0.96rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.slotSourceSub {
+  font-family: t.$font-mono;
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.proposedBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--decision-amber-bg);
+  border: 1px solid var(--decision-amber-border);
+  color: var(--decision-amber-fg);
+  font-family: t.$font-mono;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.noAutoInviteNote {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--text-tertiary);
+}

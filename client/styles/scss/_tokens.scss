@@ -1,0 +1,47 @@
+// ==========================================================================
+// PURE SCSS DESIGN TOKENS — PROJECT GENESIS
+// Bridges CSS custom properties (globals.css) with Sass compile-time maps
+// ==========================================================================
+
+$breakpoints: (
+  "xs": 480px,
+  "sm": 640px,
+  "md": 768px,
+  "lg": 1024px,
+  "xl": 1220px,
+  "2xl": 1400px,
+);
+
+$z-layers: (
+  "base": 1,
+  "ambient": 2,
+  "connector": 8,
+  "device": 12,
+  "orbital": 16,
+  "popout": 24,
+  "badge": 30,
+  "control": 35,
+  "header": 50,
+);
+
+$radii: (
+  "xs": 8px,
+  "sm": 12px,
+  "md": 16px,
+  "lg": 20px,
+  "xl": 24px,
+  "2xl": 28px,
+  "pill": 9999px,
+);
+
+$container-max: 1240px;
+$container-gutter-desktop: 48px;
+$container-gutter-tablet: 28px;
+$container-gutter-mobile: 20px;
+
+$font-sans: var(--font-sans);
+$font-display: var(--font-display);
+$font-mono: var(--font-mono);
+
+$ease-expo: var(--ease-expo-out);
+$ease-spring: var(--ease-spring);

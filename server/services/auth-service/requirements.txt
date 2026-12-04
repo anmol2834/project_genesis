@@ -1,7 +1,0 @@
-# Auth service — extra deps beyond project-genesis-base-ml
-# All core deps (fastapi, sqlalchemy, redis, celery, qdrant-client,
-# sentence-transformers, torch, python-jose, bcrypt) are in the base images.
-# Add any auth-specific extras here.
-
-# email-validator required by pydantic EmailStr in schemas/auth.py
-email-validator==2.3.0
