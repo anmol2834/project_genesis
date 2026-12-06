@@ -1,0 +1,76 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    container_name: proxipilot-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: proxipilot_migrator
+      POSTGRES_PASSWORD: local_migration_password
+      POSTGRES_DB: proxipilot
+    ports:
+      # Bound to 15432 on host by default to avoid colliding with native local Postgres (5432)
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-15432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U proxipilot_migrator -d proxipilot"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: proxipilot-redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --requirepass
+      - local_redis_password
+      - --appendonly
+      - "yes"
+    ports:
+      # Bound to 16379 on host by default to avoid colliding with native local Redis (6379)
+      - "127.0.0.1:${REDIS_HOST_PORT:-16379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "local_redis_password", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: proxipilot-minio
+    restart: unless-stopped
+    user: "0:0"
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: local_proxipilot
+      MINIO_ROOT_PASSWORD: local_proxipilot_storage_password
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio_data:/data
+
+  minio-init:
+    image: cgr.dev/chainguard/minio-client:latest
+    container_name: proxipilot-minio-init
+    depends_on:
+      - minio
+    restart: on-failure:5
+    environment:
+      MC_HOST_local: "http://local_proxipilot:local_proxipilot_storage_password@minio:9000"
+    command:
+      - --config-dir
+      - /tmp
+      - mb
+      - --ignore-existing
+      - local/proxipilot-dev-private
+
+volumes:
+  postgres_data:
+  redis_data:
+  minio_data:

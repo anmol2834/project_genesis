@@ -49,7 +49,7 @@ export function FinalCtaSection() {
 
               <div className={styles.ctaActionsRow}>
                 <Button asChild className={styles.primaryCtaBtn}>
-                  <Link href="/signup" prefetch={false}>
+                  <Link href="/signup">
                     <span className={styles.ctaArrowCircle} aria-hidden="true">
                       <ArrowRight size={13} strokeWidth={2.3} />
                     </span>

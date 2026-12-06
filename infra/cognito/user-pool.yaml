@@ -1,0 +1,182 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  ProxiPilot identity: Cognito user pool (email + password, email verification,
+  optional TOTP MFA), Google federation, and a confidential app client used by
+  the ProxiPilot API for the authorization-code + PKCE redirect flow and for
+  server-side USER_PASSWORD_AUTH. No secrets are stored in this template.
+
+Parameters:
+  AppUrl:
+    Type: String
+    Description: Public origin of the web app, no trailing slash (e.g. https://app.example.com).
+    AllowedPattern: "^https://[^/]+$"
+  LocalDevUrl:
+    Type: String
+    Default: http://localhost:3000
+    Description: Local web origin to allow for development. Leave empty for production-only stacks.
+    AllowedPattern: "^$|^http://localhost(:[0-9]+)?$"
+  CognitoDomainPrefix:
+    Type: String
+    Description: Globally unique prefix for the hosted sign-in domain (<prefix>.auth.<region>.amazoncognito.com).
+    AllowedPattern: "^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])?$"
+  GoogleClientId:
+    Type: String
+    Description: Google Cloud OAuth 2.0 client ID (Web application). Leave empty to deploy without Google.
+    Default: ""
+  GoogleClientSecret:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Google Cloud OAuth 2.0 client secret.
+  SesFromEmailArn:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional verified SES identity ARN for sending verification and reset
+      emails. Without it Cognito's built-in sender is used (low daily limit; fine for testing only).
+  SesFromAddress:
+    Type: String
+    Default: ""
+    Description: From address for SES emails, e.g. "ProxiPilot <no-reply@example.com>".
+
+Conditions:
+  HasLocalDev: !Not [!Equals [!Ref LocalDevUrl, ""]]
+  HasGoogle: !And
+    - !Not [!Equals [!Ref GoogleClientId, ""]]
+    - !Not [!Equals [!Ref GoogleClientSecret, ""]]
+  HasSes: !Not [!Equals [!Ref SesFromEmailArn, ""]]
+
+Resources:
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-users"
+      DeletionProtection: ACTIVE
+      UsernameAttributes: [email]
+      UsernameConfiguration:
+        CaseSensitive: false
+      AutoVerifiedAttributes: [email]
+      UserAttributeUpdateSettings:
+        AttributesRequireVerificationBeforeUpdate: [email]
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+        - Name: name
+          AttributeDataType: String
+          Required: false
+          Mutable: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 10
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          TemporaryPasswordValidityDays: 3
+      MfaConfiguration: "OPTIONAL"
+      EnabledMfas: [SOFTWARE_TOKEN_MFA]
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_CODE
+        EmailSubject: Your ProxiPilot verification code
+        EmailMessage: "Your ProxiPilot verification code is {####}. It expires in 24 hours."
+      EmailConfiguration: !If
+        - HasSes
+        - EmailSendingAccount: DEVELOPER
+          SourceArn: !Ref SesFromEmailArn
+          From: !Ref SesFromAddress
+        - EmailSendingAccount: COGNITO_DEFAULT
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref UserPool
+      Domain: !Ref CognitoDomainPrefix
+
+  GoogleIdentityProvider:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Condition: HasGoogle
+    Properties:
+      UserPoolId: !Ref UserPool
+      ProviderName: Google
+      ProviderType: Google
+      ProviderDetails:
+        client_id: !Ref GoogleClientId
+        client_secret: !Ref GoogleClientSecret
+        authorize_scopes: openid email profile
+      AttributeMapping:
+        email: email
+        email_verified: email_verified
+        name: name
+        username: sub
+
+  AppClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub "${AWS::StackName}-api"
+      GenerateSecret: true
+      # Password sign-in runs server-side over TLS; the browser never talks to Cognito directly.
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AuthSessionValidity: 3
+      IdTokenValidity: 60
+      AccessTokenValidity: 60
+      RefreshTokenValidity: 1
+      TokenValidityUnits:
+        IdToken: minutes
+        AccessToken: minutes
+        RefreshToken: days
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile]
+      CallbackURLs: !If
+        - HasLocalDev
+        - - !Sub "${AppUrl}/api/v1/auth/callback"
+          - !Sub "${LocalDevUrl}/api/v1/auth/callback"
+        - - !Sub "${AppUrl}/api/v1/auth/callback"
+      LogoutURLs: !If
+        - HasLocalDev
+        - - !Sub "${AppUrl}/login?signedOut=1"
+          - !Sub "${LocalDevUrl}/login?signedOut=1"
+        - - !Sub "${AppUrl}/login?signedOut=1"
+      SupportedIdentityProviders: !If
+        - HasGoogle
+        - [COGNITO, !Ref GoogleIdentityProvider]
+        - [COGNITO]
+      ReadAttributes: [email, email_verified, name]
+      WriteAttributes: [email, name]
+
+Outputs:
+  OidcIssuerUrl:
+    Description: OIDC_ISSUER_URL for the API.
+    Value: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}"
+  OidcClientId:
+    Description: OIDC_CLIENT_ID for the API. Read the secret with describe-user-pool-client (never commit it).
+    Value: !Ref AppClient
+  UserPoolId:
+    Value: !Ref UserPool
+  HostedDomain:
+    Value: !Sub "https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com"
+  OidcLogoutEndpoint:
+    Description: OIDC_LOGOUT_ENDPOINT for the API.
+    Value: !Sub "https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com/logout"
+  OidcSignupEndpoint:
+    Description: Optional OIDC_SIGNUP_ENDPOINT (hosted sign-up page).
+    Value: !Sub "https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com/signup"
+  GoogleAuthorizedRedirectUri:
+    Description: Add this exact URI to the Google OAuth client's "Authorized redirect URIs".
+    Value: !Sub "https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com/oauth2/idpresponse"

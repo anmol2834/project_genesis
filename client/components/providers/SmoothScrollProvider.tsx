@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { MotionConfig } from "motion/react";
+import { QueryProvider } from "@/components/providers/QueryProvider";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
 export function SmoothScrollProvider({
@@ -10,8 +11,10 @@ export function SmoothScrollProvider({
   children: React.ReactNode;
 }) {
   return (
-    <MotionConfig reducedMotion="user">
-      <TooltipProvider delayDuration={120}>{children}</TooltipProvider>
-    </MotionConfig>
+    <QueryProvider>
+      <MotionConfig reducedMotion="user">
+        <TooltipProvider delayDuration={120}>{children}</TooltipProvider>
+      </MotionConfig>
+    </QueryProvider>
   );
 }

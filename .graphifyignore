@@ -1,0 +1,4 @@
+# Agent skill docs installed into the repo: not project code, and they outrank
+# the real modules in graph queries.
+server/.claude/
+server/.agents/

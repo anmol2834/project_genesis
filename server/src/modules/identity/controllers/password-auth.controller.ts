@@ -1,0 +1,440 @@
+import { Body, Controller, HttpCode, HttpStatus, Inject, Logger, Post, Req, Res } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
+import type { FastifyReply, FastifyRequest } from 'fastify';
+import { z } from 'zod';
+import { Public } from '../../../common/decorators/auth-policy.decorator.js';
+import { apiError, ApiError } from '../../../common/utils/api-error.js';
+import { openJson, sealJson } from '../../../common/utils/crypto.util.js';
+import { safeReturnPath } from '../../../common/utils/safe-return-path.js';
+import { authThrottle } from '../../../common/utils/throttle.util.js';
+import type { AuthConfig } from '../../../config/auth.config.js';
+import {
+  CognitoApiError,
+  CognitoPasswordService,
+  type CognitoAuthResponse,
+} from '../services/cognito-password.service.js';
+import { IdTokenInvalidError, IdTokenVerifier } from '../services/id-token-verifier.service.js';
+import { SignInService } from '../services/sign-in.service.js';
+
+const CHALLENGE_PURPOSE = 'cognito-auth-challenge';
+const CHALLENGE_TTL_SECONDS = 300;
+
+const email = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .max(254)
+  .regex(/^[^\s@]{1,64}@[^\s@]+\.[^\s@]+$/, 'Enter a valid email address');
+// Never trimmed or transformed: the provider owns password rules.
+const password = z.string().min(1).max(256);
+const code = z.string().trim().regex(/^[A-Za-z0-9]{4,12}$/, 'Enter the code from your email');
+const returnTo = z.string().max(2048).optional();
+
+const signupSchema = z.object({ email, password, name: z.string().trim().min(1).max(120) });
+const confirmSchema = z.object({ email, code });
+const emailOnlySchema = z.object({ email });
+const loginSchema = z.object({
+  email,
+  password,
+  remember: z.boolean().optional().default(false),
+  returnTo,
+  revokeOtherSessions: z.boolean().optional().default(false),
+});
+const challengeSchema = z
+  .object({ code: code.optional(), newPassword: password.optional() })
+  .refine((v) => Boolean(v.code) !== Boolean(v.newPassword), { message: 'Provide a code or a new password' });
+const resetSchema = z.object({ email, code, password });
+
+type ChallengeKind = 'totp' | 'sms' | 'email' | 'new_password';
+
+const CHALLENGES: Record<string, { kind: ChallengeKind; responseKey: string }> = {
+  SOFTWARE_TOKEN_MFA: { kind: 'totp', responseKey: 'SOFTWARE_TOKEN_MFA_CODE' },
+  SMS_MFA: { kind: 'sms', responseKey: 'SMS_MFA_CODE' },
+  EMAIL_OTP: { kind: 'email', responseKey: 'EMAIL_OTP_CODE' },
+  NEW_PASSWORD_REQUIRED: { kind: 'new_password', responseKey: 'NEW_PASSWORD' },
+};
+
+interface PendingChallenge {
+  username: string;
+  challengeName: string;
+  session: string;
+  remember: boolean;
+  returnTo: string;
+  revokeOtherSessions: boolean;
+  expiresAt: number;
+}
+
+/**
+ * Email + password sign-up, sign-in, verification, MFA and reset on
+ * ProxiPilot's own pages. Every operation is delegated to the Cognito user
+ * pool, which stores the passwords, sends codes and enforces lockout. A
+ * successful sign-in ends exactly like the redirect flow: a verified ID token
+ * becomes a server-side ProxiPilot session; Cognito tokens are discarded.
+ *
+ * Responses never reveal whether an email is registered.
+ */
+@ApiTags('auth')
+@Controller({ path: 'auth/password', version: '1' })
+export class PasswordAuthController {
+  private readonly logger = new Logger(PasswordAuthController.name);
+
+  constructor(
+    @Inject(ConfigService) private readonly configService: ConfigService,
+    @Inject(CognitoPasswordService) private readonly cognito: CognitoPasswordService,
+    @Inject(IdTokenVerifier) private readonly idTokens: IdTokenVerifier,
+    @Inject(SignInService) private readonly signIn: SignInService,
+  ) {}
+
+  private get auth(): AuthConfig {
+    return this.configService.getOrThrow<AuthConfig>('auth');
+  }
+
+  private get appOrigin(): string {
+    return new URL(this.configService.get<string>('app.appOrigin', 'http://localhost:3000')).origin;
+  }
+
+  /**
+   * Login CSRF defence: these endpoints can create a session without one
+   * existing, so the browser's Origin must be ours even when no cookie is sent.
+   */
+  private assertUsable(request: FastifyRequest): void {
+    if (!this.cognito.isEnabled) {
+      throw apiError(HttpStatus.SERVICE_UNAVAILABLE, 'auth_unavailable', 'Password sign-in is not available');
+    }
+    const trusted = new Set([this.appOrigin]);
+    const apiPublic = this.configService.get<string>('app.apiPublicOrigin');
+    if (apiPublic) trusted.add(new URL(apiPublic).origin);
+    const origin = request.headers.origin;
+    if (typeof origin !== 'string' || !trusted.has(origin)) {
+      throw apiError(HttpStatus.FORBIDDEN, 'csrf_origin', 'Request origin is not allowed');
+    }
+  }
+
+  private toApiError(error: unknown, context: 'signup' | 'confirm' | 'login' | 'challenge' | 'reset'): ApiError {
+    if (error instanceof ApiError) return error;
+    if (error instanceof IdTokenInvalidError) {
+      this.logger.warn({ reason: error.message }, 'Provider ID token rejected');
+      return apiError(HttpStatus.BAD_GATEWAY, 'auth_failed', 'Sign-in could not be verified. Please try again.');
+    }
+    if (!(error instanceof CognitoApiError)) {
+      // Name plus driver error code/table only: messages can echo user input.
+      const wrapped = error as { code?: unknown; table?: unknown; cause?: { code?: unknown; table?: unknown } };
+      // Drizzle wraps driver errors; the Postgres code lives on the cause.
+      const detail = typeof wrapped.code === 'string' ? wrapped : (wrapped.cause ?? {});
+      this.logger.error(
+        {
+          context,
+          err: error instanceof Error ? error.name : 'unknown',
+          ...(typeof detail.code === 'string' ? { code: detail.code } : {}),
+          ...(typeof detail.table === 'string' ? { table: detail.table } : {}),
+          ...(detail.code === '42P01' || detail.code === '42703'
+            ? { hint: 'Database schema is behind the code: run npm run db:migrate' }
+            : {}),
+        },
+        'Password auth failure',
+      );
+      return apiError(HttpStatus.SERVICE_UNAVAILABLE, 'auth_unavailable', 'Sign-in is temporarily unavailable');
+    }
+    if (/USER_PASSWORD_AUTH|USER_SRP_AUTH|flow not enabled|secret hash|client secret/i.test(error.message)) {
+      // App-client misconfiguration, not a user mistake: fail closed and tell the operator.
+      this.logger.error(
+        { type: error.type },
+        'Cognito app client misconfigured: enable the auth flow for COGNITO_PASSWORD_FLOW (ALLOW_USER_SRP_AUTH or ALLOW_USER_PASSWORD_AUTH) and check OIDC_CLIENT_SECRET',
+      );
+      return apiError(HttpStatus.SERVICE_UNAVAILABLE, 'auth_unavailable', 'Password sign-in is not available');
+    }
+    switch (error.type) {
+      case 'InvalidPasswordException':
+        return apiError(HttpStatus.BAD_REQUEST, 'password_policy', error.message.replace(/^Password does not conform to policy: /, ''));
+      case 'CodeMismatchException':
+        return apiError(HttpStatus.BAD_REQUEST, 'code_invalid', 'That code is incorrect. Check the latest email and try again.');
+      case 'ExpiredCodeException':
+        return apiError(HttpStatus.BAD_REQUEST, 'code_expired', 'That code has expired. Request a new one.');
+      case 'UserNotConfirmedException':
+        return apiError(HttpStatus.FORBIDDEN, 'confirmation_required', 'Verify your email to finish signing up.');
+      case 'PasswordResetRequiredException':
+        return apiError(HttpStatus.FORBIDDEN, 'password_reset_required', 'Reset your password to continue.');
+      case 'TooManyRequestsException':
+      case 'LimitExceededException':
+      case 'TooManyFailedAttemptsException':
+        return apiError(HttpStatus.TOO_MANY_REQUESTS, 'rate_limited', 'Too many attempts. Wait a few minutes and try again.');
+      case 'CodeDeliveryFailureException':
+        return apiError(HttpStatus.BAD_GATEWAY, 'code_delivery_failed', 'We could not send the code. Try again shortly.');
+      case 'NotAuthorizedException':
+        if (/attempts exceeded/i.test(error.message)) {
+          return apiError(HttpStatus.TOO_MANY_REQUESTS, 'rate_limited', 'Too many attempts. Wait a few minutes and try again.');
+        }
+        if (context === 'challenge') {
+          return apiError(HttpStatus.UNAUTHORIZED, 'challenge_expired', 'This verification step expired. Sign in again.');
+        }
+        if (context === 'login') {
+          return apiError(HttpStatus.UNAUTHORIZED, 'invalid_credentials', 'Incorrect email or password.');
+        }
+        if (/USER_PASSWORD_AUTH|not enabled|not supported/i.test(error.message)) {
+          return apiError(HttpStatus.SERVICE_UNAVAILABLE, 'auth_unavailable', 'Password sign-in is not enabled for this app client');
+        }
+        return apiError(HttpStatus.BAD_REQUEST, 'code_invalid', 'That code is incorrect or already used.');
+      case 'AliasExistsException':
+        // Only reachable with the emailed code, so the caller already owns this address.
+        return apiError(HttpStatus.CONFLICT, 'account_exists', 'An account already uses this email. Sign in or reset your password.');
+      case 'UserNotFoundException':
+        return context === 'login'
+          ? apiError(HttpStatus.UNAUTHORIZED, 'invalid_credentials', 'Incorrect email or password.')
+          : apiError(HttpStatus.BAD_REQUEST, 'code_invalid', 'That code is incorrect or already used.');
+      case 'InvalidParameterException':
+        return apiError(HttpStatus.BAD_REQUEST, 'invalid_request', 'Check the details and try again.');
+      case 'ServiceUnavailable':
+      default:
+        return apiError(HttpStatus.SERVICE_UNAVAILABLE, 'auth_unavailable', 'Sign-in is temporarily unavailable');
+    }
+  }
+
+  private challengeCookieOptions(maxAge?: number) {
+    return {
+      path: '/',
+      httpOnly: true,
+      secure: this.auth.secureCookies,
+      sameSite: 'strict' as const,
+      ...(maxAge ? { maxAge } : {}),
+    };
+  }
+
+  private secret(): string {
+    const secret = this.auth.sessionSecret;
+    if (!secret || secret.length < 32) {
+      throw apiError(HttpStatus.SERVICE_UNAVAILABLE, 'auth_unavailable', 'Session signing is not configured');
+    }
+    return secret;
+  }
+
+  /** Turns a Cognito auth response into a session, a pending challenge, or a hosted fallback. */
+  private async settle(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    result: CognitoAuthResponse,
+    pending: Omit<PendingChallenge, 'challengeName' | 'session' | 'expiresAt'>,
+  ) {
+    if (result.AuthenticationResult?.IdToken) {
+      reply.clearCookie(this.auth.challengeCookieName, this.challengeCookieOptions());
+      const profile = await this.idTokens.verify(result.AuthenticationResult.IdToken);
+      await this.signIn.complete(request, reply, profile, {
+        remember: pending.remember,
+        revokeOtherSessions: pending.revokeOtherSessions,
+      });
+      void this.cognito.revokeRefreshToken(result.AuthenticationResult.RefreshToken);
+      return { status: 'signed_in' as const, redirectTo: safeReturnPath(pending.returnTo, this.appOrigin) };
+    }
+
+    const known = result.ChallengeName ? CHALLENGES[result.ChallengeName] : undefined;
+    if (!known || !result.Session) {
+      // MFA enrolment and other provider-specific steps run on the hosted page.
+      reply.clearCookie(this.auth.challengeCookieName, this.challengeCookieOptions());
+      return { status: 'hosted_required' as const };
+    }
+    const sealed = sealJson(this.secret(), CHALLENGE_PURPOSE, {
+      ...pending,
+      // Challenge answers must name the pool's real username, not the email alias.
+      username: result.ChallengeParameters?.USER_ID_FOR_SRP || result.ChallengeParameters?.USERNAME || pending.username,
+      challengeName: result.ChallengeName!,
+      session: result.Session,
+      expiresAt: Date.now() + CHALLENGE_TTL_SECONDS * 1000,
+    } satisfies PendingChallenge);
+    reply.setCookie(this.auth.challengeCookieName, sealed, this.challengeCookieOptions(CHALLENGE_TTL_SECONDS));
+    return {
+      status: 'challenge' as const,
+      challenge: known.kind,
+      delivery: result.ChallengeParameters?.CODE_DELIVERY_DESTINATION ?? null,
+    };
+  }
+
+  @Public()
+  @Throttle(authThrottle())
+  @Post('signup')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Create an email + password account (Cognito sends a verification code)' })
+  async signup(@Req() request: FastifyRequest, @Body({ schema: signupSchema }) body: z.infer<typeof signupSchema>) {
+    this.assertUsable(request);
+    if (body.password.length < this.cognito.minPasswordLength) {
+      throw apiError(HttpStatus.BAD_REQUEST, 'password_policy', `Use at least ${this.cognito.minPasswordLength} characters.`);
+    }
+    try {
+      const result = await this.cognito.signUp(body.email, body.password, body.name);
+      if (result.UserConfirmed) return { status: 'confirmed' as const };
+      return { status: 'confirmation_required' as const, delivery: result.CodeDeliveryDetails?.Destination ?? null };
+    } catch (error) {
+      if (error instanceof CognitoApiError && error.type === 'UsernameExistsException') {
+        // Same answer as a new sign-up: never reveal which emails are registered.
+        return { status: 'confirmation_required' as const, delivery: null };
+      }
+      throw this.toApiError(error, 'signup');
+    }
+  }
+
+  @Public()
+  @Throttle(authThrottle())
+  @Post('confirm')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Confirm the email verification code' })
+  async confirm(@Req() request: FastifyRequest, @Body({ schema: confirmSchema }) body: z.infer<typeof confirmSchema>) {
+    this.assertUsable(request);
+    try {
+      await this.cognito.confirmSignUp(body.email, body.code);
+      return { status: 'confirmed' as const };
+    } catch (error) {
+      if (error instanceof CognitoApiError && error.type === 'NotAuthorizedException' && /CONFIRMED/i.test(error.message)) {
+        return { status: 'confirmed' as const };
+      }
+      throw this.toApiError(error, 'confirm');
+    }
+  }
+
+  @Public()
+  @Throttle(authThrottle())
+  @Post('resend')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Resend the email verification code' })
+  async resend(@Req() request: FastifyRequest, @Body({ schema: emailOnlySchema }) body: z.infer<typeof emailOnlySchema>) {
+    this.assertUsable(request);
+    try {
+      await this.cognito.resendConfirmationCode(body.email);
+    } catch (error) {
+      const mapped = this.toApiError(error, 'confirm');
+      if ([429, 503].includes(mapped.getStatus())) throw mapped;
+      // Unknown or already-confirmed accounts get the same answer.
+    }
+    return { status: 'code_sent' as const };
+  }
+
+  @Public()
+  @Throttle(authThrottle())
+  @Post('login')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Sign in with email + password' })
+  async login(
+    @Req() request: FastifyRequest,
+    @Res({ passthrough: true }) reply: FastifyReply,
+    @Body({ schema: loginSchema }) body: z.infer<typeof loginSchema>,
+  ) {
+    this.assertUsable(request);
+    const pending = {
+      username: body.email,
+      remember: body.remember,
+      returnTo: safeReturnPath(body.returnTo, this.appOrigin),
+      revokeOtherSessions: body.revokeOtherSessions,
+    };
+    try {
+      const result = await this.initiateLogin(body.email, body.password);
+      return await this.settle(request, reply, result, pending);
+    } catch (error) {
+      if (error instanceof CognitoApiError && error.type === 'UserNotConfirmedException') {
+        // Correct password but unverified email: send a fresh code (best effort).
+        void this.cognito.resendConfirmationCode(body.email).catch(() => undefined);
+      }
+      throw this.toApiError(error, 'login');
+    }
+  }
+
+  /**
+   * In alias pools an unverified email is not yet a sign-in alias, so a failed
+   * attempt is retried with the generated username; that is what surfaces
+   * UserNotConfirmed (and a fresh code) for people who never finished verifying.
+   */
+  private async initiateLogin(email: string, password: string) {
+    try {
+      return await this.cognito.initiatePasswordAuth(email, password);
+    } catch (error) {
+      const notFound =
+        error instanceof CognitoApiError &&
+        (error.type === 'UserNotFoundException' ||
+          (error.type === 'NotAuthorizedException' && /incorrect username or password/i.test(error.message)));
+      const retry = notFound ? this.cognito.initiateUnconfirmedPasswordAuth(email, password) : null;
+      if (!retry) throw error;
+      try {
+        return await retry;
+      } catch (retryError) {
+        if (retryError instanceof CognitoApiError && retryError.type === 'UserNotConfirmedException') throw retryError;
+        throw error;
+      }
+    }
+  }
+
+  @Public()
+  @Throttle(authThrottle())
+  @Post('challenge')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Answer an MFA code or new-password challenge' })
+  async challenge(
+    @Req() request: FastifyRequest,
+    @Res({ passthrough: true }) reply: FastifyReply,
+    @Body({ schema: challengeSchema }) body: z.infer<typeof challengeSchema>,
+  ) {
+    this.assertUsable(request);
+    const raw = request.cookies?.[this.auth.challengeCookieName];
+    let pending: PendingChallenge | null = null;
+    if (typeof raw === 'string' && raw.length < 4096) {
+      try {
+        pending = openJson<PendingChallenge>(this.secret(), CHALLENGE_PURPOSE, raw);
+      } catch {
+        pending = null;
+      }
+    }
+    if (!pending || pending.expiresAt < Date.now()) {
+      reply.clearCookie(this.auth.challengeCookieName, this.challengeCookieOptions());
+      throw apiError(HttpStatus.UNAUTHORIZED, 'challenge_expired', 'This verification step expired. Sign in again.');
+    }
+    const known = CHALLENGES[pending.challengeName];
+    const answer = known?.kind === 'new_password' ? body.newPassword : body.code;
+    if (!known || !answer) {
+      throw apiError(HttpStatus.BAD_REQUEST, 'invalid_request', 'This step needs a different answer.');
+    }
+    try {
+      const result = await this.cognito.respondToChallenge(pending.challengeName, pending.session, pending.username, {
+        [known.responseKey]: answer,
+      });
+      return await this.settle(request, reply, result, pending);
+    } catch (error) {
+      const mapped = this.toApiError(error, 'challenge');
+      if (mapped.code === 'challenge_expired') {
+        reply.clearCookie(this.auth.challengeCookieName, this.challengeCookieOptions());
+      }
+      throw mapped;
+    }
+  }
+
+  @Public()
+  @Throttle(authThrottle())
+  @Post('forgot')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Email a password reset code' })
+  async forgot(@Req() request: FastifyRequest, @Body({ schema: emailOnlySchema }) body: z.infer<typeof emailOnlySchema>) {
+    this.assertUsable(request);
+    try {
+      await this.cognito.forgotPassword(body.email);
+    } catch (error) {
+      const mapped = this.toApiError(error, 'reset');
+      if ([429, 503].includes(mapped.getStatus()) || mapped.code === 'code_delivery_failed') throw mapped;
+      // Unknown accounts get the same answer as known ones.
+    }
+    return { status: 'code_sent' as const };
+  }
+
+  @Public()
+  @Throttle(authThrottle())
+  @Post('reset')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Set a new password with the emailed code' })
+  async reset(@Req() request: FastifyRequest, @Body({ schema: resetSchema }) body: z.infer<typeof resetSchema>) {
+    this.assertUsable(request);
+    if (body.password.length < this.cognito.minPasswordLength) {
+      throw apiError(HttpStatus.BAD_REQUEST, 'password_policy', `Use at least ${this.cognito.minPasswordLength} characters.`);
+    }
+    try {
+      await this.cognito.confirmForgotPassword(body.email, body.code, body.password);
+      return { status: 'password_reset' as const };
+    } catch (error) {
+      throw this.toApiError(error, 'reset');
+    }
+  }
+}

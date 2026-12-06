@@ -119,9 +119,9 @@ export function HeroHeader() {
                   className={styles.iconActionBtn}
                   aria-label="Sign in to quotation workspace"
                 >
-                  <a href="#workspace-login">
+                  <Link href="/login">
                     <LogIn size={18} strokeWidth={1.85} />
-                  </a>
+                  </Link>
                 </Button>
               </TooltipTrigger>
               <TooltipContent side="bottom">Sign in</TooltipContent>
@@ -134,14 +134,14 @@ export function HeroHeader() {
                   variant="ghost"
                   size="icon"
                   className={styles.iconActionBtn}
-                  aria-label="Organization workspace account"
+                  aria-label="Create organization workspace"
                 >
-                  <a href="#account">
+                  <Link href="/signup">
                     <UserCircle2 size={19} strokeWidth={1.8} />
-                  </a>
+                  </Link>
                 </Button>
               </TooltipTrigger>
-              <TooltipContent side="bottom">Workspace account</TooltipContent>
+              <TooltipContent side="bottom">Create workspace</TooltipContent>
             </Tooltip>
 
             <Button

@@ -6,10 +6,14 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "gen:api-types": "openapi-typescript ../server/openapi.json -o ./lib/api/generated/schema.ts"
   },
   "dependencies": {
+    "@neon/realtime": "^0.2.2",
+    "@neon/realtime-react": "^0.2.0",
     "@radix-ui/react-slot": "^1.5.0",
+    "@tanstack/react-query": "^5.108.5",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cn": "^0.5.2",
@@ -30,6 +34,7 @@
     "@types/react-dom": "^19",
     "eslint": "^10",
     "eslint-config-next": "16.5.0",
+    "openapi-typescript": "^7.13.0",
     "sass": "^1.108.2",
     "tailwindcss": "^4.3.5",
     "typescript": "^5"

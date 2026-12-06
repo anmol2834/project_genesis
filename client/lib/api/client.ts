@@ -1,0 +1,450 @@
+import type { paths } from "@/lib/api/generated/schema";
+
+export type HealthLiveResponse =
+  paths["/health"]["get"]["responses"][200]["content"]["application/json"];
+
+export type WorkspaceRole = "owner" | "admin" | "member";
+export type WorkspaceCapability =
+  | "workspace.read"
+  | "workspace.update"
+  | "members.read"
+  | "members.manage"
+  | "invitations.read"
+  | "invitations.manage"
+  | "ownership.transfer"
+  | "audit.read"
+  | "diagnostics.read"
+  | "diagnostics.run";
+
+export interface SessionUser {
+  id: string;
+  email: string | null;
+  emailVerified: boolean;
+  displayName: string | null;
+}
+
+export interface AuthSessionResponse {
+  authenticated: boolean;
+  oidcEnabled: boolean;
+  user: SessionUser | null;
+  csrfToken?: string;
+  session?: { remember: boolean; idleExpiresAt: string; absoluteExpiresAt: string };
+}
+
+export interface AuthConfigResponse {
+  oidcEnabled: boolean;
+  googleEnabled: boolean;
+  signupEnabled: boolean;
+  /** Email + password on our own pages (Cognito user pool behind the API). */
+  passwordEnabled: boolean;
+  passwordMinLength: number;
+  passwordResetUrl: string | null;
+  rememberMe: { idleSeconds: number; absoluteSeconds: number };
+}
+
+export interface WorkspaceSummary {
+  id: string;
+  slug: string;
+  name: string;
+  role: WorkspaceRole;
+  joinedAt: string;
+}
+
+export interface WorkspaceContext {
+  workspace: { id: string; slug: string; name: string; createdAt: string | null };
+  membership: { role: WorkspaceRole; joinedAt: string | null };
+  capabilities: WorkspaceCapability[];
+  user: SessionUser;
+}
+
+export interface MemberView {
+  userId: string;
+  email: string | null;
+  displayName: string | null;
+  role: WorkspaceRole;
+  joinedAt: string;
+  isYou: boolean;
+}
+
+export type InvitationStatus = "pending" | "accepted" | "revoked" | "expired";
+
+export interface InvitationView {
+  id: string;
+  email: string;
+  role: "admin" | "member";
+  status: InvitationStatus;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface PendingInvitation {
+  id: string;
+  role: "admin" | "member";
+  expiresAt: string;
+  workspace: { name: string; slug: string };
+}
+
+export interface InvitationPreview {
+  status: InvitationStatus;
+  role: "admin" | "member";
+  emailHint: string;
+  expiresAt: string;
+  workspace: { name: string; slug: string } | null;
+}
+
+export type EnqueueDiagnosticJobRequest =
+  paths["/api/v1/workspaces/{workspaceId}/diagnostics/jobs"]["post"]["requestBody"]["content"]["application/json"];
+
+export type DiagnosticJobResponse =
+  paths["/api/v1/workspaces/{workspaceId}/diagnostics/jobs/{jobId}"]["get"]["responses"][200]["content"]["application/json"];
+
+export type SealRealtimeFeedResponse =
+  paths["/api/v1/workspaces/{workspaceId}/diagnostics/realtime/seal"]["post"]["responses"][200]["content"]["application/json"];
+
+export class ApiClientError extends Error {
+  readonly status: number;
+  readonly payload: unknown;
+  /** Stable server reason, e.g. `session_expired`, `capability_denied`. */
+  readonly code: string | undefined;
+
+  constructor(status: number, message: string, payload?: unknown) {
+    super(message);
+    this.name = "ApiClientError";
+    this.status = status;
+    this.payload = payload;
+    this.code =
+      typeof payload === "object" &&
+      payload !== null &&
+      "code" in payload &&
+      typeof (payload as { code: unknown }).code === "string"
+        ? (payload as { code: string }).code
+        : undefined;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * CSRF: the per-session token lives only in memory (never in storage). It is
+ * read from /auth/session and attached to every state-changing request.
+ * ------------------------------------------------------------------------- */
+let csrfTokenPromise: Promise<string | undefined> | null = null;
+
+export function resetCsrfToken(): void {
+  csrfTokenPromise = null;
+}
+
+export function primeCsrfToken(token: string | undefined): void {
+  csrfTokenPromise = Promise.resolve(token);
+}
+
+async function getCsrfToken(): Promise<string | undefined> {
+  if (!csrfTokenPromise) {
+    csrfTokenPromise = fetchSessionStatus()
+      .then((s) => s.csrfToken)
+      .catch(() => {
+        csrfTokenPromise = null;
+        return undefined;
+      });
+  }
+  return csrfTokenPromise;
+}
+
+const listeners = new Set<(error: ApiClientError) => void>();
+/** Lets the app react globally to expired sessions or revoked access. */
+export function onApiAuthError(listener: (error: ApiClientError) => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+export function getApiBasePath(): string {
+  const configured = process.env.NEXT_PUBLIC_API_BASE_PATH?.trim() || "/api/v1";
+  return configured.replace(/\/$/, "");
+}
+
+export function buildProxyUrl(apiPath: string): string {
+  const base = getApiBasePath();
+  const normalized = apiPath.startsWith("/") ? apiPath : `/${apiPath}`;
+  if (normalized.startsWith("/api/v1/")) {
+    return `${base}${normalized.slice("/api/v1".length)}`;
+  }
+  return `${base}${normalized}`;
+}
+
+async function requestJson<T>(
+  apiPath: string,
+  init?: RequestInit,
+  retried = false,
+): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const method = (init?.method ?? "GET").toUpperCase();
+  const mutating = !["GET", "HEAD", "OPTIONS"].includes(method);
+  if (mutating) {
+    const csrf = await getCsrfToken();
+    if (csrf) headers.set("x-csrf-token", csrf);
+  }
+
+  const response = await fetch(buildProxyUrl(apiPath), {
+    ...init,
+    headers,
+    credentials: "include",
+    cache: "no-store",
+  });
+
+  const contentType = response.headers.get("content-type") ?? "";
+  const isJson = contentType.includes("application/json");
+  const payload = isJson ? await response.json() : await response.text();
+
+  if (!response.ok) {
+    const message =
+      typeof payload === "object" &&
+      payload !== null &&
+      "message" in payload &&
+      typeof payload.message === "string"
+        ? payload.message
+        : `Request failed with status ${response.status}`;
+    const error = new ApiClientError(response.status, message, payload);
+    // The session rotated (e.g. re-login in another tab): refresh once.
+    if (mutating && !retried && error.code === "csrf_invalid") {
+      resetCsrfToken();
+      return requestJson<T>(apiPath, init, true);
+    }
+    if (response.status === 401 || error.code === "workspace_not_found") {
+      for (const listener of listeners) listener(error);
+    }
+    throw error;
+  }
+
+  return payload as T;
+}
+
+export function fetchHealthStatus(): Promise<HealthLiveResponse> {
+  return requestJson<HealthLiveResponse>("/health", { method: "GET" });
+}
+
+export function fetchSessionStatus(): Promise<AuthSessionResponse> {
+  return requestJson<AuthSessionResponse>("/api/v1/auth/session", {
+    method: "GET",
+  });
+}
+
+export function fetchAuthConfig(): Promise<AuthConfigResponse> {
+  return requestJson<AuthConfigResponse>("/api/v1/auth/config", { method: "GET" });
+}
+
+export async function logout(): Promise<{ providerLogoutUrl: string | null }> {
+  try {
+    return await requestJson<{ providerLogoutUrl: string | null }>("/api/v1/auth/logout", {
+      method: "POST",
+    });
+  } finally {
+    resetCsrfToken();
+  }
+}
+
+/** Server-side login start (top-level navigation; the API redirects to the IdP). */
+export function buildLoginUrl(options: {
+  returnTo?: string;
+  intent?: "login" | "signup";
+  remember?: boolean;
+  provider?: "google";
+  loginHint?: string;
+}): string {
+  const params = new URLSearchParams();
+  if (options.returnTo) params.set("returnTo", options.returnTo);
+  if (options.intent === "signup") params.set("intent", "signup");
+  if (options.remember) params.set("remember", "1");
+  if (options.provider) params.set("provider", options.provider);
+  if (options.loginHint) params.set("loginHint", options.loginHint);
+  return `${buildProxyUrl("/api/v1/auth/login")}?${params.toString()}`;
+}
+
+// ---------------------------------------------------------------------------
+// Email + password (proxied to the Cognito user pool; passwords are never stored
+// by ProxiPilot and never kept beyond the in-flight request in the browser).
+// ---------------------------------------------------------------------------
+
+export type MfaChallenge = "totp" | "sms" | "email" | "new_password";
+
+export type PasswordSignInResult =
+  | { status: "signed_in"; redirectTo: string }
+  | { status: "challenge"; challenge: MfaChallenge; delivery: string | null }
+  | { status: "hosted_required" };
+
+const passwordPath = (step: string) => `/api/v1/auth/password/${step}`;
+
+async function postPassword<T>(step: string, body: unknown): Promise<T> {
+  return requestJson<T>(passwordPath(step), { method: "POST", body: JSON.stringify(body) });
+}
+
+/** A new session was issued: drop the anonymous/previous CSRF token. */
+function afterSignIn<T extends { status: string }>(result: T): T {
+  if (result.status === "signed_in") resetCsrfToken();
+  return result;
+}
+
+export function passwordSignUp(body: { email: string; password: string; name: string }) {
+  return postPassword<{ status: "confirmation_required"; delivery: string | null } | { status: "confirmed" }>(
+    "signup",
+    body,
+  );
+}
+
+export function confirmSignUp(body: { email: string; code: string }) {
+  return postPassword<{ status: "confirmed" }>("confirm", body);
+}
+
+export function resendSignUpCode(email: string) {
+  return postPassword<{ status: "code_sent" }>("resend", { email });
+}
+
+export async function passwordSignIn(body: {
+  email: string;
+  password: string;
+  remember?: boolean;
+  returnTo?: string;
+  revokeOtherSessions?: boolean;
+}): Promise<PasswordSignInResult> {
+  return afterSignIn(await postPassword<PasswordSignInResult>("login", body));
+}
+
+export async function answerSignInChallenge(
+  body: { code: string } | { newPassword: string },
+): Promise<PasswordSignInResult> {
+  return afterSignIn(await postPassword<PasswordSignInResult>("challenge", body));
+}
+
+export function requestPasswordReset(email: string) {
+  return postPassword<{ status: "code_sent" }>("forgot", { email });
+}
+
+export function resetPassword(body: { email: string; code: string; password: string }) {
+  return postPassword<{ status: "password_reset" }>("reset", body);
+}
+
+export function fetchMyWorkspaces(): Promise<{
+  workspaces: WorkspaceSummary[];
+  lastWorkspaceId: string | null;
+}> {
+  return requestJson("/api/v1/me/workspaces", { method: "GET" });
+}
+
+export function fetchMyInvitations(): Promise<PendingInvitation[]> {
+  return requestJson("/api/v1/me/invitations", { method: "GET" });
+}
+
+export function createWorkspace(body: {
+  name: string;
+  slug?: string;
+  idempotencyKey: string;
+  displayName?: string;
+}): Promise<{ workspace: WorkspaceSummary; created: boolean }> {
+  return requestJson("/api/v1/workspaces", { method: "POST", body: JSON.stringify(body) });
+}
+
+const ws = (workspaceId: string) => `/api/v1/workspaces/${encodeURIComponent(workspaceId)}`;
+
+export function fetchWorkspaceMembers(workspaceId: string): Promise<MemberView[]> {
+  return requestJson(`${ws(workspaceId)}/members`, { method: "GET" });
+}
+
+export function changeMemberRole(
+  workspaceId: string,
+  userId: string,
+  role: WorkspaceRole,
+): Promise<MemberView[]> {
+  return requestJson(`${ws(workspaceId)}/members/${encodeURIComponent(userId)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ role }),
+  });
+}
+
+export function removeMember(workspaceId: string, userId: string): Promise<{ left: boolean }> {
+  return requestJson(`${ws(workspaceId)}/members/${encodeURIComponent(userId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function transferOwnership(workspaceId: string, userId: string): Promise<MemberView[]> {
+  return requestJson(`${ws(workspaceId)}/ownership-transfer`, {
+    method: "POST",
+    body: JSON.stringify({ userId }),
+  });
+}
+
+export function fetchWorkspaceInvitations(workspaceId: string): Promise<InvitationView[]> {
+  return requestJson(`${ws(workspaceId)}/invitations`, { method: "GET" });
+}
+
+export function createInvitation(
+  workspaceId: string,
+  body: { email: string; role: "admin" | "member" },
+): Promise<{ invitation: InvitationView; delivery: "link"; inviteUrl: string }> {
+  return requestJson(`${ws(workspaceId)}/invitations`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function revokeInvitation(workspaceId: string, invitationId: string): Promise<InvitationView> {
+  return requestJson(`${ws(workspaceId)}/invitations/${encodeURIComponent(invitationId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function previewInvitation(token: string): Promise<InvitationPreview> {
+  return requestJson("/api/v1/invitations/preview", {
+    method: "POST",
+    body: JSON.stringify({ token }),
+  });
+}
+
+export function acceptInvitation(body: { token: string } | { invitationId: string }): Promise<{
+  workspace: { id: string; slug: string; name: string };
+  role: WorkspaceRole;
+  alreadyAccepted: boolean;
+}> {
+  return requestJson("/api/v1/invitations/accept", { method: "POST", body: JSON.stringify(body) });
+}
+
+export function enqueueDiagnosticJob(
+  workspaceId: string,
+  body: EnqueueDiagnosticJobRequest,
+): Promise<DiagnosticJobResponse> {
+  return requestJson<DiagnosticJobResponse>(
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/diagnostics/jobs`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function fetchDiagnosticJobStatus(
+  workspaceId: string,
+  jobId: string,
+): Promise<DiagnosticJobResponse> {
+  return requestJson<DiagnosticJobResponse>(
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/diagnostics/jobs/${encodeURIComponent(jobId)}`,
+    { method: "GET" },
+  );
+}
+
+export function sealWorkspaceRealtimeFeed(
+  workspaceId: string,
+): Promise<SealRealtimeFeedResponse> {
+  return requestJson<SealRealtimeFeedResponse>(
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/diagnostics/realtime/seal`,
+    { method: "POST" },
+  );
+}
+
+export function buildDiagnosticJobEventsUrl(
+  workspaceId: string,
+  jobId: string,
+): string {
+  return buildProxyUrl(
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/diagnostics/jobs/${encodeURIComponent(jobId)}/events`,
+  );
+}

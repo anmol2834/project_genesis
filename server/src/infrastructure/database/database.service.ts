@@ -1,0 +1,217 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { Inject, Injectable, Logger, type OnApplicationBootstrap, type OnModuleDestroy } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { drizzle } from 'drizzle-orm/node-postgres';
+import { Pool } from 'pg';
+import {
+  type AppDatabase,
+  type RequestDbContext,
+  withDbContext,
+  withWorkspaceContext,
+} from './rls/tenant-context.js';
+import * as coreSchema from './schema/core.schema.js';
+
+export interface SchemaStatus {
+  /** Migration tags shipped with this build that the database has not applied. */
+  pending: string[];
+  appliedCount: number;
+  expectedCount: number;
+}
+
+/** The journal ships next to the compiled service (nest-cli assets) or in src during tests. */
+function readMigrationJournal(): { tag: string; when: number }[] {
+  const candidates = [
+    resolve(import.meta.dirname, 'migrations', 'meta', '_journal.json'),
+    resolve(import.meta.dirname, '..', '..', '..', 'src', 'infrastructure', 'database', 'migrations', 'meta', '_journal.json'),
+  ];
+  const path = candidates.find((candidate) => existsSync(candidate));
+  if (!path) return [];
+  const journal = JSON.parse(readFileSync(path, 'utf8')) as { entries?: { tag: string; when: number }[] };
+  return journal.entries ?? [];
+}
+
+@Injectable()
+export class DatabaseService implements OnApplicationBootstrap, OnModuleDestroy {
+  private readonly logger = new Logger(DatabaseService.name);
+  private pool: Pool | null = null;
+  private dbInstance: AppDatabase | null = null;
+
+  constructor(
+    @Inject(ConfigService) private readonly configService: ConfigService,
+  ) {}
+
+  get isConfigured(): boolean {
+    const url = this.configService.get<string>('database.url');
+    return typeof url === 'string' && url.trim().length > 0;
+  }
+
+  getPool(): Pool {
+    if (this.pool) {
+      return this.pool;
+    }
+
+    const connectionString = this.configService.get<string>('database.url');
+    if (!connectionString) {
+      throw new Error('DATABASE_URL is not configured');
+    }
+
+    const poolMax = this.configService.get<number>('database.poolMax', 10);
+    const poolMin = Math.min(this.configService.get<number>('database.poolMin', 2), poolMax);
+    this.pool = new Pool({
+      connectionString,
+      max: poolMax,
+      // Connections at or below `min` are never closed for idleness, so the
+      // ~0.5s TLS + auth handshake is not paid again after a pause.
+      min: poolMin,
+      idleTimeoutMillis: this.configService.get<number>('database.poolIdleTimeoutMs', 300_000),
+      // Recycle periodically so a long-lived connection never pins a stale backend.
+      maxLifetimeSeconds: 30 * 60,
+      keepAlive: true,
+      connectionTimeoutMillis: 5_000,
+    });
+
+    this.pool.on('error', (error) => {
+      this.logger.error({ err: error }, 'PostgreSQL pool error');
+    });
+
+    return this.pool;
+  }
+
+  getDb(): AppDatabase {
+    if (this.dbInstance) {
+      return this.dbInstance;
+    }
+
+    this.dbInstance = drizzle(this.getPool(), { schema: coreSchema });
+    return this.dbInstance;
+  }
+
+  /**
+   * Runs `fn` in one transaction on one pooled connection with the workspace
+   * (and optionally the acting user) bound for RLS.
+   */
+  async withTenant<T>(
+    workspaceId: string,
+    fn: (tx: AppDatabase) => Promise<T>,
+    options: { userId?: string } = {},
+  ): Promise<T> {
+    return withWorkspaceContext(this.getDb(), workspaceId, fn, options);
+  }
+
+  async withUserContext<T>(
+    userId: string,
+    fn: (tx: AppDatabase) => Promise<T>,
+  ): Promise<T> {
+    return withDbContext(this.getDb(), { userId }, fn);
+  }
+
+  async withContext<T>(
+    context: RequestDbContext,
+    fn: (tx: AppDatabase) => Promise<T>,
+  ): Promise<T> {
+    return withDbContext(this.getDb(), context, fn);
+  }
+
+  async ping(timeoutMs = 1500): Promise<void> {
+    const pool = this.getPool();
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        pool.query('SELECT 1'),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`PostgreSQL ping timed out after ${timeoutMs}ms`));
+          }, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Compares the migrations shipped with this build with the ones the
+   * database has applied (Drizzle records each journal entry's timestamp).
+   */
+  async schemaStatus(): Promise<SchemaStatus> {
+    const journal = readMigrationJournal();
+    let applied: number[] = [];
+    try {
+      const result = await this.getPool().query<{ created_at: string }>(
+        'SELECT created_at FROM drizzle.__drizzle_migrations',
+      );
+      applied = result.rows.map((row) => Number(row.created_at));
+    } catch (error) {
+      // 42P01/3F000: the migrations table or schema does not exist yet, so nothing is applied.
+      const code = (error as { code?: string }).code;
+      if (code !== '42P01' && code !== '3F000') throw error;
+    }
+    const latest = applied.length ? Math.max(...applied) : 0;
+    return {
+      pending: journal.filter((entry) => entry.when > latest).map((entry) => entry.tag),
+      appliedCount: applied.length,
+      expectedCount: journal.length,
+    };
+  }
+
+  /**
+   * Fails fast in production when the schema is behind the code, instead of
+   * surfacing as opaque 5xx errors on the first request that touches a new
+   * table. In other environments it logs one clear instruction.
+   */
+  /** Opens the warm connections up front so the first requests don't pay the handshake. */
+  private async warmPool(): Promise<void> {
+    const pool = this.getPool();
+    const count = Math.min(this.configService.get<number>('database.poolMin', 2), pool.options.max ?? 10);
+    if (count < 1) return;
+    const clients = await Promise.allSettled(Array.from({ length: count }, () => pool.connect()));
+    for (const client of clients) {
+      if (client.status === 'fulfilled') client.value.release();
+    }
+  }
+
+  async onApplicationBootstrap(): Promise<void> {
+    if (!this.isConfigured) return;
+    await this.warmPool().catch(() => undefined);
+    const production = this.configService.get<string>('app.nodeEnv') === 'production' || process.env.NODE_ENV === 'production';
+    let status: SchemaStatus;
+    try {
+      status = await this.schemaStatus();
+    } catch (error) {
+      this.logger.warn(
+        { code: (error as { code?: string }).code, err: error instanceof Error ? error.name : 'unknown' },
+        'Could not read the database migration status at startup',
+      );
+      return;
+    }
+    if (status.pending.length > 0) {
+      const message = `Database schema is behind this build: ${status.pending.length} pending migration(s) (${status.pending.join(', ')}). Run "npm run build && npm run db:migrate" against MIGRATION_DATABASE_URL.`;
+      if (production) throw new Error(message);
+      this.logger.error({ pending: status.pending }, message);
+    }
+    try {
+      const role = await this.getPool().query<{ rolname: string; rolsuper: boolean; rolbypassrls: boolean }>(
+        'SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user',
+      );
+      const current = role.rows[0];
+      if (current && (current.rolsuper || current.rolbypassrls)) {
+        const message =
+          'DATABASE_URL connects as a superuser or BYPASSRLS role, so row-level security is NOT enforced. Use a dedicated least-privilege role (e.g. proxipilot_app) for the runtime connection.';
+        // A hard requirement for production; a reminder (not a failure) in local development.
+        if (production) this.logger.error({ role: current.rolname }, message);
+        else this.logger.warn({ role: current.rolname }, message);
+      }
+    } catch {
+      /* role inspection is advisory */
+    }
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    if (this.pool) {
+      await this.pool.end();
+      this.pool = null;
+      this.dbInstance = null;
+    }
+  }
+}
