@@ -1,0 +1,175 @@
+@use "../../styles/scss/tokens" as t;
+
+.fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.legend {
+  padding: 0;
+  margin-bottom: 2px;
+  font-family: t.$font-sans;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.legendHint {
+  font-weight: 500;
+  font-size: 0.72rem;
+  color: var(--text-tertiary);
+}
+
+.fieldset {
+  container-type: inline-size;
+}
+
+.options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+
+  // Three cards need ~430px for one-line titles; below that, stack them.
+  @container (max-width: 430px) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.compact .options {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.option {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 11px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-card);
+  color: var(--text-primary);
+  cursor: pointer;
+  text-align: left;
+  transition:
+    border-color 0.18s ease,
+    background-color 0.18s ease,
+    box-shadow 0.2s ease;
+
+  &:hover {
+    border-color: var(--border-strong);
+  }
+
+  &:has(input:focus-visible) {
+    outline: 2px solid var(--selected-violet-fg);
+    outline-offset: 2px;
+  }
+
+  &[data-selected="true"] {
+    border-color: var(--selected-violet-border);
+    background: var(--selected-violet-bg);
+    box-shadow: var(--shadow-xs);
+  }
+
+  &[data-invalid="true"] {
+    border-color: var(--quote-conflict-border, #f87171);
+  }
+}
+
+.radio {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.optionTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+
+.iconBadge {
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-sheet-muted, rgba(148, 163, 184, 0.12));
+
+  [data-selected="true"] & {
+    background: rgba(124, 58, 237, 0.12);
+  }
+}
+
+.icon {
+  color: var(--text-secondary);
+
+  [data-selected="true"] & {
+    color: var(--selected-violet-fg);
+  }
+}
+
+.check {
+  flex-shrink: 0;
+  color: var(--selected-violet-fg);
+  opacity: 0;
+  transform: scale(0.6);
+  transition:
+    opacity 0.16s ease,
+    transform 0.2s t.$ease-spring;
+
+  &[data-visible="true"] {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+// One line, never broken mid-word; ellipsis only as a last resort on very narrow screens.
+.optionTitle {
+  font-family: t.$font-sans;
+  font-size: 0.84rem;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.optionBody {
+  font-family: t.$font-sans;
+  hyphens: none;
+  overflow-wrap: normal;
+  font-size: 0.72rem;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.optionExamples {
+  font-family: t.$font-sans;
+  font-size: 0.68rem;
+  line-height: 1.35;
+  color: var(--text-tertiary);
+}
+
+.why {
+  font-family: t.$font-sans;
+  font-size: 0.72rem;
+  line-height: 1.45;
+  color: var(--text-tertiary);
+  margin: 0;
+}

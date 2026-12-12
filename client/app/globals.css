@@ -615,9 +615,11 @@ body {
   color: var(--text-primary);
 }
 
-:focus-visible {
-  outline: 2px solid var(--ring);
-  outline-offset: 2px;
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
 }
 
 .tabular-nums {
@@ -631,6 +633,19 @@ body {
   100% {
     background-position: -120% 0;
   }
+}
+
+@keyframes pipelineProgressSlide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.pipeline-progress-sheen {
+  animation: pipelineProgressSlide 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
 .ai-shimmer-text {

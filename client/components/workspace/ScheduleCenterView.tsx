@@ -18,6 +18,7 @@ import {
   Video,
 } from "lucide-react";
 import { useWorkspaceShell } from "./WorkspaceShellContext";
+import { useWorkspaceAccess } from "./WorkspaceAccessContext";
 import {
   Dialog,
   DialogContent,
@@ -623,7 +624,9 @@ export function ScheduleCenterView() {
     showToast,
   } = useWorkspaceShell();
 
-  const storageKey = `proxipilot.schedule.v3.${workspaceId}`;
+  // Per user and workspace, so people sharing a browser never see each other's schedule.
+  const { user } = useWorkspaceAccess();
+  const storageKey = `proxipilot.schedule.v3.${user.id}.${workspaceId}`;
 
   const events = React.useSyncExternalStore(
     subscribeSchedule,

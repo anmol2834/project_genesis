@@ -68,6 +68,8 @@ export function InviteClientView() {
   const switchAccount = async () => {
     await logout().catch(() => undefined);
     queryClient.clear();
+    // Full reload on purpose: drops every in-memory cache from the previous identity/access.
+    // eslint-disable-next-line @next/next/no-location-assign-relative-destination
     window.location.assign(loginHref);
   };
 

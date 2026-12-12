@@ -1,4 +1,4 @@
-import { createWorkspace, fetchMyWorkspaces } from "@/lib/api/client";
+import { fetchMyWorkspaces } from "@/lib/api/client";
 
 // Per-tab idempotency key: retries, double clicks and reloads of the same
 // set-up attempt resolve to the same workspace on the server. Not a secret.
@@ -25,20 +25,18 @@ export function clearOnboardingAttempt(): void {
 }
 
 /**
- * Finishes sign-up without a second form: opens the user's workspace if they
- * already belong to one (server-side memberships, never local state), and
- * otherwise creates the organization they named at sign-up. Returns the path
- * to open.
+ * Where a freshly signed-in user should land: their workspace if they already
+ * belong to one (server-side memberships, never local state), otherwise the
+ * "Create your workspace" step, which collects the organization details and
+ * its business type.
  */
-export async function openOrCreateWorkspace(input: { company: string; displayName?: string }): Promise<string> {
-  const mine = await fetchMyWorkspaces();
-  const existing = mine.workspaces.find((w) => w.id === mine.lastWorkspaceId) ?? mine.workspaces[0];
-  if (existing) return `/w/${existing.slug}`;
-  const { workspace } = await createWorkspace({
-    name: input.company.trim(),
-    idempotencyKey: onboardingAttemptKey(),
-    displayName: input.displayName?.trim() || undefined,
-  });
-  clearOnboardingAttempt();
-  return `/w/${workspace.slug}`;
+export async function postSignInPath(): Promise<string> {
+  try {
+    const mine = await fetchMyWorkspaces();
+    const existing = mine.workspaces.find((w) => w.id === mine.lastWorkspaceId) ?? mine.workspaces[0];
+    if (existing) return `/w/${existing.slug}`;
+  } catch {
+    /* fall through: onboarding re-checks and explains any problem */
+  }
+  return "/onboarding";
 }

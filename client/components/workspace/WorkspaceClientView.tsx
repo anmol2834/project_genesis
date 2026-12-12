@@ -37,7 +37,6 @@ import {
   TAX_MODES,
   buildAssistantReply,
   formatInr,
-  slugToCompanyName,
   type ChatThreadSummary,
   type KnowledgeDocItem,
   type QuoteLineItem,
@@ -62,86 +61,32 @@ import { Plan } from "../ai-elements/plan";
 import { CheckpointBanner, Confirmation } from "../ai-elements/confirmation";
 import { CodeBlock, ContextMeterPill, FileTree } from "../ai-elements/artifacts";
 import { MessageActions } from "../ai-elements/message-actions";
+import { useBusinessType } from "./WorkspaceAccessContext";
+import { BusinessTypePrompt } from "./BusinessTypeCard";
 import styles from "./WorkspaceDashboard.module.scss";
 
-function createInitialMessages(companyName: string): WorkspaceMessage[] {
+/**
+ * Opening message for a new chat. It describes only what is true for this
+ * workspace (no sample catalogs or invented citations) and suggests questions
+ * that fit how the company sells.
+ */
+function createInitialMessages(
+  companyName: string,
+  business: { catalogLabel: string; itemNounPlural: string; starterPrompts: readonly string[] }
+): WorkspaceMessage[] {
   return [
     {
-      id: "msg-seed-user",
-      role: "user",
-      timestamp: "2:03 PM, Today",
-      text: `Analyze Bharat Heavy RFQ using ${companyName}'s catalog & prepare a draft for human approval`,
-    },
-    {
-      id: "msg-seed-assistant",
+      id: "msg-welcome",
       role: "assistant",
-      timestamp: "2:03 PM, Today",
-      text: `Checked your 1,42,800-row Excel product catalog and ${companyName}'s SLA terms. Prepared Draft DRF-2026-1042 below for human review & approval before generating the Final Quote PDF:`,
-      citation: "Master_Product_Catalog_142k.xlsx · Row 48,912",
-      hasQuoteCard: true,
-      reasoning: {
-        durationLabel: "0.9s",
-        steps: [
-          `Verified isolated tenant index for ${companyName}.`,
-          "Matched SKUs across 1,42,800 Excel product rows & Q4 contract pricing.",
-          "Created Draft DRF-2026-1042 awaiting human sign-off prior to PDF generation.",
-        ],
-      },
-      chainOfThought: [
-        {
-          id: "seed-cot-1",
-          label: "Scanned 1.42L+ product records",
-          detail: "Matched ACT-48V-IND (Row 48,912) & MNT-KIT-09 (Row 48,919)",
-          status: "complete",
-        },
-        {
-          id: "seed-cot-2",
-          label: "Built Draft for Human Approval",
-          detail: "Awaiting sign-off (> ₹30k policy) before issuing Quote PDF",
-          status: "complete",
-        },
-      ],
-      toolCalls: [
-        {
-          id: "seed-tool-1",
-          toolName: "create_verified_quote_draft",
-          status: "requires-approval",
-          inputSummary: `tenant="${companyName}", client="Bharat Heavy Systems"`,
-          outputSummary: "draftId=DRF-2026-1042, awaitingHumanApproval=true",
-        },
-      ],
-      confirmation: {
-        title: "Human Approval Required Before Issuing Quote",
-        description:
-          "Review Draft DRF-2026-1042 pricing below. Click Approve & Issue to lock rates and generate your Final Quotation PDF.",
-        status: "pending",
-      },
-      sources: [
-        {
-          id: "seed-src-1",
-          label: "Master_Product_Catalog_142k.xlsx",
-          location: "Row 48,912",
-          excerpt: "ACT-48V-IND verified specs, HSN 8501.31 & ₹8,400 unit price.",
-        },
-        {
-          id: "seed-src-2",
-          label: "Enterprise_Master_SLA_2026.pdf",
-          location: "Page 4",
-          excerpt: "Standard 4-day delivery window & commissioning terms.",
-        },
-      ],
-      suggestions: [
-        "Find 48V high-torque actuator in Excel catalog",
-        "Draft formatted email to buyer",
-        "Schedule shipping tomorrow with alarms",
-      ],
+      timestamp: "Just now",
+      text: `Hi! I answer from ${companyName}'s own knowledge base: your Company Info, ${business.catalogLabel.toLowerCase()}, policies and tax rules. Ask about ${business.itemNounPlural}, prices or terms, paste an RFQ, or attach a file to draft a quote for human approval.`,
+      suggestions: [...business.starterPrompts],
     },
   ];
 }
 
 export function WorkspaceClientView() {
   const {
-    rawSlug,
     knowledgeRoute,
     companyName,
     userName,
@@ -164,6 +109,13 @@ export function WorkspaceClientView() {
     showToast,
     registerChatHandlers,
   } = useWorkspaceShell();
+  const { profile: business } = useBusinessType();
+  const requiredLabel = (slug: string) =>
+    slug === "products-services" ? business.catalogLabel : KNOWLEDGE_CATEGORIES.find((c) => c.slug === slug)?.label ?? slug;
+  const requiredDescription = (slug: string) =>
+    slug === "products-services"
+      ? business.catalogDescription
+      : KNOWLEDGE_CATEGORIES.find((c) => c.slug === slug)?.description ?? "";
 
   // Header & Subviews
   const [modelIndex, setModelIndex] = React.useState(0);
@@ -172,7 +124,7 @@ export function WorkspaceClientView() {
 
   // Interactive Conversation & Quote Card State
   const [messages, setMessages] = React.useState<WorkspaceMessage[]>(() =>
-    createInitialMessages(slugToCompanyName(rawSlug))
+    createInitialMessages(companyName, business)
   );
   const [quoteLines, setQuoteLines] = React.useState<QuoteLineItem[]>(() => [
     ...INITIAL_QUOTE_LINES,
@@ -203,7 +155,7 @@ export function WorkspaceClientView() {
 
   const currentModel = MODEL_OPTIONS[modelIndex % MODEL_OPTIONS.length];
   const currentTax = TAX_MODES[taxModeIndex % TAX_MODES.length];
-  const currentPricingLabel = "Company Docs + 1.42L SKUs";
+  const currentPricingLabel = `Company docs + ${business.catalogLabel}`;
   const currentApproval = requireApprovalFirst
     ? "Draft First · Gate > ₹30,000"
     : "Direct Draft Mode";
@@ -351,7 +303,7 @@ export function WorkspaceClientView() {
     (promptValue: string) => {
       if (!isWorkspaceUnlocked) {
         showToast(
-          "Upload Company Info & Products & Services first to unlock chat"
+          `Add Company Info & ${business.catalogLabel} first to unlock chat`
         );
         return;
       }
@@ -425,7 +377,9 @@ export function WorkspaceClientView() {
     },
     [
       attachedFiles,
+      business.catalogLabel,
       companyName,
+      currentPricingLabel,
       userName,
       currentApproval,
       isWorkspaceUnlocked,
@@ -440,10 +394,10 @@ export function WorkspaceClientView() {
     setActiveStream(null);
     setActiveView("chat");
     setStickToBottom(true);
-    setMessages(createInitialMessages(companyName));
+    setMessages(createInitialMessages(companyName, business));
     setMobileSidebarOpen(false);
     showToast("Started clean quotation session");
-  }, [companyName, setActiveView, setMobileSidebarOpen, showToast]);
+  }, [business, companyName, setActiveView, setMobileSidebarOpen, showToast]);
 
   const handleSelectThread = React.useCallback(
     (thread: ChatThreadSummary) => {
@@ -647,14 +601,15 @@ export function WorkspaceClientView() {
       id: `upload-${Date.now()}-${idx}`,
       fileName: name,
       docType: name.toLowerCase().endsWith("xlsx") ? "XLSX" : "PDF",
-      category: "Uploaded RFQ",
-      pagesOrRows: "Newly indexed",
+      category: "Chat attachment",
+      pagesOrRows: "Attached to this conversation",
       updatedAt: "Just now",
-      status: "Indexed",
+      status: "Attached",
     }));
     setKnowledgeDocs((prev) => [...newDocs, ...prev]);
     setAttachMenuOpen(false);
-    showToast(`Indexed ${names[0]} in ${companyName}`);
+    // Attachments are for this chat only; lasting knowledge goes through the Knowledge hub.
+    showToast(`Attached ${names[0]} to this chat`);
     event.target.value = "";
   };
 
@@ -837,6 +792,8 @@ export function WorkspaceClientView() {
                       </div>
                     </div>
 
+                    <BusinessTypePrompt />
+
                     <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
                       {REQUIRED_KNOWLEDGE_CATEGORIES.map((reqSlug, idx) => {
                         const meta = KNOWLEDGE_CATEGORIES.find(
@@ -884,10 +841,10 @@ export function WorkspaceClientView() {
                               )}
                               <div>
                                 <div style={{ fontSize: "0.84rem", fontWeight: 700 }}>
-                                  {meta.label}
+                                  {requiredLabel(meta.slug)}
                                 </div>
                                 <div style={{ fontSize: "0.72rem", color: "var(--text-tertiary)" }}>
-                                  {meta.description}
+                                  {requiredDescription(meta.slug)}
                                 </div>
                               </div>
                             </div>
@@ -899,7 +856,7 @@ export function WorkspaceClientView() {
                                 whiteSpace: "nowrap",
                               }}
                             >
-                              {isMissing ? "Upload Required →" : "Completed ✓"}
+                              {isMissing ? "Set up →" : "Completed ✓"}
                             </span>
                           </Link>
                         );
@@ -920,11 +877,7 @@ export function WorkspaceClientView() {
                         <Upload size={14} aria-hidden="true" />
                         <span>
                           Upload{" "}
-                          {
-                            KNOWLEDGE_CATEGORIES.find(
-                              (c) => c.slug === (missingRequiredCategories[0] ?? "company-info")
-                            )?.label
-                          }
+                          {requiredLabel(missingRequiredCategories[0] ?? "company-info")}
                         </span>
                         <ArrowRight size={14} aria-hidden="true" />
                       </Link>
@@ -1236,20 +1189,16 @@ export function WorkspaceClientView() {
                   <div className={styles.subViewHeaderRow}>
                     <div>
                       <h2 className={styles.subViewTitle} style={{ fontSize: "1.05rem" }}>
-                        {companyName} Knowledge &amp; Product Catalog
+                        {companyName} Knowledge &amp; {business.catalogLabel}
                       </h2>
                       <p className={styles.subViewMeta}>
-                        Query company policies or search 1,42,800+ Excel product rows by description
+                        Ask about your policies or find {business.itemNounPlural} by description
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                      className={styles.composerToolBtn}
-                    >
+                    <Link href={knowledgeRoute} className={styles.composerToolBtn} style={{ textDecoration: "none" }}>
                       <Upload size={14} aria-hidden="true" />
-                      <span>Upload PDF / Excel</span>
-                    </button>
+                      <span>Add knowledge</span>
+                    </Link>
                   </div>
 
                   <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
@@ -1257,7 +1206,7 @@ export function WorkspaceClientView() {
                       type="text"
                       value={librarySearch}
                       onChange={(e) => setLibrarySearch(e.target.value)}
-                      placeholder="Filter indexed files or type an indirect product description (e.g. 48V conveyor motor)..."
+                      placeholder={`Filter files or describe a ${business.itemNoun} in your own words…`}
                       className={styles.commandInput}
                       style={{ flex: 1, minWidth: "220px" }}
                     />
@@ -1266,8 +1215,8 @@ export function WorkspaceClientView() {
                       onClick={() =>
                         submitPrompt(
                           librarySearch.trim()
-                            ? `Find full product details and Excel row for: ${librarySearch.trim()}`
-                            : "Find 48V high-torque conveyor actuator inside Master_Product_Catalog_142k.xlsx"
+                            ? `Find the ${business.itemNoun} that matches: ${librarySearch.trim()}`
+                            : business.starterPrompts[0]
                         )
                       }
                       className={styles.sendActionBtn}
@@ -1276,12 +1225,31 @@ export function WorkspaceClientView() {
                     </button>
                   </div>
 
+                  {filteredKnowledgeDocs.length === 0 ? (
+                    <div className={styles.subViewCard} style={{ textAlign: "center" }}>
+                      <p className={styles.subViewTitle}>
+                        {librarySearch.trim() ? "No files match that filter" : "Nothing in your knowledge base yet"}
+                      </p>
+                      <p className={styles.subViewMeta}>
+                        {librarySearch.trim()
+                          ? "Try another word, or ask the AI directly."
+                          : `Add Company Info and your ${business.catalogLabel.toLowerCase()} in the Knowledge hub. Drop files there and we'll sort them for you.`}
+                      </p>
+                      {!librarySearch.trim() ? (
+                        <Link href={knowledgeRoute} className={styles.sendActionBtn} style={{ textDecoration: "none", alignSelf: "center", marginTop: 8 }}>
+                          <Upload size={14} aria-hidden="true" />
+                          <span>Open Knowledge hub</span>
+                        </Link>
+                      ) : null}
+                    </div>
+                  ) : null}
+
                   <div className={styles.panelViewGrid}>
                     {filteredKnowledgeDocs.map((doc) => (
                       <div key={doc.id} className={styles.subViewCard}>
                         <div className={styles.subViewHeaderRow}>
                           <span className={styles.subViewTitle}>{doc.fileName}</span>
-                          <span className={styles.statusPillApproved}>
+                          <span className={doc.status === "Needs mapping" ? styles.statusPillPending : styles.statusPillApproved}>
                             {doc.status}
                           </span>
                         </div>
@@ -1648,7 +1616,7 @@ export function WorkspaceClientView() {
                 placeholder={
                   isWorkspaceUnlocked
                     ? "Ask anything about your company, search lakhs of products in Excel, draft emails, upload an RFQ, or schedule alarms..."
-                    : "Upload Company Info and Products & Services in Knowledge & Catalog to unlock chat..."
+                    : `Add Company Info and ${business.catalogLabel} in Knowledge & Catalog to unlock chat...`
                 }
                 aria-label="Ask proxipilot anything"
                 className={styles.composerTextarea}

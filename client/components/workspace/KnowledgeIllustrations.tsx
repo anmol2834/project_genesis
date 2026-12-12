@@ -5,11 +5,9 @@ import {
   BadgePercent,
   BookOpenCheck,
   Building2,
-  Database,
   HelpCircle,
   PackageCheck,
   Palette,
-  ReceiptIndianRupee,
   ShieldCheck,
 } from "lucide-react";
 import type { KnowledgeCategorySlug } from "./workspace-data";
@@ -205,12 +203,8 @@ export function CategoryIconBadge({
       return <BadgePercent size={size} aria-hidden="true" />;
     case "faqs-playbooks":
       return <HelpCircle size={size} aria-hidden="true" />;
-    case "tax-billing":
-      return <ReceiptIndianRupee size={size} aria-hidden="true" />;
     case "brand-collateral":
       return <Palette size={size} aria-hidden="true" />;
-    case "custom-datasets":
-      return <Database size={size} aria-hidden="true" />;
     default:
       return <BookOpenCheck size={size} aria-hidden="true" />;
   }

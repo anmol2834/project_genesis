@@ -19,6 +19,7 @@ import {
   type WorkspaceIntegrationItem,
 } from "./workspace-data";
 import { useWorkspaceShell } from "./WorkspaceShellContext";
+import { useWorkspaceAccess } from "./WorkspaceAccessContext";
 import {
   Dialog,
   DialogContent,
@@ -191,7 +192,9 @@ export function IntegrationsCenterView() {
     showToast,
   } = useWorkspaceShell();
 
-  const storageKey = `proxipilot.integrations.${workspaceId}`;
+  // Per user and workspace, so people sharing a browser never see each other's settings.
+  const { user } = useWorkspaceAccess();
+  const storageKey = `proxipilot.integrations.${user.id}.${workspaceId}`;
 
   const integrations = React.useSyncExternalStore(
     subscribeIntegrations,

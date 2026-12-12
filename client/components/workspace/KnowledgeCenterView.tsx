@@ -4,22 +4,40 @@ import * as React from "react";
 import Link from "next/link";
 import {
   ArrowRight,
-  CheckCircle2,
+  BookOpenCheck,
+  Layers,
+  Menu,
   PanelLeft,
+  Plus,
   SlidersHorizontal,
+  Sparkles,
   UploadCloud,
 } from "lucide-react";
-import {
-  KNOWLEDGE_CATEGORIES,
-  REQUIRED_KNOWLEDGE_CATEGORIES,
-  inferKnowledgeCategory,
-  type KnowledgeCategorySlug,
-} from "./workspace-data";
+import type { KnowledgeCategorySlug } from "./workspace-data";
+
+const CATEGORY_ICON_TONE: Record<KnowledgeCategorySlug, string> = {
+  "company-info":
+    "bg-indigo-500/12 text-indigo-600 ring-1 ring-indigo-500/20 dark:bg-indigo-500/15 dark:text-indigo-400",
+  "products-services":
+    "bg-violet-500/12 text-violet-600 ring-1 ring-violet-500/20 dark:bg-violet-500/15 dark:text-violet-400",
+  "policies-sla":
+    "bg-emerald-500/12 text-emerald-600 ring-1 ring-emerald-500/20 dark:bg-emerald-500/15 dark:text-emerald-400",
+  "coupons-offers":
+    "bg-amber-500/12 text-amber-600 ring-1 ring-amber-500/20 dark:bg-amber-500/15 dark:text-amber-400",
+  "faqs-playbooks":
+    "bg-sky-500/12 text-sky-600 ring-1 ring-sky-500/20 dark:bg-sky-500/15 dark:text-sky-400",
+  "brand-collateral":
+    "bg-rose-500/12 text-rose-600 ring-1 ring-rose-500/20 dark:bg-rose-500/15 dark:text-rose-400",
+};
+import { useKnowledgeContext } from "@/lib/knowledge/KnowledgeProvider";
+import { useKnowledgeOverview } from "@/lib/knowledge/hooks";
+import { KNOWLEDGE_CATEGORIES } from "./workspace-data";
 import { useWorkspaceShell } from "./WorkspaceShellContext";
-import {
-  CategoryIconBadge,
-  KnowledgeHeroIllustration,
-} from "./KnowledgeIllustrations";
+import { useBusinessType } from "./WorkspaceAccessContext";
+import { BusinessTypePrompt } from "./BusinessTypeCard";
+import { KnowledgeNextStepBanner } from "./KnowledgeNextStepBanner";
+import { CategoryIconBadge } from "./KnowledgeIllustrations";
+import { KnowledgeAnswerCheck } from "./KnowledgeAnswerCheck";
 import styles from "./KnowledgeCenter.module.scss";
 
 export function KnowledgeCenterView() {
@@ -27,295 +45,272 @@ export function KnowledgeCenterView() {
     rawSlug,
     companyName,
     sidebarCollapsed,
+    setSidebarCollapsed,
     setMobileSidebarOpen,
     setMobileInspectorOpen,
-    knowledgeDocs,
-    uploadedCategories,
-    missingRequiredCategories,
-    isWorkspaceUnlocked,
-    askAiInWorkspace,
   } = useWorkspaceShell();
+  const { permissions } = useKnowledgeContext();
+  const { data: overview } = useKnowledgeOverview();
+  const { profile, businessType } = useBusinessType();
 
-  const categoryCounts = React.useMemo(() => {
-    const counts = new Map<KnowledgeCategorySlug, number>();
-    for (const cat of KNOWLEDGE_CATEGORIES) counts.set(cat.slug, 0);
-    for (const doc of knowledgeDocs) {
-      const slug =
-        doc.categorySlug ?? inferKnowledgeCategory(doc.fileName || doc.category);
-      counts.set(slug, (counts.get(slug) ?? 0) + 1);
-    }
-    return counts;
-  }, [knowledgeDocs]);
-
-  const coveredCategoriesCount = React.useMemo(() => {
-    let count = 0;
-    for (const val of categoryCounts.values()) {
-      if (val > 0) count++;
-    }
-    return count;
-  }, [categoryCounts]);
-
-  const readinessPct = Math.min(
-    100,
-    Math.round((coveredCategoriesCount / KNOWLEDGE_CATEGORIES.length) * 100)
+  // Required first, then what matters most for how this company sells, then the rest.
+  const orderedCategories = React.useMemo(() => {
+    const rank = (slug: string, required?: boolean) => {
+      if (required) return 0;
+      const i = profile.suggestedCategories.indexOf(slug);
+      return i === -1 ? 100 : 1 + i;
+    };
+    return [...KNOWLEDGE_CATEGORIES].sort((a, b) => rank(a.slug, a.required) - rank(b.slug, b.required));
+  }, [profile]);
+  const recommended = React.useMemo(
+    () => new Set(businessType ? profile.suggestedCategories.slice(0, 2) : []),
+    [businessType, profile],
   );
-
-  const totalVectorChunks = React.useMemo(
-    () =>
-      knowledgeDocs.reduce((sum, doc) => sum + (doc.chunksCount ?? 24), 0),
-    [knowledgeDocs]
-  );
-
-  const pinnedCount = React.useMemo(
-    () => knowledgeDocs.filter((doc) => doc.priorityPinned).length,
-    [knowledgeDocs]
-  );
-
-  // Sequential guided upload progression:
-  // Starts with Products & Services, then advances cleanly to the next category once uploaded.
-  const nextUploadCategory = React.useMemo(() => {
-    const pending = KNOWLEDGE_CATEGORIES.find(
-      (cat) => !uploadedCategories.includes(cat.slug)
-    );
-    return pending ?? KNOWLEDGE_CATEGORIES[0];
-  }, [uploadedCategories]);
-
-  const allCategoriesUploaded =
-    uploadedCategories.length >= KNOWLEDGE_CATEGORIES.length;
 
   const baseKnowledgePath = `/w/${encodeURIComponent(rawSlug)}/knowledge`;
 
+  const categoryMap = React.useMemo(() => {
+    const map = new Map<
+      string,
+      NonNullable<typeof overview>["categories"][number]
+    >();
+    if (!overview) return map;
+    for (const c of overview.categories) map.set(c.slug, c);
+    return map;
+  }, [overview]);
+
+  const nextActionCategory = !overview?.companyInfoCompleted
+    ? "company-info"
+    : "products-services";
+
   return (
-    <main className={styles.knowledgeStage}>
+    <div className={styles.knowledgeStage}>
       <div className={styles.knowledgeFrame}>
-        {/* Minimal Utility Bar (NO Chat Header / Chatbox / Input Box) */}
         <header className={styles.utilityTopBar}>
           <div className={styles.utilityLeftCluster}>
+            {sidebarCollapsed && (
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed(false)}
+                aria-label="Open workspace navigation"
+                className={styles.desktopReopenBtn}
+              >
+                <PanelLeft className="h-4 w-4" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setMobileSidebarOpen(true)}
+              aria-label="Open menu"
               className={styles.drawerTriggerMobile}
-              aria-label="Open workspace navigation"
             >
-              <PanelLeft size={16} aria-hidden="true" />
+              <Menu className="h-4 w-4" />
             </button>
-
-            {sidebarCollapsed ? (
-              <button
-                type="button"
-                onClick={() => setMobileSidebarOpen(true)}
-                className={styles.desktopReopenBtn}
-                aria-label="Open sidebar drawer"
-              >
-                <PanelLeft size={16} aria-hidden="true" />
-              </button>
-            ) : null}
-
-            <span className={styles.breadcrumbPill}>
-              <span className={styles.liveDot} aria-hidden="true" />
-              <span>
-                <span className="hidden sm:inline">{companyName} · </span>
-                Knowledge &amp; Catalog
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-600/10 text-indigo-600 ring-1 ring-indigo-500/20 sm:flex dark:bg-indigo-500/15 dark:text-indigo-400">
+                <BookOpenCheck className="h-4.5 w-4.5" aria-hidden="true" />
               </span>
-            </span>
+              <div className="min-w-0">
+                <h1 className="truncate text-sm font-semibold tracking-tight text-foreground sm:text-base">
+                  Knowledge &amp; Catalog
+                </h1>
+                <p className="truncate text-[11px] text-muted-foreground sm:text-xs">
+                  {companyName} · {businessType ? `${profile.label} · ` : ""}Profile, {profile.itemNounPlural}, policies &amp; tax rules
+                </p>
+              </div>
+            </div>
           </div>
 
           <div className={styles.utilityRightCluster}>
-            {isWorkspaceUnlocked ? (
-              <button
-                type="button"
-                onClick={() =>
-                  askAiInWorkspace(
-                    `Summarize ${companyName}'s uploaded company info, products, policies, offers, and GST rules`
-                  )
-                }
-                className={styles.secondaryNavBtn}
-              >
-                <span className="hidden sm:inline">Test in Chat</span>
-                <span className="sm:hidden">Chat</span>
-                <ArrowRight size={14} aria-hidden="true" />
-              </button>
-            ) : (
-              <span className={styles.stepBadge}>
-                Required setup:{" "}
-                {REQUIRED_KNOWLEDGE_CATEGORIES.length -
-                  missingRequiredCategories.length}
-                /{REQUIRED_KNOWLEDGE_CATEGORIES.length}
-              </span>
-            )}
-
+            <Link
+              href={`${baseKnowledgePath}/${nextActionCategory}/upload`}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-indigo-700 dark:bg-indigo-500 dark:hover:bg-indigo-600"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>Add Knowledge</span>
+            </Link>
             <button
               type="button"
               onClick={() => setMobileInspectorOpen(true)}
               className={styles.inspectorTriggerMobile}
-              aria-label="Open workspace inspector controls"
+              aria-label="Open workspace panel"
             >
-              <SlidersHorizontal size={16} aria-hidden="true" />
+              <SlidersHorizontal className="h-4 w-4" />
             </button>
           </div>
         </header>
 
-        {/* Scrollable Overview Body */}
         <div className={styles.knowledgeScroller}>
-          {/* Hero Card with Single Progressive CTA Button & Custom Illustration */}
-          <section
-            className={styles.heroCard}
-            aria-label="Knowledge hub overview"
-          >
-            <div>
-              <h1 className={styles.heroTitle} style={{ marginTop: 0 }}>
-                Organize every company catalog, policy, offer &amp; price book
-              </h1>
-              <p className={styles.heroSubtitle}>
-                {isWorkspaceUnlocked
-                  ? `Company Info and Products & Services are verified for ${companyName}. Open any category to browse or upload additional business data.`
-                  : `Complete both required categories (Company Info and Products & Services) step by step to unlock full AI Chat, Quoting, Reminders & Workflows for ${companyName}.`}
-              </p>
+          <div className="flex w-full min-w-0 flex-col gap-3">
+          <BusinessTypePrompt />
 
-              <div className={styles.heroCtaRow}>
-                <Link
-                  href={`${baseKnowledgePath}/${nextUploadCategory.slug}/upload`}
-                  className={styles.primaryLinkBtn}
-                >
-                  <UploadCloud size={15} aria-hidden="true" />
-                  <span>
-                    {allCategoriesUploaded
-                      ? `Upload More ${nextUploadCategory.label}`
-                      : `Upload ${nextUploadCategory.label}`}
-                  </span>
-                  <ArrowRight size={14} aria-hidden="true" />
-                </Link>
-              </div>
+          <KnowledgeNextStepBanner
+            overview={overview}
+            orderedCategories={orderedCategories}
+            profile={profile}
+            baseKnowledgePath={baseKnowledgePath}
+            canAdd={permissions.canEditDrafts}
+          />
 
-              <div className={styles.heroStatsRow}>
-                <div className={styles.statTile}>
-                  <span className={styles.statValue}>
-                    {knowledgeDocs.length}
-                  </span>
-                  <span className={styles.statLabel}>Live Sources</span>
-                </div>
-                <div className={styles.statTile}>
-                  <span className={styles.statValue}>
-                    {coveredCategoriesCount}/{KNOWLEDGE_CATEGORIES.length}
-                  </span>
-                  <span className={styles.statLabel}>Categories Active</span>
-                </div>
-                <div className={styles.statTile}>
-                  <span className={styles.statValue}>
-                    {totalVectorChunks.toLocaleString("en-IN")}
-                  </span>
-                  <span className={styles.statLabel}>Indexed Chunks</span>
-                </div>
-                <div className={styles.statTile}>
-                  <span className={styles.statValue}>{pinnedCount}</span>
-                  <span className={styles.statLabel}>Pinned Priority</span>
-                </div>
-              </div>
-            </div>
-
-            <div className={styles.heroVisualWrap}>
-              <KnowledgeHeroIllustration />
-              <span className={styles.readinessPill}>
-                <CheckCircle2 size={13} color="#10b981" aria-hidden="true" />
-                <span>AI Quote Readiness: {readinessPct}% Covered</span>
-              </span>
-            </div>
-          </section>
-
-          {/* Clean Company Knowledge Category Directory */}
-          <section aria-label="Knowledge categories">
-            <div
-              className={styles.sectionHeaderRow}
-              style={{ marginBottom: "12px" }}
+          {/* Files that still need a person: a blocking problem, or publishing by an owner/admin.
+              Column mapping itself is automatic and never listed here. */}
+          {overview && overview.reviewQueue.length > 0 && (
+            <section
+              aria-label="Files needing attention"
+              className="overflow-hidden rounded-2xl border border-amber-300/70 bg-amber-50/70 shadow-xs dark:border-amber-800/60 dark:bg-amber-950/25"
             >
-              <div>
-                <h2 className={styles.sectionHeading}>
-                  Company Knowledge Categories
+              <div className="flex items-center justify-between border-b border-amber-200/80 px-3.5 py-2.5 dark:border-amber-800/50">
+                <h2 className="text-[11px] font-semibold tracking-wide text-amber-900 uppercase dark:text-amber-200">
+                  Files Needing Attention ({overview.reviewQueue.length})
                 </h2>
-                <span className={styles.sectionSubtext}>
-                  Open any category to browse its uploaded data or upload new files
-                </span>
               </div>
-              <span className={styles.stepBadge}>
-                Next recommended: {nextUploadCategory.label}
+              <div className="space-y-2 p-3">
+                {overview.reviewQueue.map((item) => (
+                  <div
+                    key={item.importId}
+                    className="flex flex-col gap-2 rounded-xl border border-amber-200/80 bg-card p-3 sm:flex-row sm:items-center sm:justify-between dark:border-amber-800/60"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-semibold text-foreground">
+                        {item.sourceName}
+                      </p>
+                      <p className="text-[11px] text-muted-foreground">
+                        {item.issueCount > 0
+                          ? `${item.headline} · ${item.issueCount} ${item.issueCount === 1 ? "issue" : "issues"} to fix`
+                          : item.headline}
+                      </p>
+                    </div>
+                    <Link
+                      href={`${baseKnowledgePath}/imports/${encodeURIComponent(
+                        item.importId
+                      )}`}
+                      className="inline-flex min-h-[32px] shrink-0 items-center gap-1 rounded-lg bg-amber-900 px-3 py-1 text-xs font-medium text-white hover:bg-amber-800 dark:bg-amber-400 dark:text-slate-950"
+                    >
+                      {item.issueCount > 0 ? "Review" : "Publish"}
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </Link>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* All Knowledge Categories Grid */}
+          <section
+            aria-label="Knowledge categories"
+            className="min-w-0 overflow-hidden rounded-2xl border border-border bg-card shadow-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/75 bg-gradient-to-r from-indigo-500/[0.04] via-card to-card px-3.5 py-2.5 dark:from-indigo-500/[0.08]">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-600/10 text-indigo-600 ring-1 ring-indigo-500/20 dark:bg-indigo-500/15 dark:text-indigo-400">
+                  <Layers className="h-4 w-4" aria-hidden="true" />
+                </span>
+                <div className="min-w-0">
+                  <h2 className="text-sm font-semibold tracking-tight text-foreground">
+                    Knowledge Categories
+                  </h2>
+                  <p className="text-[11px] text-muted-foreground">
+                    Choose a category to browse entries or upload documents.
+                  </p>
+                </div>
+              </div>
+              <span className="inline-flex items-center rounded-full border border-border bg-muted/40 px-2.5 py-0.5 text-[11px] font-semibold text-muted-foreground tabular-nums">
+                {overview?.totalSources ?? 0} total{" "}
+                {(overview?.totalSources ?? 0) === 1 ? "source" : "sources"}
               </span>
             </div>
 
-            <div className={styles.categoryGrid}>
-              {KNOWLEDGE_CATEGORIES.map((cat) => {
-                const count = categoryCounts.get(cat.slug) ?? 0;
-                const isNextRecommended =
-                  !allCategoriesUploaded &&
-                  cat.slug === nextUploadCategory.slug;
-                const isDone = uploadedCategories.includes(cat.slug);
+            <div className="grid gap-2.5 p-3 sm:grid-cols-2 sm:p-3.5">
+              {orderedCategories.map((cat) => {
+                const summary = categoryMap.get(cat.slug);
+                const count = summary?.sourceCount ?? 0;
+                const isCatalog = cat.slug === "products-services";
+                const label = isCatalog ? profile.catalogLabel : cat.label;
+                const description = isCatalog ? profile.catalogDescription : cat.description;
 
                 return (
-                  <Link
+                  <article
                     key={cat.slug}
-                    href={`${baseKnowledgePath}/${cat.slug}`}
-                    className={`${styles.categoryCardBtn} ${
-                      isNextRecommended ? styles.categoryCardNextStep : ""
-                    }`}
+                    className="group flex flex-col justify-between gap-3 rounded-xl border border-border bg-slate-50/75 p-3.5 transition-all hover:border-indigo-400/70 hover:bg-card hover:shadow-sm dark:bg-slate-900/45 dark:hover:border-indigo-500/60 dark:hover:bg-slate-900/80"
                   >
-                    <div className={styles.categoryTopLine}>
+                    <div className="flex min-w-0 items-start gap-3">
                       <span
-                        className={styles.categoryIconWrap}
-                        style={{
-                          background: `${cat.accentColor}22`,
-                          color: cat.accentColor,
-                        }}
+                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${CATEGORY_ICON_TONE[cat.slug]}`}
                       >
-                        <CategoryIconBadge slug={cat.slug} />
+                        <CategoryIconBadge slug={cat.slug} size={17} />
                       </span>
-                      <span className={styles.categoryCountPill}>
-                        {count} {count === 1 ? "item" : "items"}
-                      </span>
-                    </div>
-
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px", flexWrap: "wrap" }}>
-                      <span className={styles.categoryTitle}>{cat.label}</span>
-                      <div style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
-                        {cat.isTabular ? (
-                          <span className={styles.tabularBadge}>Table</span>
-                        ) : null}
-                        {cat.required ? (
-                          <span
-                            style={{
-                              fontSize: "0.64rem",
-                              fontWeight: 700,
-                              padding: "2px 6px",
-                              borderRadius: "9999px",
-                              background: isDone
-                                ? "rgba(16, 185, 129, 0.14)"
-                                : "rgba(245, 158, 11, 0.16)",
-                              color: isDone ? "#10b981" : "#f59e0b",
-                              flexShrink: 0,
-                            }}
-                          >
-                            {isDone ? "Required ✓" : "Required"}
-                          </span>
-                        ) : null}
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <h3 className="text-xs font-semibold text-foreground sm:text-sm">
+                            {label}
+                          </h3>
+                          {cat.required && (
+                            <span className="rounded-full bg-sky-500/12 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                              Required
+                            </span>
+                          )}
+                          {recommended.has(cat.slug) && (
+                            <span className="inline-flex items-center gap-0.5 rounded-full bg-violet-500/12 px-2 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
+                              <Sparkles className="h-2.5 w-2.5" />
+                              Recommended
+                            </span>
+                          )}
+                          {cat.manualOnly && (
+                            <span className="rounded-full border border-border bg-card px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                              Manual Entry
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-muted-foreground sm:text-xs">
+                          {description}
+                        </p>
                       </div>
                     </div>
-                    <span className={styles.categoryDesc}>{cat.description}</span>
 
-                    <div className={styles.categoryActionHint}>
-                      <span>
-                        {isDone
-                          ? "Uploaded · Open"
-                          : isNextRecommended
-                            ? "Recommended first"
-                            : "Open category"}
-                      </span>
-                      <ArrowRight size={13} aria-hidden="true" />
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/75 pt-2.5">
+                      <div className="flex items-center gap-2 text-xs">
+                        <span className="inline-flex items-center gap-1.5 font-medium text-foreground tabular-nums">
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${
+                              count > 0 ? "bg-emerald-500" : "bg-muted-foreground/40"
+                            }`}
+                          />
+                          {count} {count === 1 ? "item" : "items"}
+                        </span>
+                        {summary && summary.pendingReviewCount > 0 && (
+                          <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                            {summary.pendingReviewCount} pending
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <Link
+                          href={`${baseKnowledgePath}/${cat.slug}/upload`}
+                          className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground shadow-2xs transition-colors hover:border-indigo-400/60 hover:text-indigo-600 dark:hover:text-indigo-400"
+                        >
+                          <UploadCloud className="h-3.5 w-3.5" />
+                          <span>{cat.manualOnly ? "Edit" : "Add"}</span>
+                        </Link>
+                        <Link
+                          href={`${baseKnowledgePath}/${cat.slug}`}
+                          className="inline-flex min-h-[32px] items-center gap-1 rounded-lg bg-indigo-600/10 px-2.5 py-1 text-xs font-semibold text-indigo-700 transition-colors hover:bg-indigo-600 hover:text-white dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500 dark:hover:text-white"
+                        >
+                          <span>Open</span>
+                          <ArrowRight className="h-3.5 w-3.5" />
+                        </Link>
+                      </div>
                     </div>
-                  </Link>
+                  </article>
                 );
               })}
             </div>
           </section>
+
+          {(overview?.counts?.publishedSources ?? 0) > 0 ? <KnowledgeAnswerCheck /> : null}
+          </div>
         </div>
       </div>
-    </main>
+    </div>
   );
 }

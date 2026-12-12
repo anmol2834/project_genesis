@@ -17,6 +17,7 @@ import {
   workspaceQueryKeys,
 } from "@/lib/query/query-client";
 import { useCan, useWorkspaceAccess } from "./WorkspaceAccessContext";
+import { AuditLogPanel } from "./AuditLogPanel";
 
 interface StreamedDiagnosticEvent {
   receivedAt: string;
@@ -128,6 +129,8 @@ export function DiagnosticsClientView() {
       closedCleanly = true;
       setStreamState("closed");
       source.close();
+      // Full reload on purpose: drops every in-memory cache from the previous identity/access.
+      // eslint-disable-next-line @next/next/no-location-assign-relative-destination
       window.location.assign("/app");
     });
     for (const eventName of ["queued", "running", "completed", "failed"]) {
@@ -285,6 +288,8 @@ export function DiagnosticsClientView() {
           </div>
         )}
       </section>
+
+      <AuditLogPanel />
     </main>
   );
 }

@@ -7,7 +7,6 @@ import { useTheme } from "next-themes";
 import { CheckCircle2, Copy, UserPlus, X } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  ApiClientError,
   createInvitation,
   fetchWorkspaceInvitations,
   fetchWorkspaceMembers,
@@ -18,12 +17,13 @@ import {
   type WorkspaceRole,
 } from "@/lib/api/client";
 import { workspaceQueryKeys } from "@/lib/query/query-client";
+import { describeApiError } from "@/lib/api/errors";
 import { clearLegacyWorkspaceStorage } from "@/components/auth/auth-messages";
 import { useCan, useWorkspaceAccess } from "./WorkspaceAccessContext";
 import {
   CHAT_HISTORY_SEED,
-  INITIAL_KNOWLEDGE_DOCS,
   INITIAL_SCHEDULES,
+  KNOWLEDGE_CATEGORIES,
   REQUIRED_KNOWLEDGE_CATEGORIES,
   type ChatThreadSummary,
   type KnowledgeCategorySlug,
@@ -31,8 +31,10 @@ import {
   type ScheduleReminderItem,
   type WorkspaceToolItem,
 } from "./workspace-data";
+import { useAllKnowledgeSources, useKnowledgeOverview } from "@/lib/knowledge/hooks";
 import { WorkspaceSidebar, type CenterViewMode } from "./WorkspaceSidebar";
 import { WorkspaceInspector } from "./WorkspaceInspector";
+import { TeamMemberList } from "./TeamMemberList";
 import styles from "./WorkspaceDashboard.module.scss";
 
 export type PendingChatIntent =
@@ -176,12 +178,48 @@ export function WorkspaceShellProvider({
   );
   const [activeToolId, setActiveToolId] = React.useState("company-product-qa");
 
-  const [knowledgeDocs, setKnowledgeDocs] = React.useState<KnowledgeDocItem[]>(
-    () => [...INITIAL_KNOWLEDGE_DOCS]
-  );
-  const [uploadedCategories, setUploadedCategories] = React.useState<
+  // The library shows this workspace's real knowledge sources (never demo
+  // data), plus files attached to chat during this visit.
+  const [chatAttachments, setKnowledgeDocs] = React.useState<KnowledgeDocItem[]>([]);
+  const { data: allSources } = useAllKnowledgeSources();
+  const knowledgeDocs = React.useMemo<KnowledgeDocItem[]>(() => {
+    const fromSources = (allSources ?? []).map<KnowledgeDocItem>((src) => {
+      const meta = KNOWLEDGE_CATEGORIES.find((c) => c.slug === src.categorySlug);
+      const docType: KnowledgeDocItem["docType"] =
+        src.docType === "MANUAL"
+          ? "SNIPPET"
+          : src.docType === "XLS" || src.docType === "XLSX"
+            ? "XLSX"
+            : src.docType === "MD"
+              ? "PDF"
+              : src.docType;
+      return {
+        id: src.sourceId,
+        fileName: src.displayName,
+        docType,
+        category: meta?.label ?? src.categorySlug,
+        categorySlug: src.categorySlug,
+        pagesOrRows: src.recordCount > 0 ? `${src.recordCount} ${src.recordCount === 1 ? "record" : "records"}` : src.summary,
+        updatedAt: src.uploadedAt,
+        status: src.importState === "needs_review" ? "Needs mapping" : "Ready",
+        tags: src.tags,
+      };
+    });
+    return [...chatAttachments, ...fromSources];
+  }, [allSources, chatAttachments]);
+  // Completion comes from the knowledge store itself (what was actually
+  // added), plus anything marked explicitly during this visit.
+  const { data: knowledgeOverview } = useKnowledgeOverview();
+  const [markedCategories, setUploadedCategories] = React.useState<
     KnowledgeCategorySlug[]
   >([]);
+  const uploadedCategories = React.useMemo<KnowledgeCategorySlug[]>(() => {
+    const done = new Set<KnowledgeCategorySlug>(markedCategories);
+    for (const c of knowledgeOverview?.categories ?? []) {
+      if (c.onboardingSatisfied) done.add(c.slug);
+    }
+    return [...done];
+  }, [knowledgeOverview, markedCategories]);
   const missingRequiredCategories = React.useMemo(
     () =>
       REQUIRED_KNOWLEDGE_CATEGORIES.filter(
@@ -453,7 +491,7 @@ export function WorkspaceShellProvider({
     },
     onError: (error) => {
       showToast(
-        error instanceof ApiClientError ? error.message : "Could not create the invitation"
+        describeApiError(error, "Could not create the invitation")
       );
     },
   });
@@ -468,7 +506,7 @@ export function WorkspaceShellProvider({
     },
     onError: (error) => {
       showToast(
-        error instanceof ApiClientError ? error.message : "Could not revoke the invitation"
+        describeApiError(error, "Could not revoke the invitation")
       );
     },
   });
@@ -1075,45 +1113,12 @@ export function WorkspaceShellProvider({
                     </div>
                   ) : null}
 
-                  <div
-                    style={{
-                      borderTop: "1px solid var(--border-subtle)",
-                      paddingTop: "10px",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: "6px",
-                    }}
-                  >
-                    <span className={styles.messageMetaTime}>
-                      {membersQuery.isLoading
-                        ? "Loading members…"
-                        : membersQuery.isError
-                          ? "Could not load members"
-                          : `Current workspace members (${members.length})`}
-                    </span>
-                    {members.map((m) => (
-                      <div
-                        key={m.userId}
-                        className={styles.subViewHeaderRow}
-                        style={{
-                          padding: "6px 10px",
-                          borderRadius: "10px",
-                          background: "var(--surface-sheet-muted)",
-                        }}
-                      >
-                        <div style={{ minWidth: 0 }}>
-                          <div className={styles.subViewTitle} style={{ fontSize: "0.78rem" }}>
-                            {m.displayName || m.email || "Member"}
-                            {m.isYou ? " (you)" : ""}
-                          </div>
-                          <div className={styles.messageMetaTime}>{m.email}</div>
-                        </div>
-                        <span className={styles.statusPillApproved}>
-                          {m.role.charAt(0).toUpperCase() + m.role.slice(1)}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
+                  <TeamMemberList
+                    members={members}
+                    isLoading={membersQuery.isLoading}
+                    isError={membersQuery.isError}
+                    onToast={showToast}
+                  />
                 </motion.div>
               </motion.div>
             ) : null}

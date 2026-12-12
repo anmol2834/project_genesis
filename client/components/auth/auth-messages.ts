@@ -55,6 +55,8 @@ export function clearLegacyWorkspaceStorage(): void {
     for (let i = 0; i < window.localStorage.length; i += 1) {
       const key = window.localStorage.key(i);
       if (key?.startsWith("proxipilot:")) keys.push(key);
+      // Older builds keyed schedule/integration settings by workspace only (not per user).
+      if (key && /^proxipilot\.(integrations|schedule\.v3)\.[0-9a-f-]{36}$/i.test(key)) keys.push(key);
     }
     keys.forEach((key) => window.localStorage.removeItem(key));
   } catch {

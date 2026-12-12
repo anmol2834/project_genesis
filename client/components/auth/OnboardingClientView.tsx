@@ -9,26 +9,41 @@ import { AlertCircle, ArrowRight, CheckCircle2 } from "lucide-react";
 import { AuthSplitShell } from "./AuthSplitShell";
 import { SIGNUP_SHOWCASE_MODES, toWorkspaceSlug } from "./auth-data";
 import { INVITATION_ERROR_MESSAGES } from "./auth-messages";
+import { BusinessTypePicker } from "./BusinessTypePicker";
 import {
   acceptInvitation,
   ApiClientError,
   buildLoginUrl,
   createWorkspace,
   fetchMyInvitations,
+  type BusinessType,
   type SessionUser,
 } from "@/lib/api/client";
+import { isBusinessType } from "@/lib/business-type";
 import { workspaceQueryKeys } from "@/lib/query/query-client";
-import { clearOnboardingAttempt, onboardingAttemptKey, openOrCreateWorkspace } from "./workspace-setup";
+import { clearOnboardingAttempt, onboardingAttemptKey } from "./workspace-setup";
 import styles from "./AuthLayout.module.scss";
 
 const EXPO_EASE = [0.16, 1, 0.3, 1] as const;
 
+type FieldError = "name" | "company" | "businessType" | null;
+
+/**
+ * "Create your workspace": the second half of sign-up. Collects only what the
+ * workspace needs: the person's name, the organization's name and whether it
+ * sells products, services or both. Pending invitations are offered first.
+ */
 export function OnboardingClientView({ user }: { user: SessionUser }) {
   const router = useRouter();
   const queryClient = useQueryClient();
   const searchParams = useSearchParams();
   const [companyName, setCompanyName] = React.useState(searchParams.get("company") ?? "");
   const [fullName, setFullName] = React.useState(searchParams.get("name") ?? user.displayName ?? "");
+  const initialType = searchParams.get("type");
+  const [businessType, setBusinessType] = React.useState<BusinessType | null>(
+    isBusinessType(initialType) ? initialType : null,
+  );
+  const [fieldError, setFieldError] = React.useState<FieldError>(null);
   const [notice, setNotice] = React.useState<{ tone: "error" | "info"; text: string } | null>(null);
 
   const invitations = useQuery({
@@ -45,10 +60,11 @@ export function OnboardingClientView({ user }: { user: SessionUser }) {
   };
 
   const create = useMutation({
-    mutationFn: () =>
+    mutationFn: (type: BusinessType) =>
       createWorkspace({
         name: companyName.trim(),
         idempotencyKey: onboardingAttemptKey(),
+        businessType: type,
         displayName: fullName.trim() || undefined,
       }),
     onSuccess: ({ workspace }) => {
@@ -86,55 +102,34 @@ export function OnboardingClientView({ user }: { user: SessionUser }) {
     },
   });
 
-  // Arriving from sign-up (e.g. Google) with the company already chosen:
-  // finish automatically unless there are invitations to choose from.
-  const autoRequested = searchParams.get("auto") === "1";
-  const autoStarted = React.useRef(false);
-  const autoCreate = useMutation({
-    mutationFn: () => openOrCreateWorkspace({ company: companyName, displayName: fullName }),
-    onSuccess: (target) => {
-      void queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.myWorkspaces(user.id) });
-      router.replace(target);
-    },
-    onError: (error) => {
-      if (onAuthError(error)) return;
-      setNotice({
-        tone: "error",
-        text:
-          error instanceof ApiClientError && error.code === "slug_unavailable"
-            ? "We couldn't reserve a URL for that name. Try a slightly different company name."
-            : "We couldn't create the workspace automatically. Check the name and try again.",
-      });
-    },
-  });
-  const { mutate: startAutoCreate } = autoCreate;
-  const autoReady =
-    autoRequested && companyName.trim().length >= 2 && invitations.isSuccess && invitations.data.length === 0;
-  React.useEffect(() => {
-    if (!autoReady || autoStarted.current) return;
-    autoStarted.current = true;
-    startAutoCreate();
-  }, [autoReady, startAutoCreate]);
-  const autoRunning = autoCreate.isPending || autoCreate.isSuccess;
-  const shownNotice = autoRunning ? { tone: "info" as const, text: "Setting up your workspace…" } : notice;
+  const fail = (field: Exclude<FieldError, null>, text: string) => {
+    setFieldError(field);
+    setNotice({ tone: "error", text });
+    const target =
+      field === "businessType"
+        ? document.querySelector<HTMLInputElement>('input[name="business-type"]')
+        : document.getElementById(field === "name" ? "onboarding-name" : "onboarding-company");
+    target?.focus();
+  };
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (companyName.trim().length < 2) {
-      setNotice({ tone: "error", text: "Please enter your company or team workspace name." });
-      return;
-    }
-    create.mutate();
+    if (fullName.trim().length < 1) return fail("name", "Please enter your name.");
+    if (companyName.trim().length < 2) return fail("company", "Please enter your company or team name.");
+    if (!businessType) return fail("businessType", "Choose whether your company is product-based or service-based.");
+    setFieldError(null);
+    create.mutate(businessType);
   };
 
   const slug = toWorkspaceSlug(companyName);
   const pending = invitations.data ?? [];
+  const working = create.isPending || create.isSuccess;
 
   return (
     <AuthSplitShell
       sectionAriaLabel="Set up your organization"
       heading={pending.length > 0 ? "Join or create a workspace" : "Create your workspace"}
-      subheading={`Signed in as ${user.email ?? "your account"}. Each organization is fully isolated.`}
+      subheading={`Signed in as ${user.email ?? "your account"}. Three quick details and you're in.`}
       showcaseAriaLabel="proxipilot workspace setup preview"
       showcaseHeadline="Go from scattered rate sheets to verified quotes in minutes"
       showcasePillText="Zero manual formatting · Dedicated company index"
@@ -188,7 +183,13 @@ export function OnboardingClientView({ user }: { user: SessionUser }) {
               autoComplete="name"
               placeholder="Your name"
               value={fullName}
-              onChange={(e) => setFullName(e.target.value)}
+              maxLength={120}
+              aria-invalid={fieldError === "name" || undefined}
+              onChange={(e) => {
+                setFullName(e.target.value);
+                setFieldError(null);
+                setNotice(null);
+              }}
               className={styles.textInput}
             />
           </div>
@@ -202,8 +203,11 @@ export function OnboardingClientView({ user }: { user: SessionUser }) {
               autoComplete="organization"
               placeholder="Company name"
               value={companyName}
+              maxLength={80}
+              aria-invalid={fieldError === "company" || undefined}
               onChange={(e) => {
                 setCompanyName(e.target.value);
+                setFieldError(null);
                 setNotice(null);
               }}
               className={styles.textInput}
@@ -232,33 +236,39 @@ export function OnboardingClientView({ user }: { user: SessionUser }) {
           ) : null}
         </AnimatePresence>
 
+        <BusinessTypePicker
+          value={businessType}
+          invalid={fieldError === "businessType"}
+          disabled={working}
+          onChange={(type) => {
+            setBusinessType(type);
+            setFieldError(null);
+            setNotice(null);
+          }}
+        />
+
         <AnimatePresence mode="wait">
-          {shownNotice ? (
+          {notice ? (
             <motion.div
-              key={shownNotice.text}
+              key={notice.text}
               role="status"
               initial={{ opacity: 0, y: -6 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -6 }}
-              className={`${styles.statusNoticeBox} ${shownNotice.tone === "error" ? styles.statusNoticeError : styles.statusNoticeInfo}`}
+              className={`${styles.statusNoticeBox} ${notice.tone === "error" ? styles.statusNoticeError : styles.statusNoticeInfo}`}
             >
-              {shownNotice.tone === "error" ? (
+              {notice.tone === "error" ? (
                 <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} aria-hidden="true" />
               ) : (
                 <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: 1 }} aria-hidden="true" />
               )}
-              <span>{shownNotice.text}</span>
+              <span>{notice.text}</span>
             </motion.div>
           ) : null}
         </AnimatePresence>
 
-        <button
-          type="submit"
-          className={styles.signInPrimaryBtn}
-          disabled={create.isPending || create.isSuccess || autoRunning}
-          aria-busy={create.isPending || autoRunning}
-        >
-          <span>{create.isPending || create.isSuccess || autoRunning ? "Creating workspace…" : "Create workspace"}</span>
+        <button type="submit" className={styles.signInPrimaryBtn} disabled={working} aria-busy={create.isPending}>
+          <span>{working ? "Creating workspace…" : "Create workspace"}</span>
           <ArrowRight size={15} aria-hidden="true" />
         </button>
       </motion.form>

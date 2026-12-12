@@ -4,7 +4,7 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AnimatePresence, motion } from "motion/react";
+import { motion } from "motion/react";
 import { ArrowRight } from "lucide-react";
 import { AuthSplitShell } from "./AuthSplitShell";
 import {
@@ -18,7 +18,7 @@ import {
   type Notice,
 } from "./AuthFormBits";
 import { GoogleBrandIcon } from "./GoogleBrandIcon";
-import { SIGNUP_SHOWCASE_MODES, toWorkspaceSlug } from "./auth-data";
+import { SIGNUP_SHOWCASE_MODES } from "./auth-data";
 import { LOGIN_ERROR_MESSAGES, safeClientPath } from "./auth-messages";
 import {
   buildLoginUrl,
@@ -29,16 +29,15 @@ import {
   resendSignUpCode,
 } from "@/lib/api/client";
 import { workspaceQueryKeys } from "@/lib/query/query-client";
-import { openOrCreateWorkspace } from "./workspace-setup";
+import { postSignInPath } from "./workspace-setup";
 import styles from "./AuthLayout.module.scss";
 
 /**
- * Account creation. With password sign-up enabled the account is created in
- * the Cognito user pool from this form (Cognito emails a verification code);
- * Google sign-up goes through the provider redirect. The organization itself
- * is created right after a verified password sign-in from the company name
- * entered here (Google sign-up finishes on the onboarding step, which creates
- * it automatically).
+ * Account creation: email + password only (or Google). Cognito emails a
+ * verification code; once verified the user is signed in and lands on
+ * "Create your workspace" (/onboarding), which collects their name, the
+ * company and whether it is product- or service-based. Users who already
+ * belong to a workspace, or arrive from an invitation, skip that step.
  */
 export function SignupClientView() {
   const router = useRouter();
@@ -49,8 +48,6 @@ export function SignupClientView() {
   const joiningExisting = Boolean(explicitReturn);
 
   const [step, setStep] = React.useState<"details" | "verify">("details");
-  const [fullName, setFullName] = React.useState("");
-  const [companyName, setCompanyName] = React.useState("");
   const [email, setEmail] = React.useState("");
   const [password, setPassword] = React.useState("");
   const [code, setCode] = React.useState("");
@@ -66,26 +63,15 @@ export function SignupClientView() {
   const authUnavailable = config.isError || (config.data && !config.data.oidcEnabled);
   const passwordMode = Boolean(config.data?.passwordEnabled);
   const minLength = config.data?.passwordMinLength ?? 8;
-  const workspaceSlug = toWorkspaceSlug(companyName);
   const trimmedEmail = email.trim().toLowerCase();
 
-  /** Fallback destination; `auto` lets onboarding finish without another click. */
-  const destination = (auto = false) => {
-    if (joiningExisting) return safeClientPath(explicitReturn);
-    const onboarding = new URLSearchParams();
-    if (companyName.trim()) onboarding.set("company", companyName.trim());
-    if (fullName.trim()) onboarding.set("name", fullName.trim());
-    if (auto && companyName.trim()) onboarding.set("auto", "1");
-    return `/onboarding${onboarding.size ? `?${onboarding.toString()}` : ""}`;
-  };
+  /** Invitations bring their own destination; everyone else sets up a workspace next. */
+  const destination = (fromProvider = false) =>
+    joiningExisting ? safeClientPath(explicitReturn) : fromProvider ? "/onboarding?from=signup" : "/onboarding";
 
   const validateCommon = (): boolean => {
     if (authUnavailable) {
       setNotice({ tone: "error", text: LOGIN_ERROR_MESSAGES.auth_unavailable });
-      return false;
-    }
-    if (!joiningExisting && !companyName.trim()) {
-      setNotice({ tone: "error", text: "Please enter your company or team workspace name." });
       return false;
     }
     if (!agreedTerms) {
@@ -122,16 +108,8 @@ export function SignupClientView() {
         router.replace(safeClientPath(result.redirectTo, destination()));
         return;
       }
-      // The company and name are already known: create (or open) the
-      // workspace now instead of asking for them again on another page.
-      setNotice({ tone: "info", text: "Account ready. Opening your workspace…" });
-      let target: string;
-      try {
-        target = await openOrCreateWorkspace({ company: companyName, displayName: fullName });
-      } catch {
-        target = destination(); // onboarding, prefilled, explains any problem
-      }
-      router.replace(target);
+      setNotice({ tone: "info", text: "Email verified. Let's set up your workspace…" });
+      router.replace(await postSignInPath());
       return;
     }
     // MFA or other extra steps: finish on the sign-in page.
@@ -142,10 +120,6 @@ export function SignupClientView() {
     event.preventDefault();
     if (!passwordMode) {
       continueWithProvider();
-      return;
-    }
-    if (!fullName.trim()) {
-      setNotice({ tone: "error", text: "Please enter your full name." });
       return;
     }
     if (!EMAIL_PATTERN.test(trimmedEmail)) {
@@ -161,7 +135,7 @@ export function SignupClientView() {
     setBusy(true);
     setNotice(null);
     try {
-      const result = await passwordSignUp({ email: trimmedEmail, password, name: fullName.trim() });
+      const result = await passwordSignUp({ email: trimmedEmail, password });
       if (result.status === "confirmed") {
         await signIn();
         return;
@@ -213,13 +187,13 @@ export function SignupClientView() {
   return (
     <AuthSplitShell
       sectionAriaLabel="Create a proxipilot workspace"
-      heading={step === "verify" ? "Verify your email" : joiningExisting ? "Create your account" : "Create your workspace"}
+      heading={step === "verify" ? "Verify your email" : "Create your account"}
       subheading={
         step === "verify"
           ? "Enter the code we emailed you to activate your account."
           : joiningExisting
             ? "Create your account to join the workspace you were invited to"
-            : "Start quoting from approved rates & policies in proxipilot"
+            : "Just your email and a password. You'll set up your company workspace next."
       }
       showcaseAriaLabel="proxipilot workspace setup preview"
       showcaseHeadline="Go from scattered rate sheets to verified quotes in minutes"
@@ -246,67 +220,6 @@ export function SignupClientView() {
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.48, delay: 0.16, ease: EXPO_EASE }}
         >
-          <div className={styles.twoColFieldRow}>
-            <div className={styles.inputGroup}>
-              <label htmlFor="signup-name" className={styles.srOnly}>
-                Full name
-              </label>
-              <input
-                id="signup-name"
-                type="text"
-                autoComplete="name"
-                placeholder="Full name"
-                value={fullName}
-                maxLength={120}
-                onChange={(e) => {
-                  setFullName(e.target.value);
-                  setNotice(null);
-                }}
-                className={styles.textInput}
-              />
-            </div>
-
-            <div className={styles.inputGroup}>
-              <label htmlFor="signup-company" className={styles.srOnly}>
-                Company name
-              </label>
-              <input
-                id="signup-company"
-                type="text"
-                autoComplete="organization"
-                placeholder={joiningExisting ? "Company name (optional)" : "Company name"}
-                value={companyName}
-                maxLength={120}
-                onChange={(e) => {
-                  setCompanyName(e.target.value);
-                  setNotice(null);
-                }}
-                className={styles.textInput}
-              />
-            </div>
-          </div>
-
-          <AnimatePresence initial={false}>
-            {workspaceSlug ? (
-              <motion.div
-                key="workspace-slug-preview"
-                initial={{ opacity: 0, y: -6, scale: 0.98 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: -6, scale: 0.98 }}
-                transition={{ duration: 0.22, ease: EXPO_EASE }}
-                className={styles.slugPreviewChip}
-              >
-                <span className={styles.slugUrlText}>
-                  proxipilot.com/w/<strong>{workspaceSlug}</strong>
-                </span>
-                <span className={styles.slugReadyBadge}>
-                  <span className={styles.slugDot} aria-hidden="true" />
-                  <span>Isolated</span>
-                </span>
-              </motion.div>
-            ) : null}
-          </AnimatePresence>
-
           <EmailField
             id="signup-email"
             value={email}
@@ -364,7 +277,7 @@ export function SignupClientView() {
             aria-busy={busy}
           >
             <span>
-              {busy ? "Creating account…" : joiningExisting ? "Create account" : "Create workspace"}
+              {busy ? "Creating account…" : "Create account"}
             </span>
             <ArrowRight size={15} aria-hidden="true" />
           </button>

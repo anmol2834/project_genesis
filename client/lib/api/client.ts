@@ -14,7 +14,10 @@ export type WorkspaceCapability =
   | "ownership.transfer"
   | "audit.read"
   | "diagnostics.read"
-  | "diagnostics.run";
+  | "diagnostics.run"
+  | "knowledge.read"
+  | "knowledge.import"
+  | "knowledge.publish";
 
 export interface SessionUser {
   id: string;
@@ -42,16 +45,27 @@ export interface AuthConfigResponse {
   rememberMe: { idleSeconds: number; absoluteSeconds: number };
 }
 
+/** How the organization sells; drives dashboard and knowledge content. */
+export type BusinessType = "product" | "service" | "hybrid";
+
 export interface WorkspaceSummary {
   id: string;
   slug: string;
   name: string;
+  /** null only for workspaces created before business types existed. */
+  businessType: BusinessType | null;
   role: WorkspaceRole;
   joinedAt: string;
 }
 
 export interface WorkspaceContext {
-  workspace: { id: string; slug: string; name: string; createdAt: string | null };
+  workspace: {
+    id: string;
+    slug: string;
+    name: string;
+    businessType: BusinessType | null;
+    createdAt: string | null;
+  };
   membership: { role: WorkspaceRole; joinedAt: string | null };
   capabilities: WorkspaceCapability[];
   user: SessionUser;
@@ -90,6 +104,16 @@ export interface InvitationPreview {
   emailHint: string;
   expiresAt: string;
   workspace: { name: string; slug: string } | null;
+}
+
+export interface AuditEventView {
+  id: string;
+  action: string;
+  actorUserId: string | null;
+  targetType: string | null;
+  targetId: string | null;
+  metadata: Record<string, unknown> | null;
+  createdAt: string;
 }
 
 export type EnqueueDiagnosticJobRequest =
@@ -219,6 +243,99 @@ async function requestJson<T>(
   return payload as T;
 }
 
+/**
+ * Authenticated JSON/binary request for feature modules (e.g. the knowledge
+ * adapter): same cookie session, in-memory CSRF token and error handling as
+ * every other call. Pass a Blob body with an explicit Content-Type for raw
+ * uploads.
+ */
+export function apiRequest<T>(apiPath: string, init?: RequestInit): Promise<T> {
+  return requestJson<T>(apiPath, init);
+}
+
+/**
+ * Binary upload using XMLHttpRequest when available so large workbooks and
+ * PDFs report true byte-level progress, with CSRF retry and cookie credentials.
+ */
+export async function apiUploadBinary(
+  apiPath: string,
+  body: Blob,
+  options: {
+    contentType?: string;
+    onProgress?: (progress: { pct: number; loadedBytes: number; totalBytes: number }) => void;
+  } = {},
+  retried = false,
+): Promise<void> {
+  if (typeof XMLHttpRequest === "undefined") {
+    await requestJson(apiPath, {
+      method: "PUT",
+      body,
+      headers: { "Content-Type": options.contentType || "application/octet-stream" },
+    });
+    options.onProgress?.({ pct: 100, loadedBytes: body.size, totalBytes: body.size });
+    return;
+  }
+
+  const csrf = await getCsrfToken();
+  const url = buildProxyUrl(apiPath);
+
+  const runXhr = () =>
+    new Promise<{ status: number; bodyText: string; contentType: string }>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("PUT", url, true);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader("Content-Type", options.contentType || "application/octet-stream");
+      if (csrf) xhr.setRequestHeader("x-csrf-token", csrf);
+
+      xhr.upload.onprogress = (event) => {
+        if (!event.lengthComputable || event.total <= 0) return;
+        const pct = Math.min(100, Math.max(0, Math.round((event.loaded / event.total) * 100)));
+        options.onProgress?.({ pct, loadedBytes: event.loaded, totalBytes: event.total });
+      };
+      xhr.onload = () => {
+        resolve({
+          status: xhr.status,
+          bodyText: xhr.responseText ?? "",
+          contentType: xhr.getResponseHeader("content-type") ?? "",
+        });
+      };
+      xhr.onerror = () => reject(new ApiClientError(0, "Network error while uploading file."));
+      xhr.onabort = () => reject(new ApiClientError(0, "Upload was cancelled."));
+      xhr.send(body);
+    });
+
+  const res = await runXhr();
+  if (res.status >= 200 && res.status < 300) {
+    options.onProgress?.({ pct: 100, loadedBytes: body.size, totalBytes: body.size });
+    return;
+  }
+
+  let payload: unknown = res.bodyText;
+  if (res.contentType.includes("application/json")) {
+    try {
+      payload = JSON.parse(res.bodyText);
+    } catch {
+      /* keep raw text */
+    }
+  }
+  const message =
+    typeof payload === "object" &&
+    payload !== null &&
+    "message" in payload &&
+    typeof (payload as { message?: unknown }).message === "string"
+      ? (payload as { message: string }).message
+      : `Upload failed with status ${res.status}`;
+  const error = new ApiClientError(res.status, message, payload);
+  if (!retried && error.code === "csrf_invalid") {
+    resetCsrfToken();
+    return apiUploadBinary(apiPath, body, options, true);
+  }
+  if (res.status === 401 || error.code === "workspace_not_found") {
+    for (const listener of listeners) listener(error);
+  }
+  throw error;
+}
+
 export function fetchHealthStatus(): Promise<HealthLiveResponse> {
   return requestJson<HealthLiveResponse>("/health", { method: "GET" });
 }
@@ -284,7 +401,7 @@ function afterSignIn<T extends { status: string }>(result: T): T {
   return result;
 }
 
-export function passwordSignUp(body: { email: string; password: string; name: string }) {
+export function passwordSignUp(body: { email: string; password: string; name?: string }) {
   return postPassword<{ status: "confirmation_required"; delivery: string | null } | { status: "confirmed" }>(
     "signup",
     body,
@@ -338,9 +455,20 @@ export function createWorkspace(body: {
   name: string;
   slug?: string;
   idempotencyKey: string;
+  businessType: BusinessType;
   displayName?: string;
 }): Promise<{ workspace: WorkspaceSummary; created: boolean }> {
   return requestJson("/api/v1/workspaces", { method: "POST", body: JSON.stringify(body) });
+}
+
+export function updateWorkspace(
+  workspaceId: string,
+  body: { name?: string; businessType?: BusinessType },
+): Promise<{ id: string; slug: string; name: string; businessType: BusinessType | null }> {
+  return requestJson(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
 }
 
 const ws = (workspaceId: string) => `/api/v1/workspaces/${encodeURIComponent(workspaceId)}`;
@@ -371,6 +499,11 @@ export function transferOwnership(workspaceId: string, userId: string): Promise<
     method: "POST",
     body: JSON.stringify({ userId }),
   });
+}
+
+/** The latest 100 audit events of this workspace (`audit.read`: owners and admins). */
+export function fetchAuditEvents(workspaceId: string): Promise<AuditEventView[]> {
+  return requestJson(`${ws(workspaceId)}/audit-events`, { method: "GET" });
 }
 
 export function fetchWorkspaceInvitations(workspaceId: string): Promise<InvitationView[]> {

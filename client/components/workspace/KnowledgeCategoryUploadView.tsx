@@ -1,39 +1,34 @@
 "use client";
 
 import * as React from "react";
+import { describeApiError } from "@/lib/api/errors";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
-  BadgePercent,
   Building2,
+  CheckCircle2,
+  Compass,
   Download,
-  FileSignature,
-  FileSpreadsheet,
+  FileText,
   Globe,
-  Keyboard,
+  Loader2,
+  Lock,
+  Mail,
   MapPin,
+  Menu,
+  Package,
   PanelLeft,
-  Plus,
+  Phone,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Trash2,
   UploadCloud,
-  X,
+  Wrench,
 } from "lucide-react";
-import {
-  COMPANY_INDUSTRIES,
-  KNOWLEDGE_CATEGORIES,
-  type KnowledgeCategoryMeta,
-  type KnowledgeDocItem,
-} from "./workspace-data";
-import { useWorkspaceShell } from "./WorkspaceShellContext";
-import {
-  CategoryIconBadge,
-  EmptyCategoryIllustration,
-} from "./KnowledgeIllustrations";
 import {
   Select,
   SelectContent,
@@ -41,57 +36,27 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import type { VisibilityScope } from "@/lib/knowledge/contracts";
+import { useKnowledgeContext } from "@/lib/knowledge/KnowledgeProvider";
+import { useKnowledgeMutations, useUploadLimits } from "@/lib/knowledge/hooks";
+import {
+  COMPANY_INDUSTRIES,
+  KNOWLEDGE_CATEGORIES,
+  type KnowledgeCategoryMeta,
+} from "./workspace-data";
+import { useWorkspaceShell } from "./WorkspaceShellContext";
+import { useBusinessType } from "./WorkspaceAccessContext";
+import { catalogTemplate, downloadTextFile } from "@/lib/knowledge/smart-routing";
+import { CategoryIconBadge } from "./KnowledgeIllustrations";
+import { KnowledgeIngestionProgress } from "./KnowledgeIngestionProgress";
 import {
   BusinessHoursPicker,
   DEFAULT_BUSINESS_HOURS,
   formatBusinessHoursSummary,
-  formatDetailedScheduleLines,
   getOpenDayCount,
   type BusinessHoursConfig,
 } from "./BusinessHoursPicker";
 import styles from "./KnowledgeCenter.module.scss";
-
-interface ManualProductRow {
-  id: string;
-  sku: string;
-  name: string;
-  hsn: string;
-  unitPriceInr: string;
-  discountPct: string;
-  stockQty: string;
-  specs: string;
-}
-
-interface ManualTaxRow {
-  id: string;
-  hsnCode: string;
-  description: string;
-  gstPct: string;
-  lutEligible: "Yes (0% Export)" | "No";
-  notes: string;
-}
-
-interface ManualFaqRow {
-  id: string;
-  question: string;
-  answer: string;
-  tag: string;
-}
-
-function getFileExtension(fileName: string): string {
-  const dotIdx = fileName.lastIndexOf(".");
-  return dotIdx >= 0 ? fileName.slice(dotIdx).toLowerCase() : "";
-}
-
-function inferDocType(fileName: string): KnowledgeDocItem["docType"] {
-  const ext = getFileExtension(fileName);
-  if (ext === ".xlsx" || ext === ".xls") return "XLSX";
-  if (ext === ".csv") return "CSV";
-  if (ext === ".docx" || ext === ".doc") return "DOCX";
-  if (ext === ".json") return "JSON";
-  if (ext === ".pdf") return "PDF";
-  return "SNIPPET";
-}
 
 export function KnowledgeCategoryUploadView() {
   const params = useParams<{ category?: string }>();
@@ -108,1807 +73,1757 @@ export function KnowledgeCategoryUploadView() {
     rawSlug,
     companyName,
     sidebarCollapsed,
+    setSidebarCollapsed,
     setMobileSidebarOpen,
     setMobileInspectorOpen,
-    setKnowledgeDocs,
-    markCategoryUploaded,
     showToast,
   } = useWorkspaceShell();
+  const { permissions } = useKnowledgeContext();
+  const { profile, businessType } = useBusinessType();
+  const isCatalog = categoryMeta?.slug === "products-services";
+  const catalogTabs = profile.entryKinds;
+  const categoryLabel = isCatalog ? profile.catalogLabel : categoryMeta?.label ?? "";
+  const {
+    stageFile,
+    submitServiceOrProduct,
+    submitCategoryManualRecord,
+  } = useKnowledgeMutations();
+  const uploadLimits = useUploadLimits();
 
-  const [uploadTab, setUploadTab] = React.useState<"file" | "manual">("file");
-  const [customTagsInput, setCustomTagsInput] = React.useState("");
-  const [isDragging, setIsDragging] = React.useState(false);
+  const baseKnowledgePath = `/w/${encodeURIComponent(rawSlug)}/knowledge`;
+
+  // Service companies usually start with one offering; product (and mixed)
+  // catalogs are usually an existing price-list spreadsheet.
+  const defaultTab: "upload" | "service" | "product" | "manual" =
+    categoryMeta?.manualOnly
+      ? "manual"
+      : isCatalog && businessType === "service"
+        ? "service"
+        : "upload";
+  const [selectedTab, setSelectedTab] = React.useState<
+    "upload" | "service" | "product" | "manual" | null
+  >(null);
+  const selectedAllowed =
+    selectedTab === null ||
+    (isCatalog
+      ? selectedTab === "upload" || catalogTabs.includes(selectedTab as "service" | "product")
+      : selectedTab === "upload" || selectedTab === "manual");
+  const activeTab = categoryMeta?.manualOnly
+    ? "manual"
+    : (selectedAllowed ? selectedTab : null) ?? defaultTab;
+  const [dropActive, setDropActive] = React.useState(false);
+  const setActiveTab = (t: "upload" | "service" | "product" | "manual") =>
+    setSelectedTab(t);
+
+  // File Staging (strictly waits for Continue click before staging/parsing)
+  const [stagedFile, setStagedFile] = React.useState<File | null>(null);
+  const [fileTagInput, setFileTagInput] = React.useState("");
+  const [fileVisibility, setFileVisibility] =
+    React.useState<VisibilityScope>("buyer_facing");
   const [fileError, setFileError] = React.useState<string | null>(null);
-  const [stagedFiles, setStagedFiles] = React.useState<File[]>([]);
+  const [activeIngestion, setActiveIngestion] = React.useState<{
+    fileName: string;
+    fileSizeBytes: number;
+    uploadPct: number;
+    uploadedBytes: number;
+    importId: string | null;
+    sourceId: string | null;
+    directComplete: boolean;
+    uploadError: string | null;
+  } | null>(null);
 
-  // Manual Entry: Products & Services Table Rows
-  const [productBatchTitle, setProductBatchTitle] = React.useState(
-    "Manual Product & Pricing Sheet"
-  );
-  const [productRows, setProductRows] = React.useState<ManualProductRow[]>([
-    {
-      id: "pr-1",
-      sku: "",
-      name: "",
-      hsn: "",
-      unitPriceInr: "",
-      discountPct: "0",
-      stockQty: "",
-      specs: "",
-    },
-  ]);
-
-  // Manual Entry: Tax & HSN Table Rows
-  const [taxBatchTitle, setTaxBatchTitle] = React.useState(
-    "HSN & GST Slab Rate Table"
-  );
-  const [taxRows, setTaxRows] = React.useState<ManualTaxRow[]>([
-    {
-      id: "tx-1",
-      hsnCode: "",
-      description: "",
-      gstPct: "18",
-      lutEligible: "Yes (0% Export)",
-      notes: "",
-    },
-  ]);
-
-  // Manual Entry: Coupon & Offer Form
-  const [couponCode, setCouponCode] = React.useState("");
-  const [couponTitle, setCouponTitle] = React.useState("");
-  const [discountType, setDiscountType] = React.useState<
-    "percent" | "flat_inr" | "free_shipping"
-  >("percent");
-  const [discountValue, setDiscountValue] = React.useState("10");
-  const [minOrderInr, setMinOrderInr] = React.useState("25000");
-  const [validUntil, setValidUntil] = React.useState("2026-12-31");
-  const [couponEligibility, setCouponEligibility] = React.useState(
-    "All verified B2B workspace quotes"
-  );
-
-  // Manual Entry: Company Info Form (Focused B2B Entity Profile for AI)
+  // Company Info Manual Form
   const [legalName, setLegalName] = React.useState(companyName);
   const [industryType, setIndustryType] = React.useState("");
   const [websiteUrl, setWebsiteUrl] = React.useState("");
   const [registeredAddress, setRegisteredAddress] = React.useState("");
   const [salesEmail, setSalesEmail] = React.useState("");
-  const [supportEmail, setSupportEmail] = React.useState("");
   const [primaryPhone, setPrimaryPhone] = React.useState("");
   const [serviceRegions, setServiceRegions] = React.useState("");
   const [businessHours, setBusinessHours] = React.useState<BusinessHoursConfig>(
     DEFAULT_BUSINESS_HOURS
   );
   const [hoursConfigured, setHoursConfigured] = React.useState(false);
-  const [socialPortalUrl, setSocialPortalUrl] = React.useState("");
   const [companyBio, setCompanyBio] = React.useState("");
+  const [companyVisibility, setCompanyVisibility] =
+    React.useState<VisibilityScope>("public");
   const [companyErrors, setCompanyErrors] = React.useState<
     Record<string, string>
   >({});
 
-  // Manual Entry: FAQs & Playbooks Pairs
-  const [faqTitle, setFaqTitle] = React.useState("Sales & Tech FAQ Sheet");
-  const [faqRows, setFaqRows] = React.useState<ManualFaqRow[]>([
-    { id: "fq-1", question: "", answer: "", tag: "General" },
-  ]);
+  // Service Offering Form
+  const [srvCode, setSrvCode] = React.useState("SRV-01");
+  const [srvName, setSrvName] = React.useState("");
+  const [srvScope, setSrvScope] = React.useState("");
+  const [srvExclusions, setSrvExclusions] = React.useState("");
+  const [srvBasis, setSrvBasis] = React.useState<
+    "hourly" | "per_visit" | "fixed_milestone"
+  >("per_visit");
+  const [srvRateMode, setSrvRateMode] = React.useState<
+    "numeric" | "zero" | "unknown"
+  >("numeric");
+  const [srvRateAmount, setSrvRateAmount] = React.useState("");
+  const [srvDurationHours, setSrvDurationHours] = React.useState("4");
+  const [srvSkill, setSrvSkill] = React.useState("");
+  const [srvArea, setSrvArea] = React.useState("");
+  const [srvSlots, setSrvSlots] = React.useState("1");
+  const [srvVisibility, setSrvVisibility] =
+    React.useState<VisibilityScope>("buyer_facing");
 
-  // Manual Entry: Generic Policy / Brand / Custom Snippet Form
-  const [snippetTitle, setSnippetTitle] = React.useState("");
-  const [snippetSourceUrl, setSnippetSourceUrl] = React.useState("");
-  const [snippetBody, setSnippetBody] = React.useState("");
+  // Single Product Form (Preserves ₹0.00 vs Blank)
+  const [prodSku, setProdSku] = React.useState("");
+  const [prodName, setProdName] = React.useState("");
+  const [prodVariant, setProdVariant] = React.useState("Standard");
+  const [prodUnit, setProdUnit] = React.useState("unit");
+  const [prodPriceMode, setProdPriceMode] = React.useState<
+    "numeric" | "zero" | "unknown"
+  >("numeric");
+  const [prodPriceRaw, setProdPriceRaw] = React.useState("");
+  const [prodStockMode, setProdStockMode] = React.useState<
+    "numeric" | "zero" | "unknown"
+  >("unknown");
+  const [prodStockRaw, setProdStockRaw] = React.useState("");
+  const [prodSpecs, setProdSpecs] = React.useState("");
+  const [prodVisibility, setProdVisibility] =
+    React.useState<VisibilityScope>("buyer_facing");
 
-  const fileInputRef = React.useRef<HTMLInputElement | null>(null);
-  const baseKnowledgePath = `/w/${encodeURIComponent(rawSlug)}/knowledge`;
+  // Generic Manual Category Fields
+  const [recordTitle, setRecordTitle] = React.useState("");
+  const [recordSummary, setRecordSummary] = React.useState("");
+  const [recordVisibility, setRecordVisibility] =
+    React.useState<VisibilityScope>("buyer_facing");
+  const [effectiveFrom, setEffectiveFrom] = React.useState("");
+  const [effectiveTo, setEffectiveTo] = React.useState("");
+
+  const [couponCode, setCouponCode] = React.useState("");
+  const [couponDiscount, setCouponDiscount] = React.useState("");
+  const [couponStackable, setCouponStackable] = React.useState("");
+
+  const [faqQuestion, setFaqQuestion] = React.useState("");
+  const [faqAnswer, setFaqAnswer] = React.useState("");
+  const [faqAliases, setFaqAliases] = React.useState("");
+  const [faqPolicyRef, setFaqPolicyRef] = React.useState("");
+
+  const [templateBody, setTemplateBody] = React.useState("");
+
+  const detectedPlaceholders = React.useMemo(() => {
+    const matches = templateBody.match(/\{\{[a-zA-Z0-9_]+\}\}/g) ?? [];
+    return Array.from(new Set(matches));
+  }, [templateBody]);
 
   if (!categoryMeta) {
     return (
-      <main className={styles.knowledgeStage}>
+      <div className={styles.knowledgeStage}>
         <div className={styles.knowledgeFrame}>
-          <header className={styles.utilityTopBar}>
-            <Link href={baseKnowledgePath} className={styles.backRouteLink}>
-              <ArrowLeft size={14} aria-hidden="true" />
-              <span>Back to Knowledge</span>
+          <div className="mx-auto max-w-lg p-8 text-center">
+            <h1 className="text-lg font-semibold">Category Not Found</h1>
+            <Link
+              href={baseKnowledgePath}
+              className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-medium text-white"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Back to Knowledge Hub
             </Link>
-          </header>
-          <div className={styles.knowledgeScroller}>
-            <div className={styles.emptyStateBox}>
-              <EmptyCategoryIllustration />
-              <div style={{ fontSize: "0.95rem", fontWeight: 700 }}>
-                Upload category not found
-              </div>
-              <Link href={baseKnowledgePath} className={styles.primaryLinkBtn}>
-                Return to Knowledge Hub
-              </Link>
-            </div>
           </div>
         </div>
-      </main>
+      </div>
     );
   }
 
-  const categoryDetailPath = `${baseKnowledgePath}/${categoryMeta.slug}`;
+  /** Runs a save handler and reports failures instead of leaving an unhandled rejection. */
+  const safely =
+    <E,>(handler: (event: E) => Promise<void>) =>
+    (event: E) => {
+      handler(event).catch((error: unknown) => {
+        showToast(
+          describeApiError(error, "We couldn't save that. Please try again.")
+        );
+      });
+    };
 
-  const handleStageFiles = (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+  const handleSelectFile = (files: FileList | null) => {
     setFileError(null);
-
-    const fileArray = Array.from(files);
-    const invalidFiles = fileArray.filter((f) => {
-      const ext = getFileExtension(f.name);
-      return !categoryMeta.acceptedExtensions.includes(ext);
-    });
-
-    if (invalidFiles.length > 0) {
-      const badNames = invalidFiles.map((f) => f.name).join(", ");
-      const msg = categoryMeta.isTabular
-        ? `Rejected "${badNames}". ${categoryMeta.label} stores tabular data — only ${categoryMeta.acceptedExtensions.join(", ")} spreadsheet/CSV files are accepted, or switch to Manual Entry.`
-        : `Unsupported format for "${badNames}". Accepted formats: ${categoryMeta.acceptedFormats}.`;
-      setFileError(msg);
-      showToast(
-        categoryMeta.isTabular
-          ? "Only .xlsx, .xls, or .csv files allowed for this tabular category"
-          : "Unsupported file extension for this category"
+    const chosen = files?.[0];
+    if (!chosen) return;
+    const ext = chosen.name.includes(".")
+      ? chosen.name.slice(chosen.name.lastIndexOf(".")).toLowerCase()
+      : "";
+    if (!categoryMeta.acceptedExtensions.includes(ext)) {
+      setFileError(
+        `Unsupported format "${ext || "unknown"}" for ${categoryMeta.label}. Accepted: ${categoryMeta.acceptedFormats}.`
       );
       return;
     }
-
-    setStagedFiles((prev) => {
-      const seen = new Set(
-        prev.map((f) => `${f.name}-${f.size}-${f.lastModified}`)
+    // Checked against the server's effective limit before any byte is sent.
+    const maxBytes = uploadLimits.data?.maxBytes;
+    if (maxBytes && chosen.size > maxBytes) {
+      setFileError(
+        `${chosen.name} is ${(chosen.size / 1048576).toFixed(1)} MB; the limit is ${(maxBytes / 1048576).toFixed(0)} MB per file.`
       );
-      const uniqueNew = fileArray.filter(
-        (f) => !seen.has(`${f.name}-${f.size}-${f.lastModified}`)
-      );
-      return [...prev, ...uniqueNew];
-    });
-    showToast(
-      `Selected ${fileArray.length} file${fileArray.length === 1 ? "" : "s"} — click Continue to upload`
-    );
-  };
-
-  const handleRemoveStagedFile = (targetKey: string) => {
-    setStagedFiles((prev) =>
-      prev.filter(
-        (f) => `${f.name}-${f.size}-${f.lastModified}` !== targetKey
-      )
-    );
-  };
-
-  const handleContinueFileUpload = () => {
-    if (stagedFiles.length === 0) {
-      showToast("Select at least one file before continuing");
       return;
     }
+    setStagedFile(chosen);
+  };
 
-    const parsedTags = customTagsInput
+  const handleContinueStagedFile = async () => {
+    if (!stagedFile || stageFile.isPending) return;
+    const ext = stagedFile.name.includes(".")
+      ? stagedFile.name.slice(stagedFile.name.lastIndexOf(".")).toLowerCase()
+      : "";
+    const tags = fileTagInput
       .split(",")
-      .map((t) => t.trim())
+      .map((s) => s.trim())
       .filter(Boolean);
 
-    const newDocs: KnowledgeDocItem[] = stagedFiles.map((file, idx) => {
-      const sizeKb = Math.max(12, Math.round(file.size / 1024));
-      return {
-        id: `upload-${Date.now()}-${idx}`,
-        fileName: file.name,
-        docType: inferDocType(file.name),
-        category: categoryMeta.label,
-        categorySlug: categoryMeta.slug,
-        pagesOrRows: categoryMeta.isTabular
-          ? `${sizeKb.toLocaleString("en-IN")} KB · Tabular Indexed`
-          : `${sizeKb.toLocaleString("en-IN")} KB · Indexed`,
-        updatedAt: "Just now",
-        status: "Verified",
-        summary: `Uploaded directly into ${categoryMeta.label} for ${companyName}.`,
-        chunksCount: Math.max(18, Math.round(sizeKb / 2)),
-        priorityPinned: true,
-        tags:
-          parsedTags.length > 0
-            ? parsedTags
-            : [
-                categoryMeta.shortLabel,
-                inferDocType(file.name),
-                ...(categoryMeta.isTabular ? ["Tabular"] : []),
-              ],
-        previewRows: [
-          `Category: ${categoryMeta.label}`,
-          `Ready for grounded AI retrieval in ${companyName}`,
-        ],
-      };
+    setActiveIngestion({
+      fileName: stagedFile.name,
+      fileSizeBytes: stagedFile.size,
+      uploadPct: 2,
+      uploadedBytes: 0,
+      importId: null,
+      sourceId: null,
+      directComplete: false,
+      uploadError: null,
     });
 
-    setKnowledgeDocs((prev) => [...newDocs, ...prev]);
-    markCategoryUploaded(categoryMeta.slug);
-    setStagedFiles([]);
-    showToast(
-      `Uploaded ${newDocs.length} file${newDocs.length === 1 ? "" : "s"} to ${categoryMeta.label}`
-    );
-    router.push(categoryDetailPath);
-  };
-
-  const handleDownloadTemplate = () => {
-    const csvBody = [
-      categoryMeta.sampleCsvHeader,
-      ...categoryMeta.sampleCsvRows,
-    ].join("\n");
-    const blob = new Blob([csvBody], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${categoryMeta.slug}-sample-template.csv`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-    showToast(`Downloaded ${categoryMeta.slug}-sample-template.csv`);
-  };
-
-  const handleSaveManualProducts = (event: React.FormEvent) => {
-    event.preventDefault();
-    const validRows = productRows.filter(
-      (r) => r.sku.trim() || r.name.trim()
-    );
-    if (validRows.length === 0) {
-      showToast("Add at least one SKU or Product / Service name");
-      return;
-    }
-
-    const titleSlug = (productBatchTitle.trim() || "Manual_Product_Catalog").replace(
-      /[^a-zA-Z0-9]+/g,
-      "_"
-    );
-    const newDoc: KnowledgeDocItem = {
-      id: `manual-prod-${Date.now()}`,
-      fileName: `${titleSlug}.csv`,
-      docType: "CSV",
-      category: categoryMeta.label,
-      categorySlug: categoryMeta.slug,
-      pagesOrRows: `${validRows.length} manual table ${validRows.length === 1 ? "row" : "rows"}`,
-      updatedAt: "Just now",
-      status: "Verified",
-      summary: `${validRows.map((r) => `${r.sku || "SKU"} (${r.name || "Item"} · ₹${r.unitPriceInr || "0"})`).slice(0, 3).join("; ")}`,
-      chunksCount: validRows.length * 4,
-      priorityPinned: true,
-      tags: ["Manual Table", "Tabular", categoryMeta.shortLabel],
-      previewRows: validRows.map(
-        (r) =>
-          `${r.sku || "SKU"} · ${r.name || "Item"} · HSN ${r.hsn || "N/A"} · ₹${r.unitPriceInr || "0"} (${r.discountPct || "0"}% disc) · Stock ${r.stockQty || "N/A"}`
-      ),
-    };
-
-    setKnowledgeDocs((prev) => [newDoc, ...prev]);
-    markCategoryUploaded(categoryMeta.slug);
-    showToast(`Saved ${validRows.length} product rows to ${categoryMeta.label}`);
-    router.push(categoryDetailPath);
-  };
-
-  const handleSaveManualTaxRows = (event: React.FormEvent) => {
-    event.preventDefault();
-    const validRows = taxRows.filter(
-      (r) => r.hsnCode.trim() || r.description.trim()
-    );
-    if (validRows.length === 0) {
-      showToast("Enter at least one HSN/SAC code or description");
-      return;
-    }
-
-    const titleSlug = (taxBatchTitle.trim() || "Manual_HSN_GST_Table").replace(
-      /[^a-zA-Z0-9]+/g,
-      "_"
-    );
-    const newDoc: KnowledgeDocItem = {
-      id: `manual-tax-${Date.now()}`,
-      fileName: `${titleSlug}.csv`,
-      docType: "CSV",
-      category: categoryMeta.label,
-      categorySlug: categoryMeta.slug,
-      pagesOrRows: `${validRows.length} HSN slab ${validRows.length === 1 ? "row" : "rows"}`,
-      updatedAt: "Just now",
-      status: "Verified",
-      summary: validRows
-        .map((r) => `HSN ${r.hsnCode || "N/A"} (${r.gstPct}% GST)`)
-        .slice(0, 3)
-        .join(", "),
-      chunksCount: validRows.length * 4,
-      priorityPinned: true,
-      tags: ["Manual Table", "Tabular", "GST / HSN"],
-      previewRows: validRows.map(
-        (r) =>
-          `HSN ${r.hsnCode || "N/A"} · ${r.description || "Item"} · ${r.gstPct}% GST · LUT: ${r.lutEligible}${r.notes ? ` · ${r.notes}` : ""}`
-      ),
-    };
-
-    setKnowledgeDocs((prev) => [newDoc, ...prev]);
-    markCategoryUploaded(categoryMeta.slug);
-    showToast(`Saved ${validRows.length} tax rows to ${categoryMeta.label}`);
-    router.push(categoryDetailPath);
-  };
-
-  const handlePublishCoupon = (event: React.FormEvent) => {
-    event.preventDefault();
-    const cleanCode = couponCode.trim().toUpperCase();
-    const cleanTitle = couponTitle.trim() || `${cleanCode} B2B Promo Scheme`;
-    if (!cleanCode) {
-      showToast("Enter a coupon code (e.g. MONSOON15)");
-      return;
-    }
-
-    const benefitLabel =
-      discountType === "percent"
-        ? `${discountValue || "10"}% Off`
-        : discountType === "flat_inr"
-          ? `Flat ₹${Number(discountValue || 1000).toLocaleString("en-IN")} Off`
-          : "Free Priority Freight";
-
-    const newDoc: KnowledgeDocItem = {
-      id: `coupon-${Date.now()}`,
-      fileName: `${cleanCode}_${cleanTitle.replace(/[^a-zA-Z0-9]+/g, "_")}.csv`,
-      docType: "CSV",
-      category: categoryMeta.label,
-      categorySlug: categoryMeta.slug,
-      pagesOrRows: `${benefitLabel} · Min ₹${Number(minOrderInr || 0).toLocaleString("en-IN")}`,
-      updatedAt: "Just now",
-      status: "Verified",
-      summary: `${cleanTitle} (${benefitLabel}) · Valid until ${validUntil}. ${couponEligibility}`,
-      chunksCount: 12,
-      priorityPinned: true,
-      tags: ["Manual Entry", "Tabular", cleanCode, benefitLabel],
-      previewRows: [
-        `Code: ${cleanCode} · Benefit: ${benefitLabel} · Min Order: ₹${Number(minOrderInr || 0).toLocaleString("en-IN")}`,
-        `Eligibility: ${couponEligibility} · Expires: ${validUntil}`,
-      ],
-    };
-
-    setKnowledgeDocs((prev) => [newDoc, ...prev]);
-    markCategoryUploaded(categoryMeta.slug);
-    showToast(`Published offer ${cleanCode} to ${categoryMeta.label}`);
-    router.push(categoryDetailPath);
-  };
-
-  const mandatoryCompletedCount = [
-    legalName.trim().length > 0,
-    websiteUrl.trim().length > 0,
-    industryType.trim().length > 0,
-    registeredAddress.trim().length > 0,
-    salesEmail.trim().length > 0,
-    primaryPhone.trim().length > 0,
-    serviceRegions.trim().length > 0,
-    hoursConfigured && getOpenDayCount(businessHours) > 0,
-    companyBio.trim().length >= 20,
-  ].filter(Boolean).length;
-
-  const clearCompanyError = (key: string) => {
-    setCompanyErrors((prev) => {
-      if (!prev[key]) return prev;
-      const next = { ...prev };
-      delete next[key];
-      return next;
-    });
-  };
-
-  const handlePublishCompanyInfo = (event: React.FormEvent) => {
-    event.preventDefault();
-    const nextErrors: Record<string, string> = {};
-    const cleanLegal = legalName.trim();
-    const rawWebsite = websiteUrl.trim();
-    const normalizedWebsite =
-      rawWebsite && !/^https?:\/\//i.test(rawWebsite)
-        ? `https://${rawWebsite}`
-        : rawWebsite;
-    const rawSocial = socialPortalUrl.trim();
-    const normalizedSocial =
-      rawSocial && !/^https?:\/\//i.test(rawSocial)
-        ? `https://${rawSocial}`
-        : rawSocial;
-
-    if (!cleanLegal) {
-      nextErrors.legalName = "Legal company name is required.";
-    }
-    if (!rawWebsite || !/\.[a-z]{2,}/i.test(rawWebsite)) {
-      nextErrors.websiteUrl = "Enter your company website (e.g. https://company.com).";
-    }
-    if (!industryType.trim()) {
-      nextErrors.industryType = "Select your primary industry / sector.";
-    }
-    if (!registeredAddress.trim()) {
-      nextErrors.registeredAddress = "Registered office address is required.";
-    }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(salesEmail.trim())) {
-      nextErrors.salesEmail = "Enter a valid official sales / RFQ email.";
-    }
-    if (primaryPhone.trim().replace(/\D/g, "").length < 7) {
-      nextErrors.primaryPhone = "Enter a valid business phone number.";
-    }
-    if (!serviceRegions.trim()) {
-      nextErrors.serviceRegions = "Enter cities, states, or countries you serve.";
-    }
-    if (!hoursConfigured || getOpenDayCount(businessHours) === 0) {
-      nextErrors.businessHours =
-        "Click to configure your working days and hours.";
-    }
-    if (companyBio.trim().length < 20) {
-      nextErrors.companyBio =
-        "Write at least 20 characters describing your company, products & customers.";
-    }
-
-    if (Object.keys(nextErrors).length > 0) {
-      setCompanyErrors(nextErrors);
-      showToast(
-        `Complete ${Object.keys(nextErrors).length} required Company Info field${
-          Object.keys(nextErrors).length === 1 ? "" : "s"
-        } so AI understands your business`
-      );
-      return;
-    }
-
-    setCompanyErrors({});
-    const hoursSummary = formatBusinessHoursSummary(businessHours);
-    const detailedHours = formatDetailedScheduleLines(businessHours);
-
-    const previewRows: string[] = [
-      `Entity: ${cleanLegal} · ${industryType}`,
-      `Website: ${normalizedWebsite}`,
-      `Registered Office: ${registeredAddress.trim()}`,
-      `Service Regions: ${serviceRegions.trim()}`,
-      `Contacts: Sales ${salesEmail.trim()}${
-        supportEmail.trim() ? ` · Support ${supportEmail.trim()}` : ""
-      } · Phone ${primaryPhone.trim()}`,
-      `Business Hours: ${hoursSummary}`,
-      ...detailedHours,
-      ...(normalizedSocial ? [`Portal / Social: ${normalizedSocial}`] : []),
-      `Overview: ${companyBio.trim()}`,
-    ];
-
-    let websiteHost = rawWebsite;
     try {
-      websiteHost = new URL(normalizedWebsite).hostname.replace(/^www\./, "");
-    } catch {
-      websiteHost = rawWebsite;
+      const res = await stageFile.mutateAsync({
+        categorySlug: categoryMeta.slug,
+        fileName: stagedFile.name,
+        fileSizeBytes: stagedFile.size,
+        extension: ext,
+        tags,
+        visibility: fileVisibility,
+        file: stagedFile,
+        onUploadProgress: ({ pct, loadedBytes }) => {
+          setActiveIngestion((prev) =>
+            prev
+              ? { ...prev, uploadPct: pct, uploadedBytes: loadedBytes }
+              : prev,
+          );
+        },
+      });
+
+      setActiveIngestion((prev) =>
+        prev
+          ? {
+              ...prev,
+              uploadPct: 100,
+              uploadedBytes: stagedFile.size,
+              importId: res.importRun?.importId ?? null,
+              sourceId: res.source.sourceId,
+              directComplete: !res.importRun,
+            }
+          : prev,
+      );
+    } catch (error) {
+      const message = describeApiError(error, "Upload failed. Please try again.");
+      setActiveIngestion((prev) =>
+        prev ? { ...prev, uploadError: message } : prev,
+      );
+      showToast(message);
     }
-
-    const totalFieldsSaved = previewRows.length;
-    const newDoc: KnowledgeDocItem = {
-      id: `company-${Date.now()}`,
-      fileName: `${cleanLegal.replace(/[^a-zA-Z0-9]+/g, "_")}_Profile.json`,
-      docType: "JSON",
-      category: categoryMeta.label,
-      categorySlug: categoryMeta.slug,
-      pagesOrRows: `${websiteHost} · Verified`,
-      updatedAt: "Just now",
-      status: "Verified",
-      summary: `${cleanLegal} (${industryType}) · ${websiteHost} · ${hoursSummary} · ${registeredAddress.trim()}`,
-      chunksCount: Math.max(12, totalFieldsSaved * 2),
-      priorityPinned: true,
-      tags: ["Manual Entry", "Company Profile", websiteHost, industryType],
-      previewRows,
-    };
-
-    setKnowledgeDocs((prev) => [newDoc, ...prev]);
-    markCategoryUploaded(categoryMeta.slug);
-    showToast(`Saved complete Company Info for ${cleanLegal}`);
-    router.push(categoryDetailPath);
   };
 
-  const handleSaveManualFaqs = (event: React.FormEvent) => {
-    event.preventDefault();
-    const valid = faqRows.filter((r) => r.question.trim() && r.answer.trim());
-    if (valid.length === 0) {
-      showToast("Enter at least one Question & Approved Answer");
+  const handleSaveCompanyInfo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const errs: Record<string, string> = {};
+    if (!legalName.trim()) errs.legalName = "Legal company name is required.";
+    if (!industryType) errs.industryType = "Select your industry.";
+    if (!registeredAddress.trim())
+      errs.registeredAddress = "Registered office address is required.";
+    if (!salesEmail.trim() || !salesEmail.includes("@"))
+      errs.salesEmail = "Valid sales email is required.";
+    if (!primaryPhone.trim()) errs.primaryPhone = "Primary phone is required.";
+    if (!serviceRegions.trim())
+      errs.serviceRegions = "Service regions are required.";
+    if (getOpenDayCount(businessHours) === 0 || !hoursConfigured)
+      errs.businessHours = "Set your open business hours.";
+    if (!companyBio.trim())
+      errs.companyBio = "Brief company overview is required.";
+    setCompanyErrors(errs);
+    if (Object.keys(errs).length > 0) return;
+
+    await submitCategoryManualRecord.mutateAsync({
+      categorySlug: "company-info",
+      title: `${legalName.trim()} · Company Profile`,
+      summary: `${industryType} · ${serviceRegions}`,
+      visibility: companyVisibility,
+      fields: {
+        legalName: legalName.trim(),
+        industryType,
+        websiteUrl: websiteUrl.trim(),
+        registeredAddress: registeredAddress.trim(),
+        salesEmail: salesEmail.trim(),
+        primaryPhone: primaryPhone.trim(),
+        serviceRegions: serviceRegions.trim(),
+        businessHours: formatBusinessHoursSummary(businessHours),
+        bio: companyBio.trim(),
+      },
+    });
+    showToast("Company Info saved");
+    router.push(`${baseKnowledgePath}/company-info`);
+  };
+
+  const handleSaveServiceOffering = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!srvName.trim() || !srvScope.trim() || !srvArea.trim()) {
+      showToast("Enter Service Name, Scope, and Service Area");
       return;
     }
-    const slugTitle = (faqTitle.trim() || "Manual_FAQ_Playbook").replace(
-      /[^a-zA-Z0-9]+/g,
-      "_"
-    );
-    const newDoc: KnowledgeDocItem = {
-      id: `faq-${Date.now()}`,
-      fileName: `${slugTitle}.md`,
-      docType: "SNIPPET",
-      category: categoryMeta.label,
-      categorySlug: categoryMeta.slug,
-      pagesOrRows: `${valid.length} Q&A ${valid.length === 1 ? "pair" : "pairs"} · Manual`,
-      updatedAt: "Just now",
-      status: "Verified",
-      summary: valid.map((v) => `Q: ${v.question}`).slice(0, 2).join(" · "),
-      chunksCount: valid.length * 4,
-      priorityPinned: true,
-      tags: ["Manual Entry", "Q&A"],
-      previewRows: valid.map(
-        (v) => `[${v.tag || "FAQ"}] Q: ${v.question} — A: ${v.answer}`
+    const rateAmount =
+      srvRateMode === "zero"
+        ? 0
+        : srvRateMode === "unknown"
+          ? null
+          : Math.max(0, Number(srvRateAmount) || 0);
+
+    await submitServiceOrProduct.mutateAsync({
+      kind: "service",
+      serviceCode: srvCode.trim() || "SRV-01",
+      serviceName: srvName.trim(),
+      scopeSummary: srvScope.trim(),
+      exclusions: srvExclusions.trim(),
+      billingBasis: srvBasis,
+      durationMinutes: Math.max(
+        30,
+        Math.round((Number(srvDurationHours) || 1) * 60)
       ),
-    };
-
-    setKnowledgeDocs((prev) => [newDoc, ...prev]);
-    markCategoryUploaded(categoryMeta.slug);
-    showToast(`Saved ${valid.length} Q&A pairs to ${categoryMeta.label}`);
-    router.push(categoryDetailPath);
+      serviceAreas: srvArea.trim(),
+      requiredSkill: srvSkill.trim() || "Field Specialist",
+      rateAmount,
+      rateExplicitZero: srvRateMode === "zero",
+      currency: "INR",
+      dailyCapacitySlots: Number(srvSlots) || null,
+      visibility: srvVisibility,
+    });
+    showToast("Service Offering saved");
+    router.push(`${baseKnowledgePath}/products-services`);
   };
 
-  const handlePublishSnippet = (event: React.FormEvent) => {
-    event.preventDefault();
-    const title = snippetTitle.trim();
-    const body = snippetBody.trim();
-    if (!title || !body) {
-      showToast("Enter both a title and details");
+  const handleSaveProductVariant = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!prodSku.trim() || !prodName.trim()) {
+      showToast("Enter SKU and Product Name");
       return;
     }
+    const priceAmount =
+      prodPriceMode === "zero"
+        ? 0
+        : prodPriceMode === "unknown"
+          ? null
+          : Math.max(0, Number(prodPriceRaw) || 0);
+    const onHandQty =
+      prodStockMode === "zero"
+        ? 0
+        : prodStockMode === "unknown"
+          ? null
+          : Math.max(0, Number(prodStockRaw) || 0);
 
-    const newDoc: KnowledgeDocItem = {
-      id: `snippet-${Date.now()}`,
-      fileName: `${title.replace(/[^a-zA-Z0-9]+/g, "_")}.md`,
-      docType: "SNIPPET",
-      category: categoryMeta.label,
-      categorySlug: categoryMeta.slug,
-      pagesOrRows: `${Math.max(1, body.split(/\s+/).length)} words · Manual entry`,
-      updatedAt: "Just now",
-      status: "Verified",
-      summary: body.length > 140 ? `${body.slice(0, 140)}…` : body,
-      chunksCount: Math.max(6, Math.ceil(body.length / 180)),
-      priorityPinned: true,
-      tags: [
-        "Manual Entry",
-        categoryMeta.shortLabel,
-        snippetSourceUrl.trim() ? "Web Synced" : "Direct Entry",
-      ],
-      previewRows: [
-        snippetSourceUrl.trim()
-          ? `Source URL: ${snippetSourceUrl.trim()}`
-          : `Uploaded manually to ${categoryMeta.label}`,
-        body,
-      ],
-    };
-
-    setKnowledgeDocs((prev) => [newDoc, ...prev]);
-    markCategoryUploaded(categoryMeta.slug);
-    showToast(`Published "${title}" to ${categoryMeta.label}`);
-    router.push(categoryDetailPath);
+    await submitServiceOrProduct.mutateAsync({
+      kind: "product",
+      sku: prodSku.trim(),
+      productName: prodName.trim(),
+      variant: prodVariant.trim() || "Standard",
+      unit: prodUnit.trim() || "unit",
+      specsAndConditions: prodSpecs.trim() || "Standard specification",
+      priceAmount,
+      currency: "INR",
+      onHandQty,
+      visibility: prodVisibility,
+    });
+    showToast(`Added ${prodSku.trim()}`);
+    router.push(`${baseKnowledgePath}/products-services`);
   };
+
+  const handleSaveGenericManualRecord = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const fields: Record<string, string> = {};
+    if (effectiveFrom) fields.effectiveFrom = effectiveFrom;
+    if (effectiveTo) fields.effectiveTo = effectiveTo;
+
+    if (categoryMeta.slug === "coupons-offers") {
+      if (couponCode) fields.couponCode = couponCode;
+      if (couponDiscount) fields.discount = couponDiscount;
+      if (couponStackable) fields.stackability = couponStackable;
+    } else if (categoryMeta.slug === "faqs-playbooks") {
+      fields.question = faqQuestion;
+      fields.answer = faqAnswer;
+      if (faqAliases) fields.aliases = faqAliases;
+      if (faqPolicyRef) fields.linkedPolicy = faqPolicyRef;
+    } else if (categoryMeta.slug === "brand-collateral") {
+      if (detectedPlaceholders.length > 0) {
+        fields.placeholders = detectedPlaceholders.join(", ");
+      }
+      if (templateBody) fields.templateBody = templateBody;
+    }
+
+    await submitCategoryManualRecord.mutateAsync({
+      categorySlug: categoryMeta.slug,
+      title: recordTitle.trim() || `${categoryMeta.shortLabel} Entry`,
+      summary:
+        recordSummary.trim() ||
+        Object.values(fields).filter(Boolean).slice(0, 2).join(" · ") ||
+        "Saved manual entry",
+      visibility: recordVisibility,
+      fields,
+    });
+    showToast(`Saved ${categoryMeta.shortLabel} entry`);
+    router.push(`${baseKnowledgePath}/${categoryMeta.slug}`);
+  };
+
+  const companyRequiredChecks = [
+    Boolean(legalName.trim()),
+    Boolean(industryType.trim()),
+    Boolean(salesEmail.trim()),
+    Boolean(primaryPhone.trim()),
+    Boolean(registeredAddress.trim()),
+    Boolean(serviceRegions.trim()),
+    Boolean(hoursConfigured),
+    Boolean(companyBio.trim()),
+  ];
+  const companyCompletedCount = companyRequiredChecks.filter(Boolean).length;
+  const companyAllReady =
+    companyCompletedCount === companyRequiredChecks.length;
+  const companyProgressPct = Math.round(
+    (companyCompletedCount / companyRequiredChecks.length) * 100
+  );
 
   return (
-    <main className={styles.knowledgeStage}>
+    <div className={styles.knowledgeStage}>
       <div className={styles.knowledgeFrame}>
-        {/* Focused Upload Header */}
         <header className={styles.utilityTopBar}>
           <div className={styles.utilityLeftCluster}>
+            {sidebarCollapsed && (
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed(false)}
+                aria-label="Open workspace navigation"
+                className={styles.desktopReopenBtn}
+              >
+                <PanelLeft className="h-4 w-4" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setMobileSidebarOpen(true)}
+              aria-label="Open menu"
               className={styles.drawerTriggerMobile}
-              aria-label="Open workspace navigation"
             >
-              <PanelLeft size={16} aria-hidden="true" />
+              <Menu className="h-4 w-4" />
             </button>
-
-            {sidebarCollapsed ? (
-              <button
-                type="button"
-                onClick={() => setMobileSidebarOpen(true)}
-                className={styles.desktopReopenBtn}
-                aria-label="Open sidebar drawer"
-              >
-                <PanelLeft size={16} aria-hidden="true" />
-              </button>
-            ) : null}
-
-            <Link href={categoryDetailPath} className={styles.backRouteLink}>
-              <ArrowLeft size={14} aria-hidden="true" />
-              <span>Back to {categoryMeta.shortLabel}</span>
+            <Link
+              href={`${baseKnowledgePath}/${categoryMeta.slug}`}
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+              aria-label={`Back to ${categoryLabel}`}
+            >
+              <ArrowLeft className="h-4 w-4" />
             </Link>
-
-            <span className={styles.breadcrumbPill}>
-              <span
-                className={styles.liveDot}
-                style={{ background: categoryMeta.accentColor }}
-                aria-hidden="true"
-              />
-              <span>
-                {categoryMeta.manualOnly
-                  ? `Setup · ${categoryMeta.label}`
-                  : `Upload · ${categoryMeta.label}`}
-              </span>
-            </span>
+            <div className="flex min-w-0 items-center gap-2.5">
+              <CategoryIconBadge slug={categoryMeta.slug} />
+              <div className="min-w-0">
+                <h1 className="truncate text-sm font-semibold text-slate-900 sm:text-base dark:text-slate-100">
+                  Add to {categoryLabel}
+                </h1>
+                <p className="truncate text-[11px] text-slate-500 sm:text-xs dark:text-slate-400">
+                  {categoryMeta.manualOnly
+                    ? "Manual entry required"
+                    : `Supported formats: ${categoryMeta.acceptedFormats}`}
+                </p>
+              </div>
+            </div>
           </div>
-
           <div className={styles.utilityRightCluster}>
-            {!categoryMeta.manualOnly ? (
-              <button
-                type="button"
-                onClick={handleDownloadTemplate}
-                className={styles.secondaryNavBtn}
-              >
-                <Download size={14} aria-hidden="true" />
-                <span className="hidden sm:inline">Sample CSV</span>
-              </button>
-            ) : null}
-
             <button
               type="button"
               onClick={() => setMobileInspectorOpen(true)}
               className={styles.inspectorTriggerMobile}
-              aria-label="Open workspace inspector controls"
+              aria-label="Open workspace panel"
             >
-              <SlidersHorizontal size={16} aria-hidden="true" />
+              <SlidersHorizontal className="h-4 w-4" />
             </button>
           </div>
         </header>
 
-        {/* Scrollable Category-Only Dual Upload (File Upload OR Manual Entry) */}
         <div className={styles.knowledgeScroller}>
-          <section className={styles.categoryHeroStrip}>
-            <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-              <span
-                className={styles.categoryIconWrap}
-                style={{
-                  width: "42px",
-                  height: "42px",
-                  borderRadius: "12px",
-                  background: `${categoryMeta.accentColor}22`,
-                  color: categoryMeta.accentColor,
-                }}
-              >
-                <CategoryIconBadge slug={categoryMeta.slug} size={22} />
-              </span>
-              <div>
-                <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                  <h1
-                    className={styles.sectionHeading}
-                    style={{ fontSize: "1.12rem" }}
+          <div className="flex w-full min-w-0 flex-col gap-3.5">
+          {/* Segmented Entry Tabs */}
+          {!categoryMeta.manualOnly && (
+            <div
+              role="tablist"
+              aria-label="Entry mode"
+              className="inline-flex flex-wrap gap-1.5 self-start rounded-2xl border border-slate-200/90 bg-white/90 p-1.5 shadow-2xs dark:border-slate-800 dark:bg-slate-950/90"
+            >
+              {categoryMeta.slug === "products-services" ? (
+                <>
+                  {catalogTabs.includes("service") && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "service"}
+                    onClick={() => setActiveTab("service")}
+                    className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                      activeTab === "service"
+                        ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
+                        : "text-slate-600 hover:text-slate-900 dark:text-slate-300"
+                    }`}
                   >
-                    {categoryMeta.manualOnly
-                      ? `Complete ${categoryMeta.label}`
-                      : `Upload ${categoryMeta.label}`}
-                  </h1>
-                  {categoryMeta.isTabular ? (
-                    <span className={styles.tabularBadge}>
-                      <FileSpreadsheet size={12} aria-hidden="true" />
-                      <span>Tabular Format Required (.xlsx, .xls, .csv)</span>
-                    </span>
-                  ) : null}
-                </div>
-                <p
-                  className={styles.sectionSubtext}
-                  style={{ margin: "2px 0 0", display: "block" }}
-                >
-                  {categoryMeta.manualOnly
-                    ? "Enter your company profile details manually below so AI understands your business accurately."
-                    : categoryMeta.isTabular
-                      ? `Upload a structured table file (${categoryMeta.acceptedExtensions.join(", ")}) or enter table rows manually below.`
-                      : `Accepted files: ${categoryMeta.acceptedFormats} — or enter details manually below.`}
-                </p>
-              </div>
+                    <Wrench className="h-3.5 w-3.5" />
+                    Add Service
+                  </button>
+                  )}
+                  {catalogTabs.includes("product") && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "product"}
+                    onClick={() => setActiveTab("product")}
+                    className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                      activeTab === "product"
+                        ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
+                        : "text-slate-600 hover:text-slate-900 dark:text-slate-300"
+                    }`}
+                  >
+                    <Package className="h-3.5 w-3.5" />
+                    Add Product
+                  </button>
+                  )}
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "upload"}
+                    onClick={() => setActiveTab("upload")}
+                    className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                      activeTab === "upload"
+                        ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
+                        : "text-slate-600 hover:text-slate-900 dark:text-slate-300"
+                    }`}
+                  >
+                    <UploadCloud className="h-3.5 w-3.5" />
+                    Upload File
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "upload"}
+                    onClick={() => setActiveTab("upload")}
+                    className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                      activeTab === "upload"
+                        ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
+                        : "text-slate-600 hover:text-slate-900 dark:text-slate-300"
+                    }`}
+                  >
+                    <UploadCloud className="h-3.5 w-3.5" />
+                    Upload File
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "manual"}
+                    onClick={() => setActiveTab("manual")}
+                    className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                      activeTab === "manual"
+                        ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
+                        : "text-slate-600 hover:text-slate-900 dark:text-slate-300"
+                    }`}
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Manual Entry
+                  </button>
+                </>
+              )}
             </div>
-          </section>
+          )}
 
-          <section className={styles.uploadStudioCard}>
-            {/* Dual Ingestion Method Switcher (Manual Only for Company Info) */}
-            {!categoryMeta.manualOnly ? (
-              <div
-                className={styles.studioTabBar}
-                role="tablist"
-                aria-label="Upload mode"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={uploadTab === "file"}
-                  onClick={() => {
-                    setUploadTab("file");
-                    setFileError(null);
-                  }}
-                  className={`${styles.studioTabBtn} ${
-                    uploadTab === "file" ? styles.studioTabBtnActive : ""
-                  }`}
-                >
-                  <UploadCloud size={14} aria-hidden="true" />
-                  <span>
-                    {categoryMeta.isTabular
-                      ? "Upload Table File (.xlsx / .csv)"
-                      : "Upload File"}
+          {/* UPLOAD FILE PANEL */}
+          {activeTab === "upload" && !categoryMeta.manualOnly && activeIngestion && (
+            <KnowledgeIngestionProgress
+              fileName={activeIngestion.fileName}
+              fileSizeBytes={activeIngestion.fileSizeBytes}
+              categorySlug={categoryMeta.slug}
+              categoryLabel={categoryLabel}
+              uploadPct={activeIngestion.uploadPct}
+              uploadedBytes={activeIngestion.uploadedBytes}
+              importId={activeIngestion.importId}
+              sourceId={activeIngestion.sourceId}
+              directComplete={activeIngestion.directComplete}
+              uploadError={activeIngestion.uploadError}
+              autoRedirect
+              baseKnowledgePath={baseKnowledgePath}
+              manualResolveHref={
+                activeIngestion.importId
+                  ? `${baseKnowledgePath}/imports/${encodeURIComponent(activeIngestion.importId)}`
+                  : undefined
+              }
+              onRetryUpload={() => void handleContinueStagedFile()}
+              onReset={() => {
+                setActiveIngestion(null);
+                setStagedFile(null);
+              }}
+            />
+          )}
+
+          {activeTab === "upload" && !categoryMeta.manualOnly && !activeIngestion && (
+            <section className="space-y-4 rounded-2xl border border-slate-200/90 bg-white/95 p-5 shadow-xs dark:border-slate-800 dark:bg-slate-950/85">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="space-y-1 text-xs">
+                  <span className="font-medium text-slate-700 dark:text-slate-300">
+                    Tags (comma-separated, optional)
                   </span>
-                </button>
-
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={uploadTab === "manual"}
-                  onClick={() => {
-                    setUploadTab("manual");
-                    setFileError(null);
-                  }}
-                  className={`${styles.studioTabBtn} ${
-                    uploadTab === "manual" ? styles.studioTabBtnActive : ""
-                  }`}
-                >
-                  <Keyboard size={14} aria-hidden="true" />
-                  <span>
-                    {categoryMeta.isTabular ? "Manual Table Entry" : "Manual Entry"}
-                  </span>
-                </button>
-              </div>
-            ) : null}
-
-            {!categoryMeta.manualOnly && uploadTab === "file" ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
-                {fileError ? (
-                  <div role="alert" className={styles.uploadErrorBanner}>
-                    <AlertCircle size={16} style={{ flexShrink: 0, marginTop: "1px" }} aria-hidden="true" />
-                    <span>{fileError}</span>
-                  </div>
-                ) : null}
-
-                <label className={styles.fieldLabel}>
-                  <span>Tags for this upload (comma-separated, optional)</span>
                   <input
                     type="text"
-                    value={customTagsInput}
-                    onChange={(e) => setCustomTagsInput(e.target.value)}
-                    placeholder={`e.g. FY26, ${categoryMeta.shortLabel}`}
-                    className={styles.studioInput}
+                    value={fileTagInput}
+                    onChange={(e) => setFileTagInput(e.target.value)}
+                    placeholder="e.g. Q4, Price List, Domestic"
+                    className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
                   />
                 </label>
 
+                <label className="space-y-1 text-xs">
+                  <span className="font-medium text-slate-700 dark:text-slate-300">
+                    Visibility Scope
+                  </span>
+                  <Select
+                    value={fileVisibility}
+                    onValueChange={(v) => setFileVisibility(v as VisibilityScope)}
+                  >
+                    <SelectTrigger className="min-h-[40px] rounded-xl text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="buyer_facing">Buyer Facing</SelectItem>
+                      <SelectItem value="public">Public Catalog</SelectItem>
+                      <SelectItem value="internal_only">Internal Only</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </label>
+              </div>
+
+              {isCatalog && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-200/80 bg-violet-50/60 px-3 py-2 text-[11px] text-violet-900 dark:border-violet-900 dark:bg-violet-950/30 dark:text-violet-200">
+                  <span>
+                    Best results: include {profile.keyFields.join(", ")}.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const t = catalogTemplate(businessType);
+                      downloadTextFile(t.fileName, t.csv);
+                    }}
+                    className="inline-flex items-center gap-1 font-semibold underline-offset-2 hover:underline"
+                  >
+                    <Download className="h-3 w-3" />
+                    Download template
+                  </button>
+                </div>
+              )}
+
+              <label
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDropActive(true);
+                }}
+                onDragLeave={() => setDropActive(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDropActive(false);
+                  handleSelectFile(e.dataTransfer.files);
+                }}
+                className={`flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-4 py-10 text-center transition-colors hover:border-slate-500 dark:bg-slate-900/50 ${
+                  dropActive
+                    ? "border-violet-400 bg-violet-50/70 dark:border-violet-500"
+                    : "border-slate-300 bg-slate-50/70 dark:border-slate-700"
+                }`}
+              >
+                <UploadCloud className="mb-2.5 h-8 w-8 text-slate-400" />
+                <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                  {stagedFile
+                    ? `Selected: ${stagedFile.name} (${Math.max(
+                        1,
+                        Math.round(stagedFile.size / 1024)
+                      )} KB)`
+                    : `Drop your ${isCatalog ? profile.catalogLabel.toLowerCase() : categoryMeta.shortLabel} file here or click to browse`}
+                </span>
+                <span className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  Accepted: {categoryMeta.acceptedFormats} · Click Continue when ready
+                </span>
                 <input
-                  ref={fileInputRef}
                   type="file"
                   accept={categoryMeta.acceptInputAttr}
-                  multiple
-                  hidden
-                  onChange={(e) => {
-                    handleStageFiles(e.target.files);
-                    e.target.value = "";
-                  }}
+                  onChange={(e) => handleSelectFile(e.target.files)}
+                  className="sr-only"
                 />
+              </label>
 
-                <div
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => fileInputRef.current?.click()}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      fileInputRef.current?.click();
-                    }
-                  }}
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setIsDragging(true);
-                  }}
-                  onDragLeave={() => setIsDragging(false)}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    setIsDragging(false);
-                    handleStageFiles(e.dataTransfer.files);
-                  }}
-                  className={`${styles.dropzoneBox} ${
-                    isDragging ? styles.dropzoneBoxDragging : ""
-                  }`}
-                >
-                  {categoryMeta.isTabular ? (
-                    <FileSpreadsheet size={28} color="#10b981" aria-hidden="true" />
-                  ) : (
-                    <UploadCloud size={28} color="#6366f1" aria-hidden="true" />
-                  )}
-                  <div
-                    style={{
-                      fontSize: "0.88rem",
-                      fontWeight: 700,
-                      color: "var(--text-primary)",
-                    }}
-                  >
-                    {categoryMeta.isTabular
-                      ? `Drop ${categoryMeta.label} spreadsheets (.xlsx, .xls, .csv) or click to browse`
-                      : `Drop ${categoryMeta.label} files here or click to browse`}
-                  </div>
-                  <div
-                    style={{
-                      fontSize: "0.75rem",
-                      color: "var(--text-tertiary)",
-                    }}
-                  >
-                    Accepted: {categoryMeta.acceptedFormats} · Review files below before clicking Continue
-                  </div>
+              {fileError && (
+                <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-200">
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  <span>{fileError}</span>
                 </div>
+              )}
 
-                {stagedFiles.length > 0 ? (
-                  <div className={styles.stagedFilesList}>
-                    {stagedFiles.map((file) => {
-                      const fileKey = `${file.name}-${file.size}-${file.lastModified}`;
-                      const sizeKb = Math.max(1, Math.round(file.size / 1024));
-                      return (
-                        <div key={fileKey} className={styles.stagedFileRow}>
-                          <div
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              gap: "10px",
-                              minWidth: 0,
-                            }}
-                          >
-                            <span className={styles.docTypeBadge}>
-                              {inferDocType(file.name)}
-                            </span>
-                            <div style={{ minWidth: 0 }}>
-                              <div
-                                style={{
-                                  fontSize: "0.8rem",
-                                  fontWeight: 600,
-                                  color: "var(--text-primary)",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
-                                }}
-                              >
-                                {file.name}
-                              </div>
-                              <div
-                                style={{
-                                  fontSize: "0.71rem",
-                                  color: "var(--text-muted)",
-                                }}
-                              >
-                                {sizeKb.toLocaleString("en-IN")} KB · Ready to upload
-                              </div>
-                            </div>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveStagedFile(fileKey)}
-                            className={styles.miniBtn}
-                            aria-label={`Remove ${file.name}`}
-                          >
-                            <X size={13} aria-hidden="true" />
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : null}
-
-                <div className={styles.uploadActionFooter}>
-                  <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
-                    {stagedFiles.length === 0
-                      ? "Select at least one file above to enable Continue."
-                      : `${stagedFiles.length} file${
-                          stagedFiles.length === 1 ? "" : "s"
-                        } selected · Ready to index into ${categoryMeta.label}`}
+              <div className="flex items-center justify-between pt-1">
+                {stagedFile ? (
+                  <button
+                    type="button"
+                    onClick={() => setStagedFile(null)}
+                    className="inline-flex min-h-[36px] items-center gap-1 rounded-xl border border-slate-200 px-3 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Remove
+                  </button>
+                ) : (
+                  <span className="text-[11px] text-slate-400">
+                    No file selected
                   </span>
+                )}
 
-                  <button
-                    type="button"
-                    disabled={stagedFiles.length === 0}
-                    onClick={handleContinueFileUpload}
-                    className={styles.primaryActionBtn}
-                  >
-                    <span>
-                      {stagedFiles.length > 0
-                        ? `Continue (${stagedFiles.length})`
-                        : "Continue"}
-                    </span>
-                    <ArrowRight size={15} aria-hidden="true" />
-                  </button>
-                </div>
-              </div>
-            ) : categoryMeta.slug === "products-services" ? (
-              <form
-                onSubmit={handleSaveManualProducts}
-                style={{ display: "flex", flexDirection: "column", gap: "12px" }}
-              >
-                <label className={styles.fieldLabel}>
-                  <span>Table / Price Book Name</span>
-                  <input
-                    type="text"
-                    value={productBatchTitle}
-                    onChange={(e) => setProductBatchTitle(e.target.value)}
-                    placeholder="e.g. Q4 Industrial Catalog"
-                    className={styles.studioInput}
-                  />
-                </label>
-
-                {productRows.map((row, idx) => (
-                  <div key={row.id} className={styles.manualTableCard}>
-                    <div className={styles.manualRowHeader}>
-                      <span style={{ fontSize: "0.75rem", fontWeight: 700 }}>
-                        Product / Service Row #{idx + 1}
-                      </span>
-                      {productRows.length > 1 ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setProductRows((prev) =>
-                              prev.filter((r) => r.id !== row.id)
-                            )
-                          }
-                          className={styles.miniBtn}
-                          aria-label={`Remove row ${idx + 1}`}
-                        >
-                          <Trash2 size={12} aria-hidden="true" />
-                        </button>
-                      ) : null}
-                    </div>
-
-                    <div className={styles.manualRowGrid}>
-                      <label className={styles.fieldLabel}>
-                        <span>SKU / Code</span>
-                        <input
-                          type="text"
-                          value={row.sku}
-                          onChange={(e) =>
-                            setProductRows((prev) =>
-                              prev.map((r) =>
-                                r.id === row.id ? { ...r, sku: e.target.value } : r
-                              )
-                            )
-                          }
-                          placeholder="ACT-48V-IND"
-                          className={styles.studioInput}
-                        />
-                      </label>
-                      <label className={styles.fieldLabel}>
-                        <span>Product / Service Name</span>
-                        <input
-                          type="text"
-                          value={row.name}
-                          onChange={(e) =>
-                            setProductRows((prev) =>
-                              prev.map((r) =>
-                                r.id === row.id ? { ...r, name: e.target.value } : r
-                              )
-                            )
-                          }
-                          placeholder="Industrial Actuator 48V"
-                          className={styles.studioInput}
-                        />
-                      </label>
-                      <label className={styles.fieldLabel}>
-                        <span>HSN / SAC Code</span>
-                        <input
-                          type="text"
-                          value={row.hsn}
-                          onChange={(e) =>
-                            setProductRows((prev) =>
-                              prev.map((r) =>
-                                r.id === row.id ? { ...r, hsn: e.target.value } : r
-                              )
-                            )
-                          }
-                          placeholder="8501.31"
-                          className={styles.studioInput}
-                        />
-                      </label>
-                      <label className={styles.fieldLabel}>
-                        <span>Unit Price (₹)</span>
-                        <input
-                          type="number"
-                          min="0"
-                          value={row.unitPriceInr}
-                          onChange={(e) =>
-                            setProductRows((prev) =>
-                              prev.map((r) =>
-                                r.id === row.id
-                                  ? { ...r, unitPriceInr: e.target.value }
-                                  : r
-                              )
-                            )
-                          }
-                          placeholder="8400"
-                          className={styles.studioInput}
-                        />
-                      </label>
-                      <label className={styles.fieldLabel}>
-                        <span>Tier Discount (%)</span>
-                        <input
-                          type="number"
-                          min="0"
-                          max="100"
-                          value={row.discountPct}
-                          onChange={(e) =>
-                            setProductRows((prev) =>
-                              prev.map((r) =>
-                                r.id === row.id
-                                  ? { ...r, discountPct: e.target.value }
-                                  : r
-                              )
-                            )
-                          }
-                          className={styles.studioInput}
-                        />
-                      </label>
-                      <label className={styles.fieldLabel}>
-                        <span>Stock Qty / Capacity</span>
-                        <input
-                          type="text"
-                          value={row.stockQty}
-                          onChange={(e) =>
-                            setProductRows((prev) =>
-                              prev.map((r) =>
-                                r.id === row.id
-                                  ? { ...r, stockQty: e.target.value }
-                                  : r
-                              )
-                            )
-                          }
-                          placeholder="240 units"
-                          className={styles.studioInput}
-                        />
-                      </label>
-                    </div>
-                  </div>
-                ))}
-
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    flexWrap: "wrap",
-                    gap: "8px",
-                  }}
+                <button
+                  type="button"
+                  disabled={!stagedFile || stageFile.isPending}
+                  onClick={() => void handleContinueStagedFile()}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white disabled:opacity-40 dark:bg-slate-100 dark:text-slate-900"
                 >
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setProductRows((prev) => [
-                        ...prev,
-                        {
-                          id: `pr-${Date.now()}`,
-                          sku: "",
-                          name: "",
-                          hsn: "",
-                          unitPriceInr: "",
-                          discountPct: "0",
-                          stockQty: "",
-                          specs: "",
-                        },
-                      ])
-                    }
-                    className={styles.secondaryNavBtn}
-                  >
-                    <Plus size={14} aria-hidden="true" />
-                    <span>Add Another Row</span>
-                  </button>
+                  <span>Continue</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </section>
+          )}
 
-                  <button type="submit" className={styles.primaryActionBtn}>
-                    <FileSpreadsheet size={15} aria-hidden="true" />
-                    <span>Save Product Table</span>
-                  </button>
-                </div>
-              </form>
-            ) : categoryMeta.slug === "coupons-offers" ? (
+          {/* DEDICATED SERVICE OFFERING FORM */}
+          {activeTab === "service" &&
+            categoryMeta.slug === "products-services" && (
               <form
-                onSubmit={handlePublishCoupon}
-                style={{ display: "flex", flexDirection: "column", gap: "12px" }}
+                onSubmit={safely(handleSaveServiceOffering)}
+                className="space-y-4 rounded-2xl border border-slate-200/90 bg-white/95 p-5 shadow-xs dark:border-slate-800 dark:bg-slate-950/85"
               >
-                <div className={styles.studioFormGrid}>
-                  <label className={styles.fieldLabel}>
-                    <span>Coupon / Promo Code</span>
+                <div className="border-b border-slate-100 pb-3 dark:border-slate-800">
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Service Offering Details
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Define scope of work, exclusions, hourly or per-visit rate, duration, and service territory.
+                  </p>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Service Code *</span>
                     <input
                       type="text"
-                      value={couponCode}
-                      onChange={(e) =>
-                        setCouponCode(e.target.value.toUpperCase())
-                      }
-                      placeholder="e.g. MONSOON15"
-                      className={styles.studioInput}
+                      required
+                      value={srvCode}
+                      onChange={(e) => setSrvCode(e.target.value)}
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                     />
                   </label>
-
-                  <label className={styles.fieldLabel}>
-                    <span>Offer Title</span>
+                  <label className="space-y-1 text-xs sm:col-span-2">
+                    <span className="font-medium">Service Name *</span>
                     <input
                       type="text"
-                      value={couponTitle}
-                      onChange={(e) => setCouponTitle(e.target.value)}
-                      placeholder="e.g. Monsoon Bulk Volume Rebate"
-                      className={styles.studioInput}
+                      required
+                      value={srvName}
+                      onChange={(e) => setSrvName(e.target.value)}
+                      placeholder="e.g. Onsite Preventive Inspection & Calibration"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
                     />
                   </label>
+                </div>
 
-                  <div className={styles.fieldLabel}>
-                    <span>Discount Type</span>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Included Scope *</span>
+                    <textarea
+                      required
+                      rows={3}
+                      value={srvScope}
+                      onChange={(e) => setSrvScope(e.target.value)}
+                      placeholder="Deliverables, checks, and sign-off included in this service…"
+                      className="w-full rounded-xl border border-slate-200 bg-slate-50 p-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Exclusions (Optional)</span>
+                    <textarea
+                      rows={3}
+                      value={srvExclusions}
+                      onChange={(e) => setSrvExclusions(e.target.value)}
+                      placeholder="Out-of-scope parts, travel beyond zone, etc."
+                      className="w-full rounded-xl border border-slate-200 bg-slate-50 p-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-4">
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Rate Basis *</span>
                     <Select
-                      value={discountType}
-                      onValueChange={(next) =>
-                        setDiscountType(
-                          next as "percent" | "flat_inr" | "free_shipping"
+                      value={srvBasis}
+                      onValueChange={(v) =>
+                        setSrvBasis(
+                          v as "hourly" | "per_visit" | "fixed_milestone"
                         )
                       }
                     >
-                      <SelectTrigger>
-                        <SelectValue placeholder="Select discount type..." />
+                      <SelectTrigger className="min-h-[40px] rounded-xl text-xs">
+                        <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="percent">Percentage Off (%)</SelectItem>
-                        <SelectItem value="flat_inr">
-                          Flat Rupee Discount (₹)
-                        </SelectItem>
-                        <SelectItem value="free_shipping">
-                          Free Freight / Delivery
+                        <SelectItem value="hourly">Hourly</SelectItem>
+                        <SelectItem value="per_visit">Per Visit</SelectItem>
+                        <SelectItem value="fixed_milestone">
+                          Fixed Package
                         </SelectItem>
                       </SelectContent>
                     </Select>
-                  </div>
+                  </label>
 
-                  <label className={styles.fieldLabel}>
-                    <span>Discount Value</span>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Pricing Mode</span>
+                    <Select
+                      value={srvRateMode}
+                      onValueChange={(v) =>
+                        setSrvRateMode(v as "numeric" | "zero" | "unknown")
+                      }
+                    >
+                      <SelectTrigger className="min-h-[40px] rounded-xl text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="numeric">Quoted Rate (₹)</SelectItem>
+                        <SelectItem value="zero">Included (₹0.00)</SelectItem>
+                        <SelectItem value="unknown">
+                          Quote After Survey
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </label>
+
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Amount (INR)</span>
                     <input
                       type="number"
                       min="0"
-                      disabled={discountType === "free_shipping"}
-                      value={discountValue}
-                      onChange={(e) => setDiscountValue(e.target.value)}
-                      className={styles.studioInput}
+                      disabled={srvRateMode !== "numeric"}
+                      value={srvRateMode === "zero" ? "0" : srvRateAmount}
+                      onChange={(e) => setSrvRateAmount(e.target.value)}
+                      placeholder="0.00"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900"
                     />
                   </label>
 
-                  <label className={styles.fieldLabel}>
-                    <span>Minimum Order (₹)</span>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Duration (Hours) *</span>
                     <input
                       type="number"
-                      min="0"
-                      value={minOrderInr}
-                      onChange={(e) => setMinOrderInr(e.target.value)}
-                      className={styles.studioInput}
+                      min="0.5"
+                      step="0.5"
+                      required
+                      value={srvDurationHours}
+                      onChange={(e) => setSrvDurationHours(e.target.value)}
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
                     />
                   </label>
+                </div>
 
-                  <label className={styles.fieldLabel}>
-                    <span>Valid Until</span>
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Service Area / Cities *</span>
                     <input
-                      type="date"
-                      value={validUntil}
-                      onChange={(e) => setValidUntil(e.target.value)}
-                      className={styles.studioInput}
+                      type="text"
+                      required
+                      value={srvArea}
+                      onChange={(e) => setSrvArea(e.target.value)}
+                      placeholder="e.g. Pune, Mumbai, Chakan"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
                     />
                   </label>
-                </div>
-
-                <label className={styles.fieldLabel}>
-                  <span>Eligibility &amp; Terms</span>
-                  <input
-                    type="text"
-                    value={couponEligibility}
-                    onChange={(e) => setCouponEligibility(e.target.value)}
-                    className={styles.studioInput}
-                  />
-                </label>
-
-                <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                  <button type="submit" className={styles.primaryActionBtn}>
-                    <BadgePercent size={15} aria-hidden="true" />
-                    <span>Publish Offer to {categoryMeta.label}</span>
-                  </button>
-                </div>
-              </form>
-            ) : categoryMeta.slug === "tax-billing" ? (
-              <form
-                onSubmit={handleSaveManualTaxRows}
-                style={{ display: "flex", flexDirection: "column", gap: "12px" }}
-              >
-                <label className={styles.fieldLabel}>
-                  <span>Tax Matrix Name</span>
-                  <input
-                    type="text"
-                    value={taxBatchTitle}
-                    onChange={(e) => setTaxBatchTitle(e.target.value)}
-                    className={styles.studioInput}
-                  />
-                </label>
-
-                {taxRows.map((row, idx) => (
-                  <div key={row.id} className={styles.manualTableCard}>
-                    <div className={styles.manualRowHeader}>
-                      <span style={{ fontSize: "0.75rem", fontWeight: 700 }}>
-                        HSN / GST Row #{idx + 1}
-                      </span>
-                      {taxRows.length > 1 ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setTaxRows((prev) =>
-                              prev.filter((r) => r.id !== row.id)
-                            )
-                          }
-                          className={styles.miniBtn}
-                          aria-label={`Remove tax row ${idx + 1}`}
-                        >
-                          <Trash2 size={12} aria-hidden="true" />
-                        </button>
-                      ) : null}
-                    </div>
-
-                    <div className={styles.manualRowGrid}>
-                      <label className={styles.fieldLabel}>
-                        <span>HSN / SAC Code</span>
-                        <input
-                          type="text"
-                          value={row.hsnCode}
-                          onChange={(e) =>
-                            setTaxRows((prev) =>
-                              prev.map((r) =>
-                                r.id === row.id
-                                  ? { ...r, hsnCode: e.target.value }
-                                  : r
-                              )
-                            )
-                          }
-                          placeholder="8501.31"
-                          className={styles.studioInput}
-                        />
-                      </label>
-                      <label className={styles.fieldLabel}>
-                        <span>Category / Description</span>
-                        <input
-                          type="text"
-                          value={row.description}
-                          onChange={(e) =>
-                            setTaxRows((prev) =>
-                              prev.map((r) =>
-                                r.id === row.id
-                                  ? { ...r, description: e.target.value }
-                                  : r
-                              )
-                            )
-                          }
-                          placeholder="Electric Actuators"
-                          className={styles.studioInput}
-                        />
-                      </label>
-                      <div className={styles.fieldLabel}>
-                        <span>GST Slab (%)</span>
-                        <Select
-                          value={row.gstPct}
-                          onValueChange={(nextGst) =>
-                            setTaxRows((prev) =>
-                              prev.map((r) =>
-                                r.id === row.id ? { ...r, gstPct: nextGst } : r
-                              )
-                            )
-                          }
-                        >
-                          <SelectTrigger>
-                            <SelectValue placeholder="Select GST slab..." />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="18">18% GST</SelectItem>
-                            <SelectItem value="12">12% GST</SelectItem>
-                            <SelectItem value="5">5% GST</SelectItem>
-                            <SelectItem value="0">0% Exempt / LUT</SelectItem>
-                          </SelectContent>
-                        </Select>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    flexWrap: "wrap",
-                    gap: "8px",
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setTaxRows((prev) => [
-                        ...prev,
-                        {
-                          id: `tx-${Date.now()}`,
-                          hsnCode: "",
-                          description: "",
-                          gstPct: "18",
-                          lutEligible: "Yes (0% Export)",
-                          notes: "",
-                        },
-                      ])
-                    }
-                    className={styles.secondaryNavBtn}
-                  >
-                    <Plus size={14} aria-hidden="true" />
-                    <span>Add HSN Row</span>
-                  </button>
-
-                  <button type="submit" className={styles.primaryActionBtn}>
-                    <FileSpreadsheet size={15} aria-hidden="true" />
-                    <span>Save Tax Matrix</span>
-                  </button>
-                </div>
-              </form>
-            ) : categoryMeta.slug === "company-info" ? (
-              <form
-                onSubmit={handlePublishCompanyInfo}
-                noValidate
-                style={{ display: "flex", flexDirection: "column", gap: "14px" }}
-              >
-                {/* Section 1: Identity & Digital Presence */}
-                <section className={styles.companySectionCard}>
-                  <div className={styles.companySectionHeader}>
-                    <span className={styles.companySectionTitle}>
-                      <Globe size={15} color="#3b82f6" aria-hidden="true" />
-                      <span>1. Company Identity &amp; Website</span>
-                    </span>
-                    <span className={styles.companySectionHint}>
-                      Required fields marked * ground every AI reply &amp; quote
-                    </span>
-                  </div>
-
-                  <div className={styles.studioFormGrid}>
-                    <label className={styles.fieldLabel}>
-                      <span>Legal Company Name *</span>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Required Skill</span>
+                    <input
+                      type="text"
+                      value={srvSkill}
+                      onChange={(e) => setSrvSkill(e.target.value)}
+                      placeholder="e.g. Certified Technician"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Slots/Day &amp; Visibility</span>
+                    <div className="flex gap-2">
                       <input
-                        type="text"
-                        required
-                        aria-invalid={
-                          companyErrors.legalName ? "true" : undefined
-                        }
-                        value={legalName}
-                        onChange={(e) => {
-                          setLegalName(e.target.value);
-                          clearCompanyError("legalName");
-                        }}
-                        placeholder={`${companyName} Pvt. Ltd.`}
-                        className={`${styles.studioInput} ${
-                          companyErrors.legalName
-                            ? styles.studioInputInvalid
-                            : ""
-                        }`}
+                        type="number"
+                        min="1"
+                        value={srvSlots}
+                        onChange={(e) => setSrvSlots(e.target.value)}
+                        className="min-h-[40px] w-16 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
                       />
-                      {companyErrors.legalName ? (
-                        <span className={styles.fieldErrorText}>
-                          {companyErrors.legalName}
-                        </span>
-                      ) : null}
-                    </label>
-
-                    <label className={styles.fieldLabel}>
-                      <span>Company Website URL *</span>
-                      <input
-                        type="url"
-                        required
-                        aria-invalid={
-                          companyErrors.websiteUrl ? "true" : undefined
-                        }
-                        value={websiteUrl}
-                        onChange={(e) => {
-                          setWebsiteUrl(e.target.value);
-                          clearCompanyError("websiteUrl");
-                        }}
-                        placeholder="https://www.company.com"
-                        className={`${styles.studioInput} ${
-                          companyErrors.websiteUrl
-                            ? styles.studioInputInvalid
-                            : ""
-                        }`}
-                      />
-                      {companyErrors.websiteUrl ? (
-                        <span className={styles.fieldErrorText}>
-                          {companyErrors.websiteUrl}
-                        </span>
-                      ) : null}
-                    </label>
-
-                    <div className={styles.fieldLabel}>
-                      <span>Industry / Sector *</span>
                       <Select
-                        value={industryType}
-                        onValueChange={(nextIndustry) => {
-                          setIndustryType(nextIndustry);
-                          clearCompanyError("industryType");
-                        }}
+                        value={srvVisibility}
+                        onValueChange={(v) =>
+                          setSrvVisibility(v as VisibilityScope)
+                        }
                       >
-                        <SelectTrigger
-                          aria-invalid={
-                            companyErrors.industryType ? "true" : undefined
-                          }
-                        >
-                          <SelectValue placeholder="Select your industry..." />
+                        <SelectTrigger className="min-h-[40px] flex-1 rounded-xl text-xs">
+                          <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          {COMPANY_INDUSTRIES.map((industry) => (
-                            <SelectItem key={industry} value={industry}>
-                              {industry}
-                            </SelectItem>
-                          ))}
+                          <SelectItem value="buyer_facing">Buyer Facing</SelectItem>
+                          <SelectItem value="public">Public</SelectItem>
                         </SelectContent>
                       </Select>
-                      {companyErrors.industryType ? (
-                        <span className={styles.fieldErrorText}>
-                          {companyErrors.industryType}
-                        </span>
-                      ) : null}
                     </div>
-
-                    <label className={styles.fieldLabel}>
-                      <span>LinkedIn / Product Portal Link</span>
-                      <input
-                        type="url"
-                        value={socialPortalUrl}
-                        onChange={(e) => setSocialPortalUrl(e.target.value)}
-                        placeholder="https://linkedin.com/company/your-company"
-                        className={styles.studioInput}
-                      />
-                    </label>
-                  </div>
-                </section>
-
-                {/* Section 2: Office, Contact Directory & Business Hours */}
-                <section className={styles.companySectionCard}>
-                  <div className={styles.companySectionHeader}>
-                    <span className={styles.companySectionTitle}>
-                      <MapPin size={15} color="#8b5cf6" aria-hidden="true" />
-                      <span>2. Office, Contacts &amp; Business Hours</span>
-                    </span>
-                    <span className={styles.companySectionHint}>
-                      Primary office, buyer desk &amp; weekly working schedule
-                    </span>
-                  </div>
-
-                  <div className={styles.studioFormGrid}>
-                    <label
-                      className={`${styles.fieldLabel} ${styles.fieldSpanFull}`}
-                    >
-                      <span>Registered Office / Primary Business Address *</span>
-                      <input
-                        type="text"
-                        required
-                        aria-invalid={
-                          companyErrors.registeredAddress ? "true" : undefined
-                        }
-                        value={registeredAddress}
-                        onChange={(e) => {
-                          setRegisteredAddress(e.target.value);
-                          clearCompanyError("registeredAddress");
-                        }}
-                        placeholder="e.g. Plot 42, MIDC Phase II, Chinchwad, Pune, Maharashtra 411019"
-                        className={`${styles.studioInput} ${
-                          companyErrors.registeredAddress
-                            ? styles.studioInputInvalid
-                            : ""
-                        }`}
-                      />
-                      {companyErrors.registeredAddress ? (
-                        <span className={styles.fieldErrorText}>
-                          {companyErrors.registeredAddress}
-                        </span>
-                      ) : null}
-                    </label>
-
-                    <label className={styles.fieldLabel}>
-                      <span>Official Sales / RFQ Email *</span>
-                      <input
-                        type="email"
-                        required
-                        aria-invalid={
-                          companyErrors.salesEmail ? "true" : undefined
-                        }
-                        value={salesEmail}
-                        onChange={(e) => {
-                          setSalesEmail(e.target.value);
-                          clearCompanyError("salesEmail");
-                        }}
-                        placeholder="sales@company.com"
-                        className={`${styles.studioInput} ${
-                          companyErrors.salesEmail
-                            ? styles.studioInputInvalid
-                            : ""
-                        }`}
-                      />
-                      {companyErrors.salesEmail ? (
-                        <span className={styles.fieldErrorText}>
-                          {companyErrors.salesEmail}
-                        </span>
-                      ) : null}
-                    </label>
-
-                    <label className={styles.fieldLabel}>
-                      <span>Primary Phone / WhatsApp Business *</span>
-                      <input
-                        type="text"
-                        required
-                        aria-invalid={
-                          companyErrors.primaryPhone ? "true" : undefined
-                        }
-                        value={primaryPhone}
-                        onChange={(e) => {
-                          setPrimaryPhone(e.target.value);
-                          clearCompanyError("primaryPhone");
-                        }}
-                        placeholder="+91 98200 00000"
-                        className={`${styles.studioInput} ${
-                          companyErrors.primaryPhone
-                            ? styles.studioInputInvalid
-                            : ""
-                        }`}
-                      />
-                      {companyErrors.primaryPhone ? (
-                        <span className={styles.fieldErrorText}>
-                          {companyErrors.primaryPhone}
-                        </span>
-                      ) : null}
-                    </label>
-
-                    <label className={styles.fieldLabel}>
-                      <span>Support / Customer Care Email</span>
-                      <input
-                        type="email"
-                        value={supportEmail}
-                        onChange={(e) => setSupportEmail(e.target.value)}
-                        placeholder="support@company.com"
-                        className={styles.studioInput}
-                      />
-                    </label>
-
-                    <label className={styles.fieldLabel}>
-                      <span>Service Regions / Markets Served *</span>
-                      <input
-                        type="text"
-                        required
-                        aria-invalid={
-                          companyErrors.serviceRegions ? "true" : undefined
-                        }
-                        value={serviceRegions}
-                        onChange={(e) => {
-                          setServiceRegions(e.target.value);
-                          clearCompanyError("serviceRegions");
-                        }}
-                        placeholder="e.g. Pan-India, UAE & Southeast Asia"
-                        className={`${styles.studioInput} ${
-                          companyErrors.serviceRegions
-                            ? styles.studioInputInvalid
-                            : ""
-                        }`}
-                      />
-                      {companyErrors.serviceRegions ? (
-                        <span className={styles.fieldErrorText}>
-                          {companyErrors.serviceRegions}
-                        </span>
-                      ) : null}
-                    </label>
-
-                    <div
-                      className={`${styles.fieldLabel} ${styles.fieldSpanFull}`}
-                    >
-                      <span>Business Hours *</span>
-                      <BusinessHoursPicker
-                        value={businessHours}
-                        configured={hoursConfigured}
-                        hasError={Boolean(companyErrors.businessHours)}
-                        onChange={(nextHours) => {
-                          setBusinessHours(nextHours);
-                          setHoursConfigured(true);
-                          clearCompanyError("businessHours");
-                        }}
-                        onConfirm={() => {
-                          setHoursConfigured(true);
-                          clearCompanyError("businessHours");
-                        }}
-                      />
-                      {companyErrors.businessHours ? (
-                        <span className={styles.fieldErrorText}>
-                          {companyErrors.businessHours}
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
-                </section>
-
-                {/* Section 3: Company Overview */}
-                <section className={styles.companySectionCard}>
-                  <div className={styles.companySectionHeader}>
-                    <span className={styles.companySectionTitle}>
-                      <FileSignature size={15} color="#f59e0b" aria-hidden="true" />
-                      <span>3. Company Overview &amp; AI Context</span>
-                    </span>
-                    <span className={styles.companySectionHint}>
-                      Used in AI chat answers, proposal cover notes &amp; buyer intros
-                    </span>
-                  </div>
-
-                  <label className={styles.fieldLabel}>
-                    <span>
-                      About Company, Core Offerings, Target Customers &amp; Key USPs *
-                    </span>
-                    <textarea
-                      required
-                      aria-invalid={
-                        companyErrors.companyBio ? "true" : undefined
-                      }
-                      value={companyBio}
-                      onChange={(e) => {
-                        setCompanyBio(e.target.value);
-                        clearCompanyError("companyBio");
-                      }}
-                      placeholder="Describe what your company manufactures or delivers, target buyers, regions served, warranty commitments, typical lead times, and differentiators..."
-                      className={`${styles.studioTextarea} ${
-                        companyErrors.companyBio
-                          ? styles.studioInputInvalid
-                          : ""
-                      }`}
-                    />
-                    {companyErrors.companyBio ? (
-                      <span className={styles.fieldErrorText}>
-                        {companyErrors.companyBio}
-                      </span>
-                    ) : null}
                   </label>
-                </section>
-
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: "12px",
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
-                    <strong>{mandatoryCompletedCount}/9</strong> mandatory fields ready for AI · saved into{" "}
-                    <strong>{companyName}</strong>
-                  </span>
-                  <button type="submit" className={styles.primaryActionBtn}>
-                    <Building2 size={15} aria-hidden="true" />
-                    <span>Save Complete Company Info</span>
-                  </button>
                 </div>
-              </form>
-            ) : categoryMeta.slug === "faqs-playbooks" ? (
-              <form
-                onSubmit={handleSaveManualFaqs}
-                style={{ display: "flex", flexDirection: "column", gap: "12px" }}
-              >
-                <label className={styles.fieldLabel}>
-                  <span>Playbook / FAQ Title</span>
-                  <input
-                    type="text"
-                    value={faqTitle}
-                    onChange={(e) => setFaqTitle(e.target.value)}
-                    className={styles.studioInput}
-                  />
-                </label>
 
-                {faqRows.map((row, idx) => (
-                  <div key={row.id} className={styles.manualTableCard}>
-                    <div className={styles.manualRowHeader}>
-                      <span style={{ fontSize: "0.75rem", fontWeight: 700 }}>
-                        Q&amp;A Pair #{idx + 1}
-                      </span>
-                      {faqRows.length > 1 ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setFaqRows((prev) =>
-                              prev.filter((r) => r.id !== row.id)
-                            )
-                          }
-                          className={styles.miniBtn}
-                          aria-label={`Remove FAQ ${idx + 1}`}
-                        >
-                          <Trash2 size={12} aria-hidden="true" />
-                        </button>
-                      ) : null}
-                    </div>
-                    <label className={styles.fieldLabel}>
-                      <span>Customer Question</span>
-                      <input
-                        type="text"
-                        value={row.question}
-                        onChange={(e) =>
-                          setFaqRows((prev) =>
-                            prev.map((r) =>
-                              r.id === row.id
-                                ? { ...r, question: e.target.value }
-                                : r
-                            )
-                          )
-                        }
-                        placeholder="e.g. What is the warranty on 48V actuators?"
-                        className={styles.studioInput}
-                      />
-                    </label>
-                    <label className={styles.fieldLabel}>
-                      <span>Approved Response</span>
-                      <textarea
-                        value={row.answer}
-                        onChange={(e) =>
-                          setFaqRows((prev) =>
-                            prev.map((r) =>
-                              r.id === row.id
-                                ? { ...r, answer: e.target.value }
-                                : r
-                            )
-                          )
-                        }
-                        placeholder="Approved company answer for AI quotes & chat..."
-                        className={styles.studioTextarea}
-                      />
-                    </label>
-                  </div>
-                ))}
-
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    flexWrap: "wrap",
-                    gap: "8px",
-                  }}
-                >
+                <div className="flex justify-end pt-2">
                   <button
-                    type="button"
-                    onClick={() =>
-                      setFaqRows((prev) => [
-                        ...prev,
-                        {
-                          id: `fq-${Date.now()}`,
-                          question: "",
-                          answer: "",
-                          tag: "General",
-                        },
-                      ])
+                    type="submit"
+                    disabled={
+                      !permissions.canEditDrafts ||
+                      submitServiceOrProduct.isPending
                     }
-                    className={styles.secondaryNavBtn}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white disabled:opacity-45 dark:bg-slate-100 dark:text-slate-900"
                   >
-                    <Plus size={14} aria-hidden="true" />
-                    <span>Add Q&amp;A Pair</span>
-                  </button>
-
-                  <button type="submit" className={styles.primaryActionBtn}>
-                    <Sparkles size={15} aria-hidden="true" />
-                    <span>Save Q&amp;A Playbook</span>
-                  </button>
-                </div>
-              </form>
-            ) : (
-              <form
-                onSubmit={handlePublishSnippet}
-                style={{ display: "flex", flexDirection: "column", gap: "12px" }}
-              >
-                <label className={styles.fieldLabel}>
-                  <span>Title ({categoryMeta.label})</span>
-                  <input
-                    type="text"
-                    value={snippetTitle}
-                    onChange={(e) => setSnippetTitle(e.target.value)}
-                    placeholder={`e.g. Verified ${categoryMeta.shortLabel} Record`}
-                    className={styles.studioInput}
-                  />
-                </label>
-
-                <label className={styles.fieldLabel}>
-                  <span>Reference URL (optional)</span>
-                  <input
-                    type="url"
-                    value={snippetSourceUrl}
-                    onChange={(e) => setSnippetSourceUrl(e.target.value)}
-                    placeholder="https://company.com/reference"
-                    className={styles.studioInput}
-                  />
-                </label>
-
-                <label className={styles.fieldLabel}>
-                  <span>{categoryMeta.label} Details</span>
-                  <textarea
-                    value={snippetBody}
-                    onChange={(e) => setSnippetBody(e.target.value)}
-                    placeholder={`Enter structured details for ${categoryMeta.label}...`}
-                    className={styles.studioTextarea}
-                  />
-                </label>
-
-                <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                  <button type="submit" className={styles.primaryActionBtn}>
-                    <Sparkles size={15} aria-hidden="true" />
-                    <span>Save to {categoryMeta.label}</span>
+                    Save Service Offering
                   </button>
                 </div>
               </form>
             )}
-          </section>
+
+          {/* SINGLE PRODUCT VARIANT FORM */}
+          {activeTab === "product" &&
+            categoryMeta.slug === "products-services" && (
+              <form
+                onSubmit={safely(handleSaveProductVariant)}
+                className="space-y-4 rounded-2xl border border-slate-200/90 bg-white/95 p-5 shadow-xs dark:border-slate-800 dark:bg-slate-950/85"
+              >
+                <div className="grid gap-3 sm:grid-cols-4">
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">SKU *</span>
+                    <input
+                      type="text"
+                      required
+                      value={prodSku}
+                      onChange={(e) => setProdSku(e.target.value)}
+                      placeholder="SKU-101"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs sm:col-span-2">
+                    <span className="font-medium">Product Name *</span>
+                    <input
+                      type="text"
+                      required
+                      value={prodName}
+                      onChange={(e) => setProdName(e.target.value)}
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Variant &amp; Unit</span>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        value={prodVariant}
+                        onChange={(e) => setProdVariant(e.target.value)}
+                        className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      />
+                      <input
+                        type="text"
+                        value={prodUnit}
+                        onChange={(e) => setProdUnit(e.target.value)}
+                        className="min-h-[40px] w-16 rounded-xl border border-slate-200 bg-slate-50 px-2 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </div>
+                  </label>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-4">
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Price State</span>
+                    <Select
+                      value={prodPriceMode}
+                      onValueChange={(v) =>
+                        setProdPriceMode(v as "numeric" | "zero" | "unknown")
+                      }
+                    >
+                      <SelectTrigger className="min-h-[40px] rounded-xl text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="numeric">Quoted Price</SelectItem>
+                        <SelectItem value="zero">Included (₹0.00)</SelectItem>
+                        <SelectItem value="unknown">Not Priced (Blank)</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Rate (INR)</span>
+                    <input
+                      type="number"
+                      min="0"
+                      disabled={prodPriceMode !== "numeric"}
+                      value={prodPriceMode === "zero" ? "0" : prodPriceRaw}
+                      onChange={(e) => setProdPriceRaw(e.target.value)}
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Stock State</span>
+                    <Select
+                      value={prodStockMode}
+                      onValueChange={(v) =>
+                        setProdStockMode(v as "numeric" | "zero" | "unknown")
+                      }
+                    >
+                      <SelectTrigger className="min-h-[40px] rounded-xl text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="numeric">In Stock</SelectItem>
+                        <SelectItem value="zero">Out of Stock (0)</SelectItem>
+                        <SelectItem value="unknown">Stock Unknown</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Quantity</span>
+                    <input
+                      type="number"
+                      min="0"
+                      disabled={prodStockMode !== "numeric"}
+                      value={prodStockMode === "zero" ? "0" : prodStockRaw}
+                      onChange={(e) => setProdStockRaw(e.target.value)}
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Specifications</span>
+                    <input
+                      type="text"
+                      value={prodSpecs}
+                      onChange={(e) => setProdSpecs(e.target.value)}
+                      placeholder="Size, material, pressure rating, lead time…"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Visibility</span>
+                    <Select
+                      value={prodVisibility}
+                      onValueChange={(v) =>
+                        setProdVisibility(v as VisibilityScope)
+                      }
+                    >
+                      <SelectTrigger className="min-h-[40px] rounded-xl text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="buyer_facing">Buyer Facing</SelectItem>
+                        <SelectItem value="public">Public Catalog</SelectItem>
+                        <SelectItem value="internal_only">Internal Only</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </label>
+                </div>
+
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={
+                      !permissions.canEditDrafts ||
+                      submitServiceOrProduct.isPending
+                    }
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white disabled:opacity-45 dark:bg-slate-100 dark:text-slate-900"
+                  >
+                    Save Product
+                  </button>
+                </div>
+              </form>
+            )}
+
+          {/* COMPANY INFO MANUAL ENTRY (Strictly Manual Only) */}
+          {activeTab === "manual" && categoryMeta.slug === "company-info" && (
+            <form
+              id="company-info-form"
+              onSubmit={safely(handleSaveCompanyInfo)}
+              className="overflow-hidden rounded-2xl border border-border bg-card shadow-xs"
+            >
+              {/* Top Form Header */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/80 bg-gradient-to-r from-indigo-500/[0.06] via-card to-card px-4 py-3 dark:from-indigo-500/[0.12] dark:via-card dark:to-card">
+                <div className="flex min-w-0 items-center gap-3">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-600/10 text-indigo-600 ring-1 ring-indigo-500/20 dark:bg-indigo-500/15 dark:text-indigo-400">
+                    <Building2 className="h-4.5 w-4.5" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm font-semibold tracking-tight text-foreground">
+                        Company Profile &amp; Operating Hours
+                      </h2>
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                          companyAllReady
+                            ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                            : "bg-indigo-500/10 text-indigo-700 dark:text-indigo-300"
+                        }`}
+                      >
+                        {companyAllReady && (
+                          <CheckCircle2 className="h-3 w-3 shrink-0" />
+                        )}
+                        {companyCompletedCount}/{companyRequiredChecks.length} Ready
+                      </span>
+                    </div>
+                    <p className="text-[11px] leading-snug text-muted-foreground">
+                      Used by ProxiPilot to personalize quotes, replies &amp; buyer Q&amp;A.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2">
+                  <Select
+                    value={companyVisibility}
+                    onValueChange={(v) =>
+                      setCompanyVisibility(v as VisibilityScope)
+                    }
+                  >
+                    <SelectTrigger className="data-[size=default]:h-8.5 w-[150px] rounded-lg border-border bg-card text-xs font-medium shadow-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="public">Public Profile</SelectItem>
+                      <SelectItem value="internal_only">Internal Only</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+
+                  {/* Modular Bento Body */}
+                  <div className="space-y-3.5 p-3.5 sm:p-4">
+                    {/* Section 1: Brand Identity & Industry */}
+                    <section className="rounded-xl border border-border/80 bg-slate-50/75 p-3 sm:p-3.5 dark:bg-slate-900/45">
+                      <div className="mb-3 flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
+                          <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+                          <span>Identity &amp; Sector</span>
+                        </div>
+                        <span className="hidden text-[11px] text-muted-foreground sm:inline">
+                          Core business details
+                        </span>
+                      </div>
+
+                      <div className="grid gap-3 md:grid-cols-12">
+                        <label className="block space-y-1.5 text-xs md:col-span-5">
+                          <span className="flex items-center justify-between font-medium text-foreground">
+                            <span>
+                              Legal Company Name <span className="text-rose-500">*</span>
+                            </span>
+                          </span>
+                          <div
+                            className={`flex h-10 items-center gap-2 rounded-[10px] border bg-card px-3 transition-all focus-within:border-indigo-500 focus-within:ring-[3px] focus-within:ring-indigo-500/15 ${
+                              companyErrors.legalName
+                                ? "border-rose-400 dark:border-rose-500/70"
+                                : "border-border"
+                            }`}
+                          >
+                            <Building2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                            <input
+                              type="text"
+                              value={legalName}
+                              onChange={(e) => {
+                                setLegalName(e.target.value);
+                                if (companyErrors.legalName) {
+                                  setCompanyErrors((p) => ({
+                                    ...p,
+                                    legalName: "",
+                                  }));
+                                }
+                              }}
+                              placeholder="Acme Precision Pvt. Ltd."
+                              className="w-full min-w-0 border-0 bg-transparent text-xs font-medium text-foreground shadow-none outline-none ring-0 placeholder:font-normal placeholder:text-muted-foreground/70 focus:ring-0 focus:outline-none focus-visible:outline-none"
+                            />
+                            {legalName.trim() && (
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                            )}
+                          </div>
+                          {companyErrors.legalName && (
+                            <span className="block text-[11px] text-rose-600 dark:text-rose-400">
+                              {companyErrors.legalName}
+                            </span>
+                          )}
+                        </label>
+
+                        <div className="space-y-1.5 text-xs md:col-span-4">
+                          <span className="block font-medium text-foreground">
+                            Industry / Sector <span className="text-rose-500">*</span>
+                          </span>
+                          <Select
+                            value={industryType}
+                            onValueChange={(value) => {
+                              setIndustryType(value);
+                              if (companyErrors.industryType) {
+                                setCompanyErrors((p) => ({
+                                  ...p,
+                                  industryType: "",
+                                }));
+                              }
+                            }}
+                          >
+                            <SelectTrigger
+                              aria-label="Industry / Sector"
+                              className={`!h-10 w-full min-w-0 overflow-hidden rounded-[10px] bg-card text-xs font-medium shadow-xs [&>[data-slot=select-value]]:block [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:truncate ${
+                                companyErrors.industryType
+                                  ? "border-rose-400 dark:border-rose-500/70"
+                                  : "border-border"
+                              }`}
+                            >
+                              <SelectValue placeholder="Select industry..." />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {COMPANY_INDUSTRIES.map((ind) => (
+                                <SelectItem key={ind} value={ind}>
+                                  {ind}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                          {companyErrors.industryType && (
+                            <span className="block text-[11px] text-rose-600 dark:text-rose-400">
+                              {companyErrors.industryType}
+                            </span>
+                          )}
+                        </div>
+
+                        <label className="block space-y-1.5 text-xs md:col-span-3">
+                          <span className="flex items-center justify-between gap-1 font-medium text-foreground">
+                            <span>Website</span>
+                            <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                              Optional
+                            </span>
+                          </span>
+                          <div className="flex h-10 items-center gap-2 rounded-[10px] border border-border bg-card px-3 transition-all focus-within:border-indigo-500 focus-within:ring-[3px] focus-within:ring-indigo-500/15">
+                            <Globe className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                            <input
+                              type="url"
+                              value={websiteUrl}
+                              onChange={(e) => setWebsiteUrl(e.target.value)}
+                              placeholder="https://company.com"
+                              className="w-full min-w-0 border-0 bg-transparent text-xs font-medium text-foreground shadow-none outline-none ring-0 placeholder:font-normal placeholder:text-muted-foreground/70 focus:ring-0 focus:outline-none focus-visible:outline-none"
+                            />
+                          </div>
+                        </label>
+                      </div>
+                    </section>
+
+                    {/* Section 2: Sales Contact, Territory & Schedule */}
+                    <section className="rounded-xl border border-border/80 bg-slate-50/75 p-3 sm:p-3.5 dark:bg-slate-900/45">
+                      <div className="mb-3 flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
+                          <MapPin className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+                          <span>Contact, Regions &amp; Operating Hours</span>
+                        </div>
+                        <span className="hidden text-[11px] text-muted-foreground sm:inline">
+                          Quotes &amp; response availability
+                        </span>
+                      </div>
+
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <label className="block space-y-1.5 text-xs">
+                          <span className="block font-medium text-foreground">
+                            Official Sales Email <span className="text-rose-500">*</span>
+                          </span>
+                          <div
+                            className={`flex h-10 items-center gap-2 rounded-[10px] border bg-card px-3 transition-all focus-within:border-indigo-500 focus-within:ring-[3px] focus-within:ring-indigo-500/15 ${
+                              companyErrors.salesEmail
+                                ? "border-rose-400 dark:border-rose-500/70"
+                                : "border-border"
+                            }`}
+                          >
+                            <Mail className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                            <input
+                              type="email"
+                              value={salesEmail}
+                              onChange={(e) => {
+                                setSalesEmail(e.target.value);
+                                if (companyErrors.salesEmail) {
+                                  setCompanyErrors((p) => ({
+                                    ...p,
+                                    salesEmail: "",
+                                  }));
+                                }
+                              }}
+                              placeholder="sales@company.com"
+                              className="w-full min-w-0 border-0 bg-transparent text-xs font-medium text-foreground shadow-none outline-none ring-0 placeholder:font-normal placeholder:text-muted-foreground/70 focus:ring-0 focus:outline-none focus-visible:outline-none"
+                            />
+                            {salesEmail.trim() && (
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                            )}
+                          </div>
+                          {companyErrors.salesEmail && (
+                            <span className="block text-[11px] text-rose-600 dark:text-rose-400">
+                              {companyErrors.salesEmail}
+                            </span>
+                          )}
+                        </label>
+
+                        <label className="block space-y-1.5 text-xs">
+                          <span className="block font-medium text-foreground">
+                            Primary Phone / WhatsApp <span className="text-rose-500">*</span>
+                          </span>
+                          <div
+                            className={`flex h-10 items-center gap-2 rounded-[10px] border bg-card px-3 transition-all focus-within:border-indigo-500 focus-within:ring-[3px] focus-within:ring-indigo-500/15 ${
+                              companyErrors.primaryPhone
+                                ? "border-rose-400 dark:border-rose-500/70"
+                                : "border-border"
+                            }`}
+                          >
+                            <Phone className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                            <input
+                              type="tel"
+                              value={primaryPhone}
+                              onChange={(e) => {
+                                setPrimaryPhone(e.target.value);
+                                if (companyErrors.primaryPhone) {
+                                  setCompanyErrors((p) => ({
+                                    ...p,
+                                    primaryPhone: "",
+                                  }));
+                                }
+                              }}
+                              placeholder="+91 98200 12345"
+                              className="w-full min-w-0 border-0 bg-transparent text-xs font-medium text-foreground shadow-none outline-none ring-0 placeholder:font-normal placeholder:text-muted-foreground/70 focus:ring-0 focus:outline-none focus-visible:outline-none"
+                            />
+                            {primaryPhone.trim() && (
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                            )}
+                          </div>
+                          {companyErrors.primaryPhone && (
+                            <span className="block text-[11px] text-rose-600 dark:text-rose-400">
+                              {companyErrors.primaryPhone}
+                            </span>
+                          )}
+                        </label>
+
+                        <label className="block space-y-1.5 text-xs">
+                          <span className="block font-medium text-foreground">
+                            Registered Office Address <span className="text-rose-500">*</span>
+                          </span>
+                          <div
+                            className={`flex h-10 items-center gap-2 rounded-[10px] border bg-card px-3 transition-all focus-within:border-indigo-500 focus-within:ring-[3px] focus-within:ring-indigo-500/15 ${
+                              companyErrors.registeredAddress
+                                ? "border-rose-400 dark:border-rose-500/70"
+                                : "border-border"
+                            }`}
+                          >
+                            <MapPin className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                            <input
+                              type="text"
+                              value={registeredAddress}
+                              onChange={(e) => {
+                                setRegisteredAddress(e.target.value);
+                                if (companyErrors.registeredAddress) {
+                                  setCompanyErrors((p) => ({
+                                    ...p,
+                                    registeredAddress: "",
+                                  }));
+                                }
+                              }}
+                              placeholder="Street, Industrial Area, City, State"
+                              className="w-full min-w-0 border-0 bg-transparent text-xs font-medium text-foreground shadow-none outline-none ring-0 placeholder:font-normal placeholder:text-muted-foreground/70 focus:ring-0 focus:outline-none focus-visible:outline-none"
+                            />
+                            {registeredAddress.trim() && (
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                            )}
+                          </div>
+                          {companyErrors.registeredAddress && (
+                            <span className="block text-[11px] text-rose-600 dark:text-rose-400">
+                              {companyErrors.registeredAddress}
+                            </span>
+                          )}
+                        </label>
+
+                        <label className="block space-y-1.5 text-xs">
+                          <span className="block font-medium text-foreground">
+                            Service Regions <span className="text-rose-500">*</span>
+                          </span>
+                          <div
+                            className={`flex h-10 items-center gap-2 rounded-[10px] border bg-card px-3 transition-all focus-within:border-indigo-500 focus-within:ring-[3px] focus-within:ring-indigo-500/15 ${
+                              companyErrors.serviceRegions
+                                ? "border-rose-400 dark:border-rose-500/70"
+                                : "border-border"
+                            }`}
+                          >
+                            <Compass className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                            <input
+                              type="text"
+                              value={serviceRegions}
+                              onChange={(e) => {
+                                setServiceRegions(e.target.value);
+                                if (companyErrors.serviceRegions) {
+                                  setCompanyErrors((p) => ({
+                                    ...p,
+                                    serviceRegions: "",
+                                  }));
+                                }
+                              }}
+                              placeholder="Cities, states or countries served"
+                              className="w-full min-w-0 border-0 bg-transparent text-xs font-medium text-foreground shadow-none outline-none ring-0 placeholder:font-normal placeholder:text-muted-foreground/70 focus:ring-0 focus:outline-none focus-visible:outline-none"
+                            />
+                            {serviceRegions.trim() && (
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                            )}
+                          </div>
+                          {companyErrors.serviceRegions && (
+                            <span className="block text-[11px] text-rose-600 dark:text-rose-400">
+                              {companyErrors.serviceRegions}
+                            </span>
+                          )}
+                        </label>
+                      </div>
+
+                      <div className="mt-3 space-y-1.5 text-xs">
+                        <span className="block font-medium text-foreground">
+                          Business Hours <span className="text-rose-500">*</span>
+                        </span>
+                        <BusinessHoursPicker
+                          value={businessHours}
+                          configured={hoursConfigured}
+                          hasError={Boolean(companyErrors.businessHours)}
+                          onChange={(cfg) => {
+                            setBusinessHours(cfg);
+                            setHoursConfigured(true);
+                            if (companyErrors.businessHours) {
+                              setCompanyErrors((p) => ({
+                                ...p,
+                                businessHours: "",
+                              }));
+                            }
+                          }}
+                          onConfirm={() => {
+                            setHoursConfigured(true);
+                            if (companyErrors.businessHours) {
+                              setCompanyErrors((p) => ({
+                                ...p,
+                                businessHours: "",
+                              }));
+                            }
+                          }}
+                        />
+                        {companyErrors.businessHours && (
+                          <span className="block text-[11px] text-rose-600 dark:text-rose-400">
+                            {companyErrors.businessHours}
+                          </span>
+                        )}
+                      </div>
+                    </section>
+
+                    {/* Section 3: Capabilities & AI Narrative */}
+                    <section className="rounded-xl border border-border/80 bg-slate-50/75 p-3 sm:p-3.5 dark:bg-slate-900/45">
+                      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
+                          <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+                          <span>
+                            Company Overview <span className="text-rose-500">*</span>
+                          </span>
+                        </div>
+                        <span className="text-[11px] tabular-nums text-muted-foreground">
+                          {companyBio.trim().length} chars
+                        </span>
+                      </div>
+
+                      <label className="block space-y-1.5 text-xs">
+                        <textarea
+                          rows={3}
+                          value={companyBio}
+                          onChange={(e) => {
+                            setCompanyBio(e.target.value);
+                            if (companyErrors.companyBio) {
+                              setCompanyErrors((p) => ({
+                                ...p,
+                                companyBio: "",
+                              }));
+                            }
+                          }}
+                          placeholder="Describe your company capabilities, quality certifications, typical lead times & key offerings so AI can craft accurate responses..."
+                          className={`w-full rounded-[10px] border bg-card px-3 py-2.5 text-xs leading-relaxed text-foreground outline-none transition-all placeholder:text-muted-foreground/70 focus:border-indigo-500 focus:ring-[3px] focus:ring-indigo-500/15 focus:outline-none focus-visible:outline-none ${
+                            companyErrors.companyBio
+                              ? "border-rose-400 dark:border-rose-500/70"
+                              : "border-border"
+                          }`}
+                        />
+                        {companyErrors.companyBio && (
+                          <span className="block text-[11px] text-rose-600 dark:text-rose-400">
+                            {companyErrors.companyBio}
+                          </span>
+                        )}
+                      </label>
+                    </section>
+                  </div>
+                </form>
+              )}
+
+          {/* OTHER 6 CATEGORIES MANUAL FORMS */}
+          {activeTab === "manual" &&
+            categoryMeta.slug !== "company-info" &&
+            categoryMeta.slug !== "products-services" && (
+              <form
+                onSubmit={safely(handleSaveGenericManualRecord)}
+                className="space-y-4 rounded-2xl border border-slate-200/90 bg-white/95 p-5 shadow-xs dark:border-slate-800 dark:bg-slate-950/85"
+              >
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Title *</span>
+                    <input
+                      type="text"
+                      required
+                      value={recordTitle}
+                      onChange={(e) => setRecordTitle(e.target.value)}
+                      placeholder={`Enter ${categoryMeta.shortLabel} title…`}
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Visibility</span>
+                    <Select
+                      value={recordVisibility}
+                      onValueChange={(v) =>
+                        setRecordVisibility(v as VisibilityScope)
+                      }
+                    >
+                      <SelectTrigger className="min-h-[40px] rounded-xl text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="buyer_facing">Buyer Facing</SelectItem>
+                        <SelectItem value="public">Public Catalog</SelectItem>
+                        <SelectItem value="internal_only">Internal Only</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </label>
+                </div>
+
+                {categoryMeta.slug === "coupons-offers" && (
+                  <div className="grid gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs sm:grid-cols-3 dark:border-slate-800 dark:bg-slate-900/50">
+                    <label className="space-y-1">
+                      <span className="font-medium">Promo Code</span>
+                      <input
+                        type="text"
+                        value={couponCode}
+                        onChange={(e) => setCouponCode(e.target.value)}
+                        className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="font-medium">Discount Rule</span>
+                      <input
+                        type="text"
+                        value={couponDiscount}
+                        onChange={(e) => setCouponDiscount(e.target.value)}
+                        className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="font-medium">Stackability</span>
+                      <input
+                        type="text"
+                        value={couponStackable}
+                        onChange={(e) => setCouponStackable(e.target.value)}
+                        className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+                      />
+                    </label>
+                  </div>
+                )}
+
+                {categoryMeta.slug === "faqs-playbooks" && (
+                  <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs dark:border-slate-800 dark:bg-slate-900/50">
+                    <label className="block space-y-1">
+                      <span className="font-medium">Customer Question *</span>
+                      <input
+                        type="text"
+                        required
+                        value={faqQuestion}
+                        onChange={(e) => setFaqQuestion(e.target.value)}
+                        className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="font-medium">Approved Answer *</span>
+                      <textarea
+                        rows={2}
+                        required
+                        value={faqAnswer}
+                        onChange={(e) => setFaqAnswer(e.target.value)}
+                        className="w-full rounded-xl border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                      />
+                    </label>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <label className="space-y-1">
+                        <span className="font-medium">Synonyms / Keywords</span>
+                        <input
+                          type="text"
+                          value={faqAliases}
+                          onChange={(e) => setFaqAliases(e.target.value)}
+                          className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="font-medium">Policy Reference</span>
+                        <input
+                          type="text"
+                          value={faqPolicyRef}
+                          onChange={(e) => setFaqPolicyRef(e.target.value)}
+                          className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                )}
+
+                {categoryMeta.slug === "brand-collateral" && (
+                  <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs dark:border-slate-800 dark:bg-slate-900/50">
+                    <label className="block space-y-1">
+                      <span className="font-medium">
+                        Template Copy (Use {"{{placeholder}}"} variables)
+                      </span>
+                      <textarea
+                        rows={3}
+                        value={templateBody}
+                        onChange={(e) => setTemplateBody(e.target.value)}
+                        className="w-full rounded-xl border border-slate-200 bg-white p-2.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                      />
+                    </label>
+                    {detectedPlaceholders.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] text-slate-500">
+                          Variables:
+                        </span>
+                        {detectedPlaceholders.map((p) => (
+                          <span
+                            key={p}
+                            className="rounded-md bg-slate-200 px-2 py-0.5 font-mono text-[11px] dark:bg-slate-800"
+                          >
+                            {p}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Effective From (Optional)</span>
+                    <input
+                      type="date"
+                      value={effectiveFrom}
+                      onChange={(e) => setEffectiveFrom(e.target.value)}
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium">Effective To (Optional)</span>
+                    <input
+                      type="date"
+                      value={effectiveTo}
+                      onChange={(e) => setEffectiveTo(e.target.value)}
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </label>
+                </div>
+
+                <label className="block space-y-1 text-xs">
+                  <span className="font-medium">Details &amp; Conditions *</span>
+                  <textarea
+                    rows={3}
+                    required
+                    value={recordSummary}
+                    onChange={(e) => setRecordSummary(e.target.value)}
+                    placeholder="Key terms, eligibility rules, or summary…"
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                  />
+                </label>
+
+                <div className="flex items-center justify-between pt-1">
+                  <span className="inline-flex items-center gap-1 text-xs text-slate-500">
+                    {recordVisibility === "internal_only" ? (
+                      <>
+                        <Lock className="h-3.5 w-3.5 text-rose-500" />
+                        Internal only
+                      </>
+                    ) : (
+                      <>
+                        <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+                        Ready for workspace lookup
+                      </>
+                    )}
+                  </span>
+
+                  <button
+                    type="submit"
+                    disabled={
+                      !permissions.canEditDrafts ||
+                      submitCategoryManualRecord.isPending
+                    }
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white disabled:opacity-45 dark:bg-slate-100 dark:text-slate-900"
+                  >
+                    Save Entry
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
         </div>
+
+        {activeTab === "manual" && categoryMeta.slug === "company-info" && (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border/85 bg-card/95 px-4 py-3 backdrop-blur-sm dark:bg-slate-950/90">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <div className="h-1.5 w-20 overflow-hidden rounded-full bg-border">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    companyAllReady ? "bg-emerald-500" : "bg-indigo-600"
+                  }`}
+                  style={{ width: `${companyProgressPct}%` }}
+                />
+              </div>
+              <span className="text-[11px] font-medium text-muted-foreground">
+                {companyAllReady
+                  ? "All mandatory fields ready for AI"
+                  : `${companyRequiredChecks.length - companyCompletedCount} mandatory field${
+                      companyRequiredChecks.length - companyCompletedCount === 1
+                        ? ""
+                        : "s"
+                    } remaining`}
+              </span>
+            </div>
+
+            <button
+              type="submit"
+              form="company-info-form"
+              disabled={
+                !permissions.canEditDrafts ||
+                submitCategoryManualRecord.isPending
+              }
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-indigo-700 disabled:opacity-45 dark:bg-indigo-500 dark:hover:bg-indigo-600"
+            >
+              {submitCategoryManualRecord.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <CheckCircle2 className="h-3.5 w-3.5" />
+              )}
+              {submitCategoryManualRecord.isPending
+                ? "Saving Company Info..."
+                : "Save Company Info"}
+            </button>
+          </div>
+        )}
       </div>
-    </main>
+    </div>
   );
 }

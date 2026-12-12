@@ -148,9 +148,7 @@ export type KnowledgeCategorySlug =
   | "policies-sla"
   | "coupons-offers"
   | "faqs-playbooks"
-  | "tax-billing"
-  | "brand-collateral"
-  | "custom-datasets";
+  | "brand-collateral";
 
 export const REQUIRED_KNOWLEDGE_CATEGORIES: readonly KnowledgeCategorySlug[] = [
   "company-info",
@@ -293,22 +291,6 @@ export const KNOWLEDGE_CATEGORIES: readonly KnowledgeCategoryMeta[] = [
     ],
   },
   {
-    slug: "tax-billing",
-    label: "Tax, HSN & Billing",
-    shortLabel: "Tax & Billing",
-    description: "HSN/SAC GST slabs, 0% LUT export rules & billing matrices",
-    acceptedFormats: "Tabular Only: XLSX, XLS, CSV",
-    acceptInputAttr: ".xlsx,.xls,.csv",
-    acceptedExtensions: [".xlsx", ".xls", ".csv"],
-    isTabular: true,
-    accentColor: "#8b5cf6",
-    sampleCsvHeader: "hsn_code,description,gst_pct,lut_eligible,notes",
-    sampleCsvRows: [
-      '8501.31,"DC Motors & Electric Actuators",18,true,"Standard GST 18% domestic; 0% under valid LUT export"',
-      '8481.80,"Industrial Control Valves",12,true,"Concessional project rate when certificate attached"',
-    ],
-  },
-  {
     slug: "brand-collateral",
     label: "Brand & Templates",
     shortLabel: "Brand Kit",
@@ -323,24 +305,9 @@ export const KNOWLEDGE_CATEGORIES: readonly KnowledgeCategoryMeta[] = [
       '"Executive Quote Cover Note","PDF & Email","Crisp consultative B2B","Auto-prepend to formal enterprise RFQs"',
     ],
   },
-  {
-    slug: "custom-datasets",
-    label: "Custom Company Data",
-    shortLabel: "Custom Data",
-    description: "Vendor lists, warehouse locations, branches, SOPs & internal sheets",
-    acceptedFormats: "XLSX, CSV, PDF, DOCX, JSON, MD, TXT",
-    acceptInputAttr: ".xlsx,.xls,.csv,.pdf,.docx,.doc,.json,.md,.txt",
-    acceptedExtensions: [".xlsx", ".xls", ".csv", ".pdf", ".docx", ".doc", ".json", ".md", ".txt"],
-    isTabular: false,
-    accentColor: "#14b8a6",
-    sampleCsvHeader: "record_id,title,department,content",
-    sampleCsvRows: [
-      'WH-MUM-01,"Mumbai Bhiwandi Hub Cutoff","Logistics","Same-day dispatch for approved orders before 3:30 PM IST"',
-    ],
-  },
 ];
 
-export function inferKnowledgeCategory(fileName: string): KnowledgeCategorySlug {
+export function inferKnowledgeCategory(fileName: string): KnowledgeCategorySlug | null {
   const lower = fileName.toLowerCase();
   if (/(company|about|profile|gstin|cin|office|address|signatory|bank|overview)/.test(lower)) {
     return "company-info";
@@ -357,13 +324,15 @@ export function inferKnowledgeCategory(fileName: string): KnowledgeCategorySlug 
   if (/(faq|playbook|script|qna|support|guide)/.test(lower)) {
     return "faqs-playbooks";
   }
-  if (/(tax|gst|hsn|sac|lut|bank|invoice|billing|msme)/.test(lower)) {
-    return "tax-billing";
-  }
   if (/(brand|brochure|template|letterhead|profile|deck)/.test(lower)) {
     return "brand-collateral";
   }
-  return "custom-datasets";
+  return null;
+}
+
+/** Tax, GST & HSN rules are set in the Tax & GST settings, not uploaded as knowledge. */
+export function looksLikeTaxFile(fileName: string): boolean {
+  return /(^|[^a-z])(tax|gst|hsn|sac|lut|invoice|billing)([^a-z]|$)/.test(fileName.toLowerCase());
 }
 
 export interface KnowledgeDocItem {
@@ -374,7 +343,7 @@ export interface KnowledgeDocItem {
   categorySlug?: KnowledgeCategorySlug;
   pagesOrRows: string;
   updatedAt: string;
-  status: "Indexed" | "Verified" | "Processing";
+  status: "Indexed" | "Verified" | "Processing" | "Ready" | "Needs mapping" | "Attached";
   summary?: string;
   chunksCount?: number;
   priorityPinned?: boolean;
@@ -555,24 +524,6 @@ export const INITIAL_KNOWLEDGE_DOCS: readonly KnowledgeDocItem[] = [
     tags: ["Approval Gate", "Governance"],
     previewRows: [
       "Section 1.2 · Quotes exceeding ₹30,000 require Approver confirmation prior to Final PDF",
-    ],
-  },
-  {
-    id: "doc-6",
-    fileName: "GST_HSN_Export_LUT_Matrix_2026.csv",
-    docType: "CSV",
-    category: "Tax, HSN & Billing",
-    categorySlug: "tax-billing",
-    pagesOrRows: "112 HSN mappings",
-    updatedAt: "4 days ago",
-    status: "Verified",
-    summary: "Authoritative HSN/SAC GST percentages (18%, 12%, 5%) and 0% LUT export compliance.",
-    chunksCount: 68,
-    priorityPinned: false,
-    tags: ["HSN 8501", "18% / 12% GST", "0% LUT"],
-    previewRows: [
-      "HSN 8501.31 · Electric Actuators · 18% GST Domestic / 0% Under Bond LUT",
-      "HSN 7326.90 · Steel Mounting Kits · 18% GST",
     ],
   },
   {
@@ -818,7 +769,7 @@ export const OUTPUT_FORMATS = [
 ] as const;
 
 export const PRICING_SOURCES = [
-  { id: "full-index", region: "IN", label: "Company Docs + 1.42L SKUs" },
+  { id: "full-index", region: "IN", label: "Company docs + catalog" },
   { id: "latest-sla", region: "IN", label: "Latest Approved SLA" },
   { id: "strict-verified", region: "IN", label: "Strict Verified Only" },
 ] as const;

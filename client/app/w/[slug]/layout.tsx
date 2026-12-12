@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 import { AuthStatusView } from "@/components/auth/AuthStatusView";
 import { WorkspaceAccessProvider } from "@/components/workspace/WorkspaceAccessContext";
 import { WorkspaceShellProvider } from "@/components/workspace/WorkspaceShellContext";
+import { KnowledgeProvider } from "@/lib/knowledge/KnowledgeProvider";
 import type { WorkspaceContext } from "@/lib/api/client";
 import { currentPath, loginRedirectPath, serverApi } from "@/lib/api/server";
 
@@ -71,7 +72,9 @@ async function WorkspaceGate({
 
   return (
     <WorkspaceAccessProvider value={result.data}>
-      <WorkspaceShellProvider>{children}</WorkspaceShellProvider>
+      <KnowledgeProvider>
+        <WorkspaceShellProvider>{children}</WorkspaceShellProvider>
+      </KnowledgeProvider>
     </WorkspaceAccessProvider>
   );
 }

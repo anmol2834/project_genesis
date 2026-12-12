@@ -29,6 +29,8 @@ export const workspaceQueryKeys = {
     ["u", userId, "workspace", workspaceId, "members"] as const,
   invitations: (userId: string, workspaceId: string) =>
     ["u", userId, "workspace", workspaceId, "invitations"] as const,
+  auditEvents: (userId: string, workspaceId: string) =>
+    ["u", userId, "workspace", workspaceId, "audit-events"] as const,
   diagnosticJobs: (userId: string, workspaceId: string) =>
     ["u", userId, "workspace", workspaceId, "diagnostics", "jobs"] as const,
   diagnosticJob: (userId: string, workspaceId: string, jobId: string) =>
