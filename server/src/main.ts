@@ -9,6 +9,7 @@ import {
 import { Logger } from 'nestjs-pino';
 import { AppModule } from './app.module.js';
 import { configureApp, createFastifyAdapter } from './app.setup.js';
+import { installDnsFallback } from './infrastructure/network/dns-fallback.js';
 import {
   initTelemetry,
   shutdownTelemetry,
@@ -20,6 +21,7 @@ if (existsSync(envPath)) {
   process.loadEnvFile(envPath);
 }
 
+installDnsFallback();
 initTelemetry(process.env.OTEL_SERVICE_NAME || 'proxipilot-api');
 
 async function bootstrap(): Promise<void> {

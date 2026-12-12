@@ -2,7 +2,8 @@ import { createPublicKey, verify as verifySignature, type KeyObject } from 'node
 import { Inject, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { OidcService, profileFromClaims, type OidcIdentityProfile } from './oidc.service.js';
 
-const CLOCK_SKEW_SECONDS = 60;
+// Standard 5-minute clock-skew budget (absorbs moderate workstation NTP drift while rejecting far-future/expired tokens).
+const CLOCK_SKEW_SECONDS = 300;
 const JWKS_TTL_MS = 10 * 60_000;
 const JWKS_MIN_REFRESH_MS = 30_000;
 

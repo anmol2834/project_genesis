@@ -1,3 +1,5 @@
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { dirname, resolve, sep } from 'node:path';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
@@ -29,7 +31,26 @@ export class StorageService {
   }
 
   get isConfigured(): boolean {
-    return this.bucket.trim().length > 0;
+    return this.driver === 'filesystem' || this.bucket.trim().length > 0;
+  }
+
+  /** 's3' in every deployed environment; 'filesystem' for local development and tests. */
+  get driver(): 's3' | 'filesystem' {
+    return this.configService.get<'s3' | 'filesystem'>('storage.driver', 's3');
+  }
+
+  /** Private directory outside any web root; object keys are confined beneath it. */
+  private filesystemPath(objectKey: string): string {
+    const root = resolve(
+      this.configService.get<string>('storage.filesystemRoot') ??
+        resolve(process.cwd(), '.storage', 'private'),
+    );
+    if (!/^[A-Za-z0-9._/-]+$/.test(objectKey) || objectKey.includes('..')) {
+      throw new Error('Invalid object key');
+    }
+    const full = resolve(root, objectKey);
+    if (!full.startsWith(root + sep)) throw new Error('Invalid object key');
+    return full;
   }
 
   private buildClient(endpoint?: string): S3Client {
@@ -116,6 +137,12 @@ export class StorageService {
     body: Buffer | Uint8Array | string,
     contentType: string,
   ): Promise<void> {
+    if (this.driver === 'filesystem') {
+      const path = this.filesystemPath(objectKey);
+      await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+      await writeFile(path, body, { mode: 0o600 });
+      return;
+    }
     await this.getInternalClient().send(
       new PutObjectCommand({
         Bucket: this.bucket,
@@ -127,6 +154,9 @@ export class StorageService {
   }
 
   async getObjectBuffer(objectKey: string): Promise<Buffer> {
+    if (this.driver === 'filesystem') {
+      return readFile(this.filesystemPath(objectKey));
+    }
     const response = await this.getInternalClient().send(
       new GetObjectCommand({
         Bucket: this.bucket,
@@ -141,6 +171,12 @@ export class StorageService {
   }
 
   async objectExists(objectKey: string): Promise<boolean> {
+    if (this.driver === 'filesystem') {
+      return stat(this.filesystemPath(objectKey)).then(
+        (info) => info.isFile(),
+        () => false,
+      );
+    }
     try {
       await this.getInternalClient().send(
         new HeadObjectCommand({
@@ -155,6 +191,10 @@ export class StorageService {
   }
 
   async deleteObject(objectKey: string): Promise<void> {
+    if (this.driver === 'filesystem') {
+      await rm(this.filesystemPath(objectKey), { force: true });
+      return;
+    }
     await this.getInternalClient().send(
       new DeleteObjectCommand({
         Bucket: this.bucket,
@@ -164,6 +204,11 @@ export class StorageService {
   }
 
   async pingBucket(timeoutMs = 2000): Promise<void> {
+    if (this.driver === 'filesystem') {
+      const root = this.filesystemPath('readiness/.probe');
+      await mkdir(dirname(root), { recursive: true, mode: 0o700 });
+      return;
+    }
     let timer: NodeJS.Timeout | undefined;
     try {
       await Promise.race([

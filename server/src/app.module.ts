@@ -26,6 +26,7 @@ import { ConversationsModule } from './modules/conversations/conversations.modul
 import { CustomersModule } from './modules/customers/customers.module.js';
 import { IdentityModule } from './modules/identity/identity.module.js';
 import { IntegrationsModule } from './modules/integrations/integrations.module.js';
+import { KnowledgeModule } from './modules/knowledge/knowledge.module.js';
 import { PricingModule } from './modules/pricing/pricing.module.js';
 import { QuotationsModule } from './modules/quotations/quotations.module.js';
 import { RfqModule } from './modules/rfq/rfq.module.js';
@@ -87,6 +88,7 @@ import { ObserveModule } from './observe.js';
     IntegrationsModule,
     BillingModule,
     AuditModule,
+    KnowledgeModule,
   ],
   providers: [
     // Global guards run in this order: authorization pipeline, then rate limits

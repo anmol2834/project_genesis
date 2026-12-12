@@ -95,6 +95,15 @@ export async function configureApp(app: NestFastifyApplication): Promise<void> {
   const swaggerEnabled = configService.get<boolean>('app.swaggerEnabled', true);
 
   const fastify = app.getHttpAdapter().getInstance();
+  // Raw file bytes for knowledge uploads. Only this content type gets the
+  // larger limit (the effective per-file upload limit); JSON keeps BODY_LIMIT_BYTES.
+  if (!fastify.hasContentTypeParser('application/octet-stream')) {
+    fastify.addContentTypeParser(
+      'application/octet-stream',
+      { parseAs: 'buffer', bodyLimit: configService.get<number>('storage.uploadMaxBytes', 10_485_760) },
+      (_request, body, done) => done(null, body),
+    );
+  }
   fastify.addHook('onRequest', async (request, reply) => {
     if (typeof request.id === 'string' && request.id.length > 0) {
       reply.header(REQUEST_ID_HEADER, request.id);

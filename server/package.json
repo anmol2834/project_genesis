@@ -28,6 +28,8 @@
     "test:e2e": "vitest run --config ./vitest.config.e2e.ts",
     "test:infra": "vitest run --config ./vitest.config.infra.ts",
     "test:authz": "vitest run --config ./vitest.config.authz.ts",
+    "test:knowledge": "vitest run --config ./vitest.config.knowledge.ts",
+    "test:knowledge-semantic": "vitest run --config ./vitest.config.semantic.ts",
     "oidc:test-issuer": "node test/support/oidc-test-issuer.mjs 4555",
     "test:browser": "node test/browser/auth-flow.browser.mjs"
   },
@@ -42,6 +44,7 @@
     "@fastify/multipart": "^10.1.9",
     "@fastify/static": "^10.1.12",
     "@fontsource/noto-sans": "^5.3.0",
+    "@huggingface/transformers": "^4.3.2",
     "@neon/realtime": "^0.2.2",
     "@neon/realtime-drizzle": "^0.2.0",
     "@nestjs/bullmq": "^12.0.2",

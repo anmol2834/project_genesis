@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { NestFactory } from '@nestjs/core';
 import { Logger } from 'nestjs-pino';
+import { installDnsFallback } from './infrastructure/network/dns-fallback.js';
 import {
   initTelemetry,
   shutdownTelemetry,
@@ -13,6 +14,7 @@ if (existsSync(envPath)) {
   process.loadEnvFile(envPath);
 }
 
+installDnsFallback();
 initTelemetry(process.env.WORKER_OTEL_SERVICE_NAME || 'proxipilot-worker');
 
 async function bootstrapWorker(): Promise<void> {

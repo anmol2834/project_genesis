@@ -81,6 +81,24 @@ export const envSchema = z
     S3_LOCAL_ACCESS_KEY_ID: optionalString,
     S3_LOCAL_SECRET_ACCESS_KEY: optionalString,
     UPLOAD_MAX_BYTES: z.coerce.number().int().positive().default(10_485_760),
+    // 's3' (default, private bucket) or 'filesystem' (local development/tests only).
+    STORAGE_DRIVER: z.enum(['s3', 'filesystem']).default('s3'),
+    STORAGE_FILESYSTEM_ROOT: optionalString,
+
+    // Knowledge ingestion & indexing
+    KNOWLEDGE_WORKER_IN_API: z.stringbool().optional(),
+    KNOWLEDGE_WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(16).default(2),
+    KNOWLEDGE_EMBED_BATCH_SIZE: z.coerce.number().int().min(1).max(512).default(256),
+    KNOWLEDGE_EMBED_CONCURRENCY: z.coerce.number().int().min(1).max(6).default(4),
+    KNOWLEDGE_EMBED_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(300_000).default(45_000),
+    KNOWLEDGE_MAX_ROWS_PER_FILE: z.coerce.number().int().min(10).max(1_000_000).default(50_000),
+    KNOWLEDGE_MAX_DOCUMENT_PAGES: z.coerce.number().int().min(1).max(5_000).default(400),
+    KNOWLEDGE_AUTO_MAP: z.enum(['true', 'false']).default('true'),
+    KNOWLEDGE_AUTO_PUBLISH: z.enum(['true', 'false']).default('true'),
+    KNOWLEDGE_MAPPER: z.enum(['model', 'rules']).default('model'),
+    KNOWLEDGE_MAPPER_MODEL: z.string().trim().regex(/^[\w.-]+\/[\w.-]+$/).default('Xenova/multilingual-e5-small'),
+    KNOWLEDGE_MODEL_CACHE_DIR: optionalString,
+    KNOWLEDGE_DEFAULT_CURRENCY: z.enum(['INR', 'USD', 'EUR', 'GBP', 'AED']).default('INR'),
 
     // Identity & Sessions (Managed OIDC / Cognito PKCE)
     OIDC_ENABLED: z.stringbool().default(false),

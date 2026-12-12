@@ -32,7 +32,9 @@ const password = z.string().min(1).max(256);
 const code = z.string().trim().regex(/^[A-Za-z0-9]{4,12}$/, 'Enter the code from your email');
 const returnTo = z.string().max(2048).optional();
 
-const signupSchema = z.object({ email, password, name: z.string().trim().min(1).max(120) });
+// Sign-up asks only for email + password; the name is collected with the
+// workspace details. `name` stays accepted for older clients.
+const signupSchema = z.object({ email, password, name: z.string().trim().min(1).max(120).optional() });
 const confirmSchema = z.object({ email, code });
 const emailOnlySchema = z.object({ email });
 const loginSchema = z.object({

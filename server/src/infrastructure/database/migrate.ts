@@ -3,11 +3,14 @@ import { resolve } from 'node:path';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
+import { installDnsFallback } from '../network/dns-fallback.js';
 
 const envPath = resolve(import.meta.dirname, '..', '..', '..', '.env');
 if (existsSync(envPath)) {
   process.loadEnvFile(envPath);
 }
+
+installDnsFallback();
 
 const migrationUrl =
   process.env.MIGRATION_DATABASE_URL || process.env.DATABASE_URL;

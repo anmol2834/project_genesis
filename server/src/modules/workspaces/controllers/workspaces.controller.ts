@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { Authenticated, RequireWorkspace } from '../../../common/decorators/auth-policy.decorator.js';
 import { CurrentUser, CurrentWorkspace } from '../../../common/decorators/current.decorator.js';
 import { invitationThrottle } from '../../../common/utils/throttle.util.js';
+import { BUSINESS_TYPES } from '../../../infrastructure/database/schema/core.schema.js';
 import type { AuthContext } from '../../identity/auth.types.js';
 import { InvitationsService } from '../services/invitations.service.js';
 import { MembersService } from '../services/members.service.js';
@@ -18,10 +19,16 @@ const createWorkspaceSchema = z.object({
   name: z.string().trim().min(2).max(80),
   slug: z.string().trim().min(3).max(48).optional(),
   idempotencyKey: z.string().trim().regex(/^[A-Za-z0-9_-]{8,64}$/),
+  businessType: z.enum(BUSINESS_TYPES),
   displayName: z.string().trim().min(1).max(120).optional(),
 });
 
-const renameSchema = z.object({ name: z.string().trim().min(2).max(80) });
+const updateSchema = z
+  .object({
+    name: z.string().trim().min(2).max(80).optional(),
+    businessType: z.enum(BUSINESS_TYPES).optional(),
+  })
+  .refine((v) => v.name !== undefined || v.businessType !== undefined, { message: 'Nothing to update' });
 const roleSchema = z.object({ role: z.enum(['owner', 'admin', 'member']) });
 const transferSchema = z.object({ userId: uuid });
 const inviteSchema = z.object({
@@ -65,13 +72,13 @@ export class WorkspacesController {
 
   @RequireWorkspace('workspace.update')
   @Patch(':workspaceId')
-  rename(
+  update(
     @CurrentUser() user: AuthContext,
     @CurrentWorkspace() access: WorkspaceAccess,
-    @Body({ schema: renameSchema }) body: z.infer<typeof renameSchema>,
+    @Body({ schema: updateSchema }) body: z.infer<typeof updateSchema>,
     @Req() request: FastifyRequest,
   ) {
-    return this.workspaces.rename(user, access, body.name, requestIdOf(request));
+    return this.workspaces.update(user, access, body, requestIdOf(request));
   }
 
   @RequireWorkspace('audit.read')

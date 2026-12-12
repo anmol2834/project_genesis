@@ -9,7 +9,7 @@ import { and, eq, gt, isNull, ne, sql } from 'drizzle-orm';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { hmac, randomToken, safeEqual, sha256 } from '../../../common/utils/crypto.util.js';
 import { DatabaseService } from '../../../infrastructure/database/database.service.js';
-import { sessions, users } from '../../../infrastructure/database/schema/core.schema.js';
+import { sessions } from '../../../infrastructure/database/schema/core.schema.js';
 import type { AuthConfig } from '../../../config/auth.config.js';
 import type { AuthContext } from '../auth.types.js';
 import { UsersService } from './users.service.js';

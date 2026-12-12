@@ -9,6 +9,7 @@ import {
   memberships,
   users,
   workspaces,
+  type BusinessType,
   type WorkspaceRole,
 } from '../../../infrastructure/database/schema/core.schema.js';
 import type { AuthContext } from '../../identity/auth.types.js';
@@ -22,13 +23,20 @@ export interface CreateWorkspaceInput {
   name: string;
   slug?: string;
   idempotencyKey: string;
+  businessType: BusinessType;
   displayName?: string;
+}
+
+export interface UpdateWorkspaceInput {
+  name?: string;
+  businessType?: BusinessType;
 }
 
 export interface WorkspaceSummary {
   id: string;
   slug: string;
   name: string;
+  businessType: BusinessType | null;
   role: WorkspaceRole;
   joinedAt: string;
 }
@@ -43,7 +51,13 @@ export class WorkspacesService {
 
   private async findByCreationKey(tx: AppDatabase, userId: string, key: string) {
     const [row] = await tx
-      .select({ id: workspaces.id, slug: workspaces.slug, name: workspaces.name, role: memberships.role })
+      .select({
+        id: workspaces.id,
+        slug: workspaces.slug,
+        name: workspaces.name,
+        businessType: workspaces.businessType,
+        role: memberships.role,
+      })
       .from(workspaces)
       .innerJoin(
         memberships,
@@ -96,9 +110,15 @@ export class WorkspacesService {
               name,
               createdByUserId: user.userId,
               creationKey: input.idempotencyKey,
+              businessType: input.businessType,
             })
             .onConflictDoNothing()
-            .returning({ id: workspaces.id, slug: workspaces.slug, name: workspaces.name });
+            .returning({
+              id: workspaces.id,
+              slug: workspaces.slug,
+              name: workspaces.name,
+              businessType: workspaces.businessType,
+            });
 
           if (!inserted) {
             // Either a concurrent request with the same key won, or the slug is taken.
@@ -121,7 +141,7 @@ export class WorkspacesService {
             action: 'workspace.created',
             targetType: 'workspace',
             targetId: workspaceId,
-            metadata: { slug },
+            metadata: { slug, businessType: input.businessType },
             requestId,
           });
           return { kind: 'created' as const, row: { ...inserted, role: 'owner' as const } };
@@ -135,6 +155,7 @@ export class WorkspacesService {
           id: outcome.row.id,
           slug: outcome.row.slug,
           name: outcome.row.name,
+          businessType: outcome.row.businessType ?? null,
           role: outcome.row.role as WorkspaceRole,
           joinedAt: new Date().toISOString(),
         },
@@ -155,6 +176,7 @@ export class WorkspacesService {
           id: workspaces.id,
           slug: workspaces.slug,
           name: workspaces.name,
+          businessType: workspaces.businessType,
           role: memberships.role,
           joinedAt: memberships.createdAt,
         })
@@ -188,7 +210,11 @@ export class WorkspacesService {
           .set({ lastWorkspaceId: access.workspaceId })
           .where(eq(users.id, user.userId));
         const [row] = await tx
-          .select({ createdAt: workspaces.createdAt, joinedAt: memberships.createdAt })
+          .select({
+            createdAt: workspaces.createdAt,
+            businessType: workspaces.businessType,
+            joinedAt: memberships.createdAt,
+          })
           .from(workspaces)
           .innerJoin(
             memberships,
@@ -205,6 +231,7 @@ export class WorkspacesService {
         id: access.workspaceId,
         slug: access.slug,
         name: access.name,
+        businessType: joined?.businessType ?? null,
         createdAt: joined?.createdAt.toISOString() ?? null,
       },
       membership: { role: access.role, joinedAt: joined?.joinedAt.toISOString() ?? null },
@@ -218,22 +245,34 @@ export class WorkspacesService {
     };
   }
 
-  async rename(user: AuthContext, access: WorkspaceAccess, name: string, requestId?: string) {
-    const clean = name.trim().replace(/\s+/g, ' ');
+  /** Renames the workspace and/or sets its business type (owner/admin). */
+  async update(user: AuthContext, access: WorkspaceAccess, input: UpdateWorkspaceInput, requestId?: string) {
+    const changes: { name?: string; businessType?: BusinessType; updatedAt: Date } = { updatedAt: new Date() };
+    if (input.name !== undefined) changes.name = input.name.trim().replace(/\s+/g, ' ');
+    if (input.businessType !== undefined) changes.businessType = input.businessType;
     return this.database.withTenant(
       access.workspaceId,
       async (tx) => {
         const [row] = await tx
           .update(workspaces)
-          .set({ name: clean, updatedAt: new Date() })
+          .set(changes)
           .where(eq(workspaces.id, access.workspaceId))
-          .returning({ id: workspaces.id, slug: workspaces.slug, name: workspaces.name });
+          .returning({
+            id: workspaces.id,
+            slug: workspaces.slug,
+            name: workspaces.name,
+            businessType: workspaces.businessType,
+          });
         await this.audit.record(tx, {
           workspaceId: access.workspaceId,
           actorUserId: user.userId,
           action: 'workspace.updated',
           targetType: 'workspace',
           targetId: access.workspaceId,
+          metadata: {
+            fields: Object.keys(changes).filter((k) => k !== 'updatedAt').join(','),
+            ...(input.businessType ? { businessType: input.businessType } : {}),
+          },
           requestId,
         });
         return row;

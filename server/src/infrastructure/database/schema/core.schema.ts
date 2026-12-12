@@ -22,6 +22,10 @@ export type WorkspaceRole = (typeof WORKSPACE_ROLES)[number];
 export const INVITABLE_ROLES = ['admin', 'member'] as const;
 export type InvitableRole = (typeof INVITABLE_ROLES)[number];
 
+/** How the organization sells: decides which knowledge is collected and retrieved. */
+export const BUSINESS_TYPES = ['product', 'service', 'hybrid'] as const;
+export type BusinessType = (typeof BUSINESS_TYPES)[number];
+
 /**
  * A person, keyed by the verified OIDC (issuer, subject) pair. Email is a
  * profile attribute only and never grants membership by itself.
@@ -68,6 +72,7 @@ export const workspaces = pgTable(
       { onDelete: 'set null' },
     ),
     creationKey: text('creation_key'),
+    businessType: text('business_type').$type<BusinessType>(),
     createdAt: timestamp('created_at', { withTimezone: true })
       .notNull()
       .defaultNow(),

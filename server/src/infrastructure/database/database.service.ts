@@ -11,6 +11,7 @@ import {
   withWorkspaceContext,
 } from './rls/tenant-context.js';
 import * as coreSchema from './schema/core.schema.js';
+import { installDnsFallback } from '../network/dns-fallback.js';
 
 export interface SchemaStatus {
   /** Migration tags shipped with this build that the database has not applied. */
@@ -56,6 +57,7 @@ export class DatabaseService implements OnApplicationBootstrap, OnModuleDestroy 
       throw new Error('DATABASE_URL is not configured');
     }
 
+    installDnsFallback();
     const poolMax = this.configService.get<number>('database.poolMax', 10);
     const poolMin = Math.min(this.configService.get<number>('database.poolMin', 2), poolMax);
     this.pool = new Pool({
@@ -73,6 +75,16 @@ export class DatabaseService implements OnApplicationBootstrap, OnModuleDestroy 
 
     this.pool.on('error', (error) => {
       this.logger.error({ err: error }, 'PostgreSQL pool error');
+    });
+    // The pool listener covers idle connections only. A connection that is
+    // checked out (inside a transaction) and dropped by the network (e.g. a
+    // serverless Postgres reset) emits 'error' on the client itself; without a
+    // listener Node exits the whole process. The failed query still rejects,
+    // and the broken connection is discarded when it is released.
+    this.pool.on('connect', (client) => {
+      client.on('error', (error) => {
+        this.logger.warn({ err: { message: error.message, code: (error as { code?: string }).code } }, 'PostgreSQL connection dropped');
+      });
     });
 
     return this.pool;

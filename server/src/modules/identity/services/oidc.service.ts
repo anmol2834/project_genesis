@@ -108,7 +108,7 @@ export class OidcService {
     const config = await client.discovery(
       new URL(oidcIssuerUrl),
       oidcClientId,
-      undefined,
+      { [client.clockTolerance]: 300 },
       clientAuth,
       options,
     );

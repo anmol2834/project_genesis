@@ -8,12 +8,17 @@ import { ConfigService } from '@nestjs/config';
 import OpenAI from 'openai';
 import { toJSONSchema } from 'zod';
 import { DEFAULT_EMBEDDING_DIMENSIONS } from '../database/schema/core.schema.js';
-import type {
-  AiProviderContract,
-  EmbeddingResponse,
+import {
+  type AiProviderContract,
+  type EmbeddingBatchResponse,
+  type EmbeddingResponse,
+  EmbeddingValidationError,
   StructuredPromptRequest,
   StructuredPromptResponse,
 } from './ai.types.js';
+
+/** Model id used for embeddings, also for the mock (so vectors never mix). */
+export const MOCK_EMBEDDING_MODEL = 'mock-deterministic-embedding-v1';
 
 export function buildDeterministicFixtureEmbedding(
   input: string,
@@ -85,7 +90,7 @@ export class AiService implements AiProviderContract, OnModuleInit {
     if (this.provider === 'mock') {
       return {
         provider: 'mock',
-        model: 'mock-deterministic-embedding-v1',
+        model: MOCK_EMBEDDING_MODEL,
         dimensions,
         vector: buildDeterministicFixtureEmbedding(input, dimensions),
       };
@@ -109,6 +114,68 @@ export class AiService implements AiProviderContract, OnModuleInit {
       model: response.model,
       dimensions: response.data[0]?.embedding.length ?? dimensions,
       vector: response.data[0]?.embedding ?? [],
+    };
+  }
+
+  /** Configured embedding model id (the one every stored vector must match). */
+  get embeddingModel(): string {
+    if (this.provider === 'mock') return MOCK_EMBEDDING_MODEL;
+    const model = this.configService.get<string>('ai.embeddingModel');
+    if (!model) throw new Error('OPENAI_EMBEDDING_MODEL is required when AI_PROVIDER=openai');
+    return model;
+  }
+
+  /**
+   * Embeds a batch in one provider call and validates the whole response
+   * before returning it: count, positions, model, finite values and exact
+   * dimension. Any mismatch throws EmbeddingValidationError so the caller
+   * writes nothing for this batch.
+   */
+  async embedBatch(inputs: string[], options: { timeoutMs?: number } = {}): Promise<EmbeddingBatchResponse> {
+    const dimensions = this.embeddingDimensions;
+    if (inputs.length === 0) {
+      return { provider: this.provider, model: this.embeddingModel, dimensions, vectors: [], promptTokens: 0 };
+    }
+    if (this.provider === 'mock') {
+      return {
+        provider: 'mock',
+        model: MOCK_EMBEDDING_MODEL,
+        dimensions,
+        vectors: inputs.map((input) => buildDeterministicFixtureEmbedding(input, dimensions)),
+        promptTokens: 0,
+      };
+    }
+    const model = this.embeddingModel;
+    const response = await this.getOpenAiClient().embeddings.create(
+      { model, input: inputs, dimensions, encoding_format: 'float' },
+      { timeout: options.timeoutMs ?? 30_000, maxRetries: 0 },
+    );
+    if (!response.model.startsWith(model)) {
+      throw new EmbeddingValidationError(`Provider returned model ${response.model}, expected ${model}`);
+    }
+    if (response.data.length !== inputs.length) {
+      throw new EmbeddingValidationError(`Expected ${inputs.length} embeddings, got ${response.data.length}`);
+    }
+    const vectors: number[][] = new Array(inputs.length);
+    for (const item of response.data) {
+      if (!Number.isInteger(item.index) || item.index < 0 || item.index >= inputs.length || vectors[item.index]) {
+        throw new EmbeddingValidationError(`Invalid or duplicate embedding position ${item.index}`);
+      }
+      const vector = item.embedding as unknown as number[];
+      if (!Array.isArray(vector) || vector.length !== dimensions) {
+        throw new EmbeddingValidationError(`Embedding ${item.index} has ${vector?.length} dimensions, expected ${dimensions}`);
+      }
+      if (!vector.every((value) => typeof value === 'number' && Number.isFinite(value))) {
+        throw new EmbeddingValidationError(`Embedding ${item.index} contains non-finite values`);
+      }
+      vectors[item.index] = vector;
+    }
+    return {
+      provider: 'openai',
+      model,
+      dimensions,
+      vectors,
+      promptTokens: response.usage?.prompt_tokens ?? 0,
     };
   }
 

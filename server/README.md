@@ -146,6 +146,21 @@ Amazon Cognito app client:
 - **Apply:** `npm run build && npm run db:migrate` (uses `MIGRATION_DATABASE_URL`).
 - **Rollback:** there is no automatic down migration, because it would discard users, invitations and audit history. Restore the pre-migration snapshot or branch and deploy the previous application build. Users sign in again afterwards.
 
+### Migration `0003_workspace_business_type`
+
+Adds nullable `workspaces.business_type` (`product` | `service` | `hybrid`, CHECK-constrained). Additive and safe to run on a live database; take a branch first as usual and apply with `npm run build && npm run db:migrate`.
+
+- `POST /api/v1/workspaces` now **requires** `businessType`; `PATCH /api/v1/workspaces/:id` accepts `name` and/or `businessType` (owners/admins, `workspace.update`), audited as `workspace.updated`.
+- Workspace context (`by-slug`, `:id`) and `GET /me/workspaces` return `businessType`. Existing workspaces stay `null` until an owner/admin picks one in the app (the UI asks and treats `null` like `hybrid` meanwhile).
+- Sign-up flow: `/signup` takes only email + password (`name` is optional on `POST /auth/password/signup`); after verification the user lands on `/onboarding` ("Create your workspace": name, company, business type) unless they already belong to a workspace or came from an invitation.
+- Future ingestion/retrieval should key off `workspaces.business_type` (server-owned), not client state.
+
+### Migration `0004_knowledge_ingestion` (Knowledge Center backend)
+
+Adds the 19 `knowledge_*` tables (sources, immutable versions, uploads, imports, staged regions/cells/passages, column decisions, mapping templates, review issues, evidence, entities, facts, commercial observations, aliases, publications, chunks, pgvector embeddings, index generations, jobs) with composite tenant foreign keys and forced RLS. Additive: take a branch, then `npm run build && npm run db:migrate`. Rollback = drop the `knowledge_*` tables and deploy the previous build.
+
+Runbook (stuck imports, replaying a job, reindexing, recovering a publication), API contract, configuration and release gates: [`docs/knowledge-ingestion.md`](./docs/knowledge-ingestion.md). New settings: `STORAGE_DRIVER`, `STORAGE_FILESYSTEM_ROOT`, `KNOWLEDGE_WORKER_IN_API`, `KNOWLEDGE_WORKER_CONCURRENCY`, `KNOWLEDGE_EMBED_BATCH_SIZE`, `KNOWLEDGE_EMBED_TIMEOUT_MS`, `KNOWLEDGE_MAX_ROWS_PER_FILE`, `KNOWLEDGE_MAX_DOCUMENT_PAGES` (see `.env.example`). Run the worker (`npm run worker:prod`) wherever the API runs; it also processes knowledge jobs.
+
 ### Tests
 
 ```powershell
@@ -156,6 +171,11 @@ $env:AUTHZ_DATABASE_URL="postgresql://proxipilot_app:local_app_password@localhos
 $env:AUTHZ_MIGRATION_DATABASE_URL="postgresql://proxipilot_migrator:local_migration_password@localhost:15432/proxipilot_authz_test"
 npm run test:authz           # DB roles/RLS, pooled-connection reuse, 7 acceptance scenarios
 npm run test:browser         # real Chromium via Next proxy + controlled OIDC issuer (ports 3100/4100)
+# Knowledge ingestion on real PG + pgvector (isolated *_test DB; API runs as proxipilot_app):
+$env:KNOWLEDGE_MIGRATION_DATABASE_URL="<owner URL to proxipilot_knowledge_test>"
+$env:KNOWLEDGE_DATABASE_URL="<same URL>&options=-c%20role%3Dproxipilot_app"
+npm run test:knowledge
+$env:KNOWLEDGE_SEMANTIC="1"; npm run test:knowledge-semantic   # real embedding model, Hindi/Hinglish/English fixture
 ```
 
 `test/support/oidc-test-issuer.mjs` is a controlled local OIDC issuer (discovery, JWKS, PKCE-checked code exchange, RS256 ID tokens). It is for tests only. Run it alone with `npm run oidc:test-issuer`.

@@ -99,8 +99,13 @@ describe('Authentication and organization authorization (isolated DB + controlle
     await refreshSession(browser);
     return browser;
   };
-  const createWorkspace = async (browser: Browser, name: string, key = randomUUID()) => {
-    const res = await call(browser, 'POST', '/api/v1/workspaces', { name, idempotencyKey: key });
+  const createWorkspace = async (
+    browser: Browser,
+    name: string,
+    key = randomUUID(),
+    businessType: 'product' | 'service' | 'hybrid' = 'product',
+  ) => {
+    const res = await call(browser, 'POST', '/api/v1/workspaces', { name, idempotencyKey: key, businessType });
     expect([200, 201]).toContain(res.statusCode);
     return (res.json() as { workspace: { id: string; slug: string } }).workspace;
   };
@@ -261,7 +266,11 @@ describe('Authentication and organization authorization (isolated DB + controlle
       const key = randomUUID();
       const results = await Promise.all(
         Array.from({ length: 5 }, () =>
-          call(owner, 'POST', '/api/v1/workspaces', { name: 'Northwind Traders', idempotencyKey: key }),
+          call(owner, 'POST', '/api/v1/workspaces', {
+            name: 'Northwind Traders',
+            idempotencyKey: key,
+            businessType: 'product',
+          }),
         ),
       );
       const ids = new Set(results.map((r) => (r.json() as { workspace: { id: string } }).workspace.id));
@@ -272,7 +281,7 @@ describe('Authentication and organization authorization (isolated DB + controlle
         lastWorkspaceId: string;
       };
       expect(list.workspaces).toHaveLength(1);
-      expect(list.workspaces[0]).toMatchObject({ slug: 'northwind-traders', role: 'owner' });
+      expect(list.workspaces[0]).toMatchObject({ slug: 'northwind-traders', role: 'owner', businessType: 'product' });
       expect(list.lastWorkspaceId).toBe([...ids][0]);
 
       // Different submission with the same name gets a distinct, stable slug.
@@ -283,9 +292,40 @@ describe('Authentication and organization authorization (isolated DB + controlle
         name: 'X Co',
         slug: 'northwind-traders',
         idempotencyKey: randomUUID(),
+        businessType: 'service',
       });
       expect(taken.statusCode).toBe(409);
       expect(taken.json()).toMatchObject({ code: 'slug_taken' });
+    });
+  });
+
+  describe('business type', () => {
+    it('is required at creation, returned in context, and only owners/admins may change it', async () => {
+      const owner = await signIn(person('biz-owner'));
+      const missing = await call(owner, 'POST', '/api/v1/workspaces', { name: 'No Type Co', idempotencyKey: randomUUID() });
+      expect(missing.statusCode).toBe(400);
+      const bogus = await call(owner, 'POST', '/api/v1/workspaces', {
+        name: 'Bogus Type Co',
+        idempotencyKey: randomUUID(),
+        businessType: 'retail',
+      });
+      expect(bogus.statusCode).toBe(400);
+
+      const ws = await createWorkspace(owner, 'Field Fixers', randomUUID(), 'service');
+      const ctx = (await call(owner, 'GET', `/api/v1/workspaces/by-slug/${ws.slug}`)).json() as {
+        workspace: { businessType: string };
+      };
+      expect(ctx.workspace.businessType).toBe('service');
+
+      const changed = await call(owner, 'PATCH', `/api/v1/workspaces/${ws.id}`, { businessType: 'hybrid' });
+      expect(changed.statusCode).toBe(200);
+      expect(changed.json()).toMatchObject({ businessType: 'hybrid', name: 'Field Fixers' });
+      const empty = await call(owner, 'PATCH', `/api/v1/workspaces/${ws.id}`, {});
+      expect(empty.statusCode).toBe(400);
+
+      const member = await join(owner, ws.id, person('biz-member'));
+      const denied = await call(member, 'PATCH', `/api/v1/workspaces/${ws.id}`, { businessType: 'product' });
+      expect(denied.statusCode).toBe(403);
     });
   });
 

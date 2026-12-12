@@ -20,6 +20,22 @@ export interface EmbeddingResponse {
   vector: number[];
 }
 
+export interface EmbeddingBatchResponse {
+  provider: 'mock' | 'openai';
+  model: string;
+  dimensions: number;
+  /** vectors[i] is the embedding of inputs[i] (validated position by position). */
+  vectors: number[][];
+  promptTokens: number;
+}
+
+export class EmbeddingValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'EmbeddingValidationError';
+  }
+}
+
 export interface AiProviderContract {
   embedText(input: string): Promise<EmbeddingResponse>;
   generateStructured<TOutput>(

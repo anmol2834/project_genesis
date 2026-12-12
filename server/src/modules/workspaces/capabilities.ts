@@ -11,6 +11,9 @@ export const WORKSPACE_CAPABILITIES = [
   'audit.read',
   'diagnostics.read',
   'diagnostics.run',
+  'knowledge.read',
+  'knowledge.import',
+  'knowledge.publish',
 ] as const;
 
 export type WorkspaceCapability = (typeof WORKSPACE_CAPABILITIES)[number];
@@ -31,8 +34,19 @@ export const ROLE_CAPABILITIES: Record<WorkspaceRole, readonly WorkspaceCapabili
     'audit.read',
     'diagnostics.read',
     'diagnostics.run',
+    'knowledge.read',
+    'knowledge.import',
+    'knowledge.publish',
   ],
-  member: ['workspace.read', 'members.read', 'diagnostics.read', 'diagnostics.run'],
+  // Members add and review knowledge; publishing it is an owner/admin decision.
+  member: [
+    'workspace.read',
+    'members.read',
+    'diagnostics.read',
+    'diagnostics.run',
+    'knowledge.read',
+    'knowledge.import',
+  ],
 };
 
 export function capabilitiesFor(role: WorkspaceRole): WorkspaceCapability[] {

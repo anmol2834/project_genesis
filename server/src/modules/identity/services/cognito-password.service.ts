@@ -167,19 +167,39 @@ export class CognitoPasswordService {
     throw new CognitoApiError(type, message, response.status >= 500 ? 503 : response.status);
   }
 
-  signUp(email: string, password: string, name: string) {
-    return this.byUsername(email, (username) =>
-      this.call<{ UserConfirmed?: boolean; UserSub?: string; CodeDeliveryDetails?: CognitoCodeDelivery }>('SignUp', {
-        ClientId: this.clientId,
-        ...this.secretHash(username),
-        Username: username,
-        Password: password,
-        UserAttributes: [
-          { Name: 'email', Value: email },
-          { Name: 'name', Value: name },
-        ],
-      }),
-    );
+  /**
+   * `name` is optional: the sign-up form only asks for email and password. A
+   * pool that marks `name` as required gets the email's local part as a
+   * placeholder (the user's real name is collected during workspace setup).
+   */
+  async signUp(email: string, password: string, name?: string) {
+    const attempt = (displayName: string | undefined) =>
+      this.byUsername(email, (username) =>
+        this.call<{ UserConfirmed?: boolean; UserSub?: string; CodeDeliveryDetails?: CognitoCodeDelivery }>('SignUp', {
+          ClientId: this.clientId,
+          ...this.secretHash(username),
+          Username: username,
+          Password: password,
+          UserAttributes: [
+            { Name: 'email', Value: email },
+            ...(displayName ? [{ Name: 'name', Value: displayName }] : []),
+          ],
+        }),
+      );
+    try {
+      return await attempt(name);
+    } catch (error) {
+      if (
+        !name &&
+        error instanceof CognitoApiError &&
+        error.type === 'InvalidParameterException' &&
+        /\bname\b/i.test(error.message) &&
+        /required|missing/i.test(error.message)
+      ) {
+        return attempt(email.split('@')[0]?.slice(0, 120) || email);
+      }
+      throw error;
+    }
   }
 
   confirmSignUp(email: string, code: string) {

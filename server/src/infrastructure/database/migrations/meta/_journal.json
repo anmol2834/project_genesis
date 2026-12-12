@@ -22,6 +22,27 @@
       "when": 1796542200000,
       "tag": "0002_identity_authz",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796542300000,
+      "tag": "0003_workspace_business_type",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796542400000,
+      "tag": "0004_knowledge_ingestion",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796542500000,
+      "tag": "0005_knowledge_gc_indexes",
+      "breakpoints": true
     }
   ]
 }
