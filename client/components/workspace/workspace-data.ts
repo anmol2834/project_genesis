@@ -133,6 +133,15 @@ export interface WorkspaceMessage {
   suggestions?: readonly string[];
   feedback?: "up" | "down" | null;
   hasCheckpoint?: boolean;
+  /** Real persisted turn metadata from /api/v1/workspaces/:id/conversations */
+  turnId?: string;
+  effectiveAudience?: "buyer" | "internal";
+  progressLabel?: string;
+  errorMessage?: string | null;
+  retryable?: boolean;
+  rfqJobId?: string | null;
+  evidenceIds?: readonly string[];
+  turnStatus?: string;
 }
 
 export interface WorkspaceToolItem {

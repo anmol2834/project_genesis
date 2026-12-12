@@ -109,10 +109,10 @@ export function InlineCitationChip({
       type="button"
       onClick={() => onSelect?.(source)}
       title={`${source.label} (${source.location}): ${source.excerpt}`}
-      className="mx-1 inline-flex items-center gap-1 rounded-full border border-[var(--evidence-border)] bg-[var(--evidence-bg)] px-2 py-0.5 align-middle font-mono text-[10px] font-semibold text-[var(--evidence-fg)] transition-transform hover:scale-105"
+      className="inline-flex max-w-[210px] items-center gap-1 rounded-full border border-[var(--evidence-border)] bg-[var(--evidence-bg)] px-2.5 py-0.5 align-middle font-mono text-[10px] font-semibold text-[var(--evidence-fg)] transition-colors hover:border-[var(--selected-violet-border)]"
     >
-      <span>[{index}]</span>
-      <span>{source.label}</span>
+      <span className="shrink-0">[{index}]</span>
+      <span className="truncate">{source.label}</span>
     </button>
   );
 }

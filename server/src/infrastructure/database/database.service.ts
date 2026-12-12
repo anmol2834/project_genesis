@@ -59,18 +59,19 @@ export class DatabaseService implements OnApplicationBootstrap, OnModuleDestroy 
 
     installDnsFallback();
     const poolMax = this.configService.get<number>('database.poolMax', 10);
-    const poolMin = Math.min(this.configService.get<number>('database.poolMin', 2), poolMax);
+    const poolMin = Math.min(this.configService.get<number>('database.poolMin', 1), poolMax);
+    const configuredIdleMs = this.configService.get<number>('database.poolIdleTimeoutMs', 60_000);
     this.pool = new Pool({
       connectionString,
       max: poolMax,
-      // Connections at or below `min` are never closed for idleness, so the
-      // ~0.5s TLS + auth handshake is not paid again after a pause.
       min: poolMin,
-      idleTimeoutMillis: this.configService.get<number>('database.poolIdleTimeoutMs', 300_000),
-      // Recycle periodically so a long-lived connection never pins a stale backend.
-      maxLifetimeSeconds: 30 * 60,
+      // Recycle idle connections before serverless Postgres proxies silently drop them.
+      idleTimeoutMillis: Math.min(configuredIdleMs, 60_000),
+      maxLifetimeSeconds: 15 * 60,
       keepAlive: true,
-      connectionTimeoutMillis: 5_000,
+      keepAliveInitialDelayMillis: 10_000,
+      // Allow enough budget for Neon serverless cold wake-up and parallel TLS handshakes on refresh.
+      connectionTimeoutMillis: 15_000,
     });
 
     this.pool.on('error', (error) => {

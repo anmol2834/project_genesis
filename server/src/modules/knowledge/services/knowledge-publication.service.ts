@@ -926,6 +926,13 @@ export class KnowledgePublicationService {
       dedupeKey: `index:${input.sourceId}:${generation}:${model}`,
       payload: { generation, model },
     });
+    await this.jobs.enqueue(tx, {
+      workspaceId: ws,
+      kind: 'enrich_capabilities',
+      refId: input.sourceId,
+      dedupeKey: `enrich:${input.sourceId}:${generation}`,
+      payload: { sourceVersionId: input.sourceVersionId, generation },
+    });
     await audit(tx, {
       workspaceId: ws,
       userId: input.userId,
@@ -946,15 +953,38 @@ export class KnowledgePublicationService {
   async writeGeneration(tx: Tx, ws: string, sourceId: string, versionId: string, generation: number, model: string): Promise<number> {
     const entities = await this.projectionEntities(tx, ws, sourceId);
     const chunks = entities.flatMap(buildChunks);
+    const chunkLinksByKey = new Map(chunks.map((c) => [c.chunkKey, c.evidenceLinks]));
+    const chunkEvidenceRows: Array<{ chunk_id: string; fact_id: string | null; evidence_id: string; field_key: string | null }> = [];
     for (const batch of slices(chunks, 4000)) {
+      const inserted = await q<{ id: string; chunk_key: string }>(
+        tx,
+        sql`
+          INSERT INTO knowledge_chunks (workspace_id, source_id, source_version_id, generation, entity_id, evidence_id, chunk_key, projection, audience,
+            language, content, content_hash, preprocessing_version, status)
+          SELECT ${ws}, ${sourceId}, ${versionId}, ${generation}, x.entity_id, x.evidence_id, x.chunk_key, x.projection, x.audience, x.language, x.content,
+            x.content_hash, ${PREPROCESSING_VERSION}, 'pending'
+          FROM jsonb_to_recordset(${JSON.stringify(batch.map((c) => ({ entity_id: c.entityId, evidence_id: c.evidenceId, chunk_key: c.chunkKey, projection: c.projection, audience: c.audience, language: c.language, content: c.content, content_hash: c.contentHash })))}::jsonb)
+            AS x(entity_id uuid, evidence_id uuid, chunk_key text, projection text, audience text, language text, content text, content_hash text)
+          ON CONFLICT (workspace_id, source_id, generation, chunk_key) DO NOTHING
+          RETURNING id, chunk_key`,
+      );
+      for (const row of inserted) {
+        for (const link of chunkLinksByKey.get(row.chunk_key) ?? []) {
+          chunkEvidenceRows.push({
+            chunk_id: row.id,
+            fact_id: link.factId,
+            evidence_id: link.evidenceId,
+            field_key: link.fieldKey,
+          });
+        }
+      }
+    }
+    for (const batch of slices(chunkEvidenceRows, 5000)) {
       await tx.execute(sql`
-        INSERT INTO knowledge_chunks (workspace_id, source_id, source_version_id, generation, entity_id, evidence_id, chunk_key, projection, audience,
-          language, content, content_hash, preprocessing_version, status)
-        SELECT ${ws}, ${sourceId}, ${versionId}, ${generation}, x.entity_id, x.evidence_id, x.chunk_key, x.projection, x.audience, x.language, x.content,
-          x.content_hash, ${PREPROCESSING_VERSION}, 'pending'
-        FROM jsonb_to_recordset(${JSON.stringify(batch.map((c) => ({ entity_id: c.entityId, evidence_id: c.evidenceId, chunk_key: c.chunkKey, projection: c.projection, audience: c.audience, language: c.language, content: c.content, content_hash: c.contentHash })))}::jsonb)
-          AS x(entity_id uuid, evidence_id uuid, chunk_key text, projection text, audience text, language text, content text, content_hash text)
-        ON CONFLICT (workspace_id, source_id, generation, chunk_key) DO NOTHING`);
+        INSERT INTO chunk_evidence (workspace_id, chunk_id, fact_id, evidence_id, field_key)
+        SELECT ${ws}, x.chunk_id, x.fact_id, x.evidence_id, x.field_key
+        FROM jsonb_to_recordset(${JSON.stringify(batch)}::jsonb) AS x(chunk_id uuid, fact_id uuid, evidence_id uuid, field_key text)
+        ON CONFLICT (workspace_id, chunk_id, evidence_id, field_key) DO NOTHING`);
     }
     await tx.execute(sql`
       INSERT INTO knowledge_index_generations (workspace_id, source_id, source_version_id, generation, model, expected_chunks, manifest_hash, status)
@@ -976,15 +1006,30 @@ export class KnowledgePublicationService {
     );
     if (!rows.length) return [];
     const ids = rows.map((r) => r.id);
-    const facts = await q<{ entity_id: string; field_key: string; value_state: string; value_text: string | null; value_numeric: string | null; range_min: string | null; range_max: string | null; qualifier: string | null; unit: string | null; currency: string | null; basis: string | null; conditions: Record<string, unknown>; visibility: Visibility; evidence_id: string }>(
+    const facts = await q<{ id: string; entity_id: string; field_key: string; value_state: string; value_text: string | null; value_numeric: string | null; range_min: string | null; range_max: string | null; qualifier: string | null; unit: string | null; currency: string | null; basis: string | null; conditions: Record<string, unknown>; visibility: Visibility; evidence_id: string }>(
       tx,
-      sql`SELECT entity_id, field_key, value_state, value_text, value_numeric::text, range_min::text, range_max::text, qualifier, unit, currency, basis, conditions, visibility, evidence_id
+      sql`SELECT id, entity_id, field_key, value_state, value_text, value_numeric::text, range_min::text, range_max::text, qualifier, unit, currency, basis, conditions, visibility, evidence_id
           FROM knowledge_facts WHERE workspace_id = ${ws} AND is_current AND entity_id = ANY(${uuidArray(ids)}) ORDER BY field_key`,
     );
     const aliases = await q<{ entity_id: string; alias: string }>(
       tx,
       sql`SELECT entity_id, alias FROM knowledge_aliases WHERE workspace_id = ${ws} AND entity_id = ANY(${uuidArray(ids)}) ORDER BY alias`,
     );
+    const caps = await q<{ entity_id: string; label: string; role: string; polarity: string; evidence_id: string }>(
+      tx,
+      sql`SELECT ec.entity_id, cc.label, ec.role, ec.polarity, ec.evidence_id
+          FROM entity_capabilities ec
+          JOIN capability_concepts cc ON cc.workspace_id = ec.workspace_id AND cc.id = ec.concept_id
+          WHERE ec.workspace_id = ${ws} AND ec.entity_id = ANY(${uuidArray(ids)})
+            AND ec.review_state = 'approved' AND cc.review_state = 'approved'
+          ORDER BY cc.label`,
+    );
+    const capsBy = new Map<string, Array<{ label: string; role: string; polarity: string; evidenceId: string }>>();
+    for (const c of caps) {
+      const list = capsBy.get(c.entity_id) ?? [];
+      list.push({ label: c.label, role: c.role, polarity: c.polarity, evidenceId: c.evidence_id });
+      capsBy.set(c.entity_id, list);
+    }
     const factsBy = new Map<string, typeof facts>();
     for (const f of facts) {
       let list = factsBy.get(f.entity_id);
@@ -1032,9 +1077,11 @@ export class KnowledgePublicationService {
           aliases: (aliasesBy.get(r.id) ?? []).filter((a) => a !== r.title),
           attributes: r.attributes,
           evidenceId: r.evidence_id,
+          capabilities: capsBy.get(r.id) ?? [],
           facts: (factsBy.get(r.id) ?? [])
             .filter((f) => f.value_state === 'value' || f.value_state === 'zero')
             .map((f) => ({
+              factId: f.id,
               fieldKey: f.field_key,
               label: fieldByKey(fields, f.field_key)?.label ?? humanize(f.field_key),
               display: factDisplay(f),

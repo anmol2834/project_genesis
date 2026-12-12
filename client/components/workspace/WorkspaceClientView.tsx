@@ -11,14 +11,15 @@ import {
   ChevronDown,
   Edit2,
   FileSpreadsheet,
-  FileText,
   Lock,
   PanelLeft,
   Paperclip,
   Pin,
   Plug,
   Plus,
+  RefreshCw,
   Send,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Upload,
@@ -26,6 +27,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   INITIAL_INTEGRATIONS,
   INITIAL_QUOTE_LINES,
@@ -33,9 +35,7 @@ import {
   KNOWLEDGE_CATEGORIES,
   MODEL_OPTIONS,
   REQUIRED_KNOWLEDGE_CATEGORIES,
-  SAMPLE_RFQS,
   TAX_MODES,
-  buildAssistantReply,
   formatInr,
   type ChatThreadSummary,
   type KnowledgeDocItem,
@@ -61,8 +61,20 @@ import { Plan } from "../ai-elements/plan";
 import { CheckpointBanner, Confirmation } from "../ai-elements/confirmation";
 import { CodeBlock, ContextMeterPill, FileTree } from "../ai-elements/artifacts";
 import { MessageActions } from "../ai-elements/message-actions";
-import { useBusinessType } from "./WorkspaceAccessContext";
+import { useBusinessType, useCan, useWorkspaceAccess } from "./WorkspaceAccessContext";
 import { BusinessTypePrompt } from "./BusinessTypeCard";
+import { EvidenceInspectorModal } from "./EvidenceInspectorModal";
+import { RfqLedgerCard } from "./RfqLedgerCard";
+import {
+  type Audience,
+  type PersistedTurn,
+  getConversationThread,
+  retryConversationTurn,
+  submitConversationTurn,
+  uploadConversationAttachment,
+} from "@/lib/conversations/api";
+import { conversationQueryKeys } from "@/lib/conversations/hooks";
+import { describeApiError } from "@/lib/api/errors";
 import styles from "./WorkspaceDashboard.module.scss";
 
 /**
@@ -85,11 +97,216 @@ function createInitialMessages(
   ];
 }
 
+function renderInlineBold(text: string): React.ReactNode {
+  const parts = text.split(/(\*\*[^*]+\*\*)/g);
+  return parts.map((part, idx) =>
+    part.startsWith("**") && part.endsWith("**") && part.length > 4 ? (
+      <strong key={idx} style={{ fontWeight: 600 }}>
+        {part.slice(2, -2)}
+      </strong>
+    ) : (
+      <React.Fragment key={idx}>{part}</React.Fragment>
+    )
+  );
+}
+
+function renderFormattedAssistantText(text: string): React.ReactNode {
+  const blocks = text.split(/\n{2,}/);
+  return blocks.map((block, bIdx) => {
+    const lines = block.split("\n").map((l) => l.trimEnd()).filter((l) => l.trim().length > 0);
+    const isList = lines.length > 0 && lines.every((l) => /^([-•*]|\d+\.)\s+/.test(l.trim()));
+    if (isList) {
+      return (
+        <ul
+          key={bIdx}
+          style={{
+            margin: bIdx === 0 ? "0 0 8px" : "6px 0 8px",
+            paddingLeft: "18px",
+            display: "flex",
+            flexDirection: "column",
+            gap: "5px",
+            listStyleType: "disc",
+          }}
+        >
+          {lines.map((line, lIdx) => {
+            const cleaned = line.trim().replace(/^([-•*]|\d+\.)\s+/, "");
+            return <li key={lIdx}>{renderInlineBold(cleaned)}</li>;
+          })}
+        </ul>
+      );
+    }
+    return (
+      <p key={bIdx} style={{ margin: bIdx === 0 ? "0" : "8px 0 0", whiteSpace: "pre-wrap" }}>
+        {lines.map((line, lIdx) => (
+          <React.Fragment key={lIdx}>
+            {lIdx > 0 ? <br /> : null}
+            {renderInlineBold(line)}
+          </React.Fragment>
+        ))}
+      </p>
+    );
+  });
+}
+
+function formatRouteName(route: string): string {
+  switch (route) {
+    case "exact":
+      return "Exact code lookup";
+    case "lexical":
+      return "Catalog keyword search";
+    case "semantic":
+      return "Semantic search";
+    case "capability":
+      return "Application match";
+    case "typed_sql":
+      return "Structured specification check";
+    case "rfq_batch":
+      return "RFQ batch queue";
+    case "no_retrieval":
+      return "Quick acknowledgment";
+    default:
+      return route.replace(/_/g, " ");
+  }
+}
+
+function persistedTurnToMessages(turn: PersistedTurn): WorkspaceMessage[] {
+  const timeStr = new Date(turn.createdAt).toLocaleTimeString("en-IN", {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+  const res = turn.result;
+  const rawAnswer = turn.answerText ?? turn.errorMessage ?? "";
+  const citedInText = new Set<string>(
+    [...rawAnswer.matchAll(/\[ev:([0-9a-f-]{36})\]/gi)].map((m) => m[1].toLowerCase())
+  );
+
+  // Deduplicate citations to ONE clean entry per entity/subject (preferring cited or price evidence)
+  const allClaims = [...(res?.supportedClaims ?? []), ...(res?.conditionalClaims ?? [])];
+  const bySubject = new Map<
+    string,
+    {
+      id: string;
+      label: string;
+      location: string;
+      kind: "pdf" | "xlsx" | "policy" | "sla";
+      excerpt: string;
+      cited: boolean;
+      isPrice: boolean;
+      facts: string[];
+    }
+  >();
+
+  for (const claim of allClaims) {
+    const primaryRef = claim.evidenceRefs?.[0];
+    if (!primaryRef) continue;
+    const subjectKey = claim.subjectId || claim.subjectCode || claim.subjectTitle || primaryRef.evidenceId;
+    const isCited = claim.evidenceRefs.some((r) => citedInText.has(r.evidenceId.toLowerCase()));
+    const isPrice = claim.field === "price" || claim.field === "service_rate";
+    const factSnippet = `${claim.field.replace(/[._]/g, " ")}: ${claim.typedValue}`;
+    const shortLabel =
+      claim.subjectCode && claim.subjectCode.length <= 24 && !claim.subjectCode.includes(" ")
+        ? claim.subjectCode
+        : (claim.subjectTitle || claim.subjectCode || claim.field).slice(0, 34);
+    const fullTitle = claim.subjectTitle && claim.subjectCode && claim.subjectCode !== claim.subjectTitle
+      ? `${claim.subjectTitle} (${claim.subjectCode})`
+      : claim.subjectTitle || claim.subjectCode || claim.field;
+
+    const existing = bySubject.get(subjectKey);
+    if (!existing) {
+      bySubject.set(subjectKey, {
+        id: primaryRef.evidenceId,
+        label: shortLabel,
+        location: isPrice ? claim.typedValue : claim.field.replace(/[._]/g, " "),
+        kind: claim.field.includes("policy") ? "policy" : "xlsx",
+        excerpt: `${fullTitle} · ${factSnippet}`,
+        cited: isCited,
+        isPrice,
+        facts: [factSnippet],
+      });
+    } else {
+      if (!existing.facts.includes(factSnippet) && existing.facts.length < 3) {
+        existing.facts.push(factSnippet);
+      }
+      if ((isCited && !existing.cited) || (isPrice && !existing.isPrice)) {
+        existing.id = primaryRef.evidenceId;
+        existing.cited = existing.cited || isCited;
+        if (isPrice) {
+          existing.isPrice = true;
+          existing.location = claim.typedValue;
+        }
+      }
+      existing.excerpt = `${fullTitle} · ${existing.facts.join(" · ")}`;
+    }
+  }
+
+  const orderedSubjects = [...bySubject.values()].sort((a, b) => Number(b.cited) - Number(a.cited));
+  const citations = orderedSubjects.slice(0, 8).map(({ id, label, location, kind, excerpt }) => ({
+    id,
+    label,
+    location,
+    kind,
+    excerpt,
+  }));
+  const evIds = citations.map((c) => c.id);
+
+  const routeSteps = (res?.branchOutcomes ?? [])
+    .filter((b) => b.status !== "skipped")
+    .map((b, idx) => ({
+      id: `${turn.id}-route-${idx}`,
+      label: `${formatRouteName(b.route)} · ${b.candidates} match${b.candidates === 1 ? "" : "es"} (${b.duration}ms)`,
+      detail: b.safeError ?? (b.candidates > 0 ? "Records verified" : "No direct match"),
+      status: b.status === "error" ? ("pending" as const) : ("complete" as const),
+    }));
+
+  const cleanDisplayText = rawAnswer
+    .replace(/\s*\[ev:[0-9a-f-]{36}\]/gi, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  return [
+    {
+      id: `user-${turn.id}`,
+      role: "user",
+      timestamp: timeStr,
+      text: turn.messageText,
+      turnId: turn.id,
+      effectiveAudience: turn.effectiveAudience,
+    },
+    {
+      id: `assistant-${turn.id}`,
+      role: "assistant",
+      timestamp: timeStr,
+      text: cleanDisplayText || (turn.status === "running" ? "Verifying workspace knowledge…" : "No verified answer returned."),
+      streamPhase: turn.status === "running" || turn.status === "queued" ? "thinking" : "done",
+      turnId: turn.id,
+      turnStatus: turn.status,
+      effectiveAudience: turn.effectiveAudience,
+      rfqJobId: res?.rfqJobId ?? null,
+      evidenceIds: evIds,
+      sources: citations,
+      chainOfThought: routeSteps.length > 0 ? routeSteps : undefined,
+      errorMessage: turn.errorMessage,
+      retryable:
+        turn.status === "failed" ||
+        Boolean(res?.gaps.some((g) => g.retryable)),
+    },
+  ];
+}
+
+interface AttachedChatFile {
+  localId: string;
+  fileName: string;
+  status: "uploading" | "ready" | "failed";
+  progress: number;
+  attachmentId?: string;
+  error?: string;
+}
+
 export function WorkspaceClientView() {
   const {
     knowledgeRoute,
+    workspaceId,
     companyName,
-    userName,
     sidebarCollapsed,
     setMobileSidebarOpen,
     setMobileInspectorOpen,
@@ -99,6 +316,9 @@ export function WorkspaceClientView() {
     setKnowledgeDocs,
     missingRequiredCategories,
     isWorkspaceUnlocked,
+    isVerifyingWorkspace,
+    workspaceVerificationError,
+    retryWorkspaceVerification,
     schedules,
     setSchedules,
     setChatThreads,
@@ -109,6 +329,10 @@ export function WorkspaceClientView() {
     showToast,
     registerChatHandlers,
   } = useWorkspaceShell();
+  const access = useWorkspaceAccess();
+  const userId = access.user.id;
+  const canReadInternal = useCan("knowledge.read_internal");
+  const queryClient = useQueryClient();
   const { profile: business } = useBusinessType();
   const requiredLabel = (slug: string) =>
     slug === "products-services" ? business.catalogLabel : KNOWLEDGE_CATEGORIES.find((c) => c.slug === slug)?.label ?? slug;
@@ -121,6 +345,10 @@ export function WorkspaceClientView() {
   const [modelIndex, setModelIndex] = React.useState(0);
   const [modelMenuOpen, setModelMenuOpen] = React.useState(false);
   const [librarySearch, setLibrarySearch] = React.useState("");
+  const [audience, setAudience] = React.useState<Audience>("buyer");
+  const [activeThreadId, setActiveThreadId] = React.useState<string | null>(null);
+  const [inspectEvidenceId, setInspectEvidenceId] = React.useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = React.useState(false);
 
   // Interactive Conversation & Quote Card State
   const [messages, setMessages] = React.useState<WorkspaceMessage[]>(() =>
@@ -130,13 +358,6 @@ export function WorkspaceClientView() {
     ...INITIAL_QUOTE_LINES,
   ]);
   const [quoteApproved, setQuoteApproved] = React.useState(false);
-  const [activeStream, setActiveStream] = React.useState<{
-    msgId: string;
-    target: Omit<WorkspaceMessage, "id" | "role" | "timestamp">;
-    words: string[];
-    stage: "thinking" | "tooling" | "text";
-    wordCursor: number;
-  } | null>(null);
   const [stickToBottom, setStickToBottom] = React.useState(true);
 
   const [integrations, setIntegrations] = React.useState<
@@ -145,7 +366,7 @@ export function WorkspaceClientView() {
 
   // Composer State
   const [composerText, setComposerText] = React.useState("");
-  const [attachedFiles, setAttachedFiles] = React.useState<string[]>([]);
+  const [attachedFiles, setAttachedFiles] = React.useState<AttachedChatFile[]>([]);
   const [attachMenuOpen, setAttachMenuOpen] = React.useState(false);
   const [voiceActive, setVoiceActive] = React.useState(false);
 
@@ -155,11 +376,51 @@ export function WorkspaceClientView() {
 
   const currentModel = MODEL_OPTIONS[modelIndex % MODEL_OPTIONS.length];
   const currentTax = TAX_MODES[taxModeIndex % TAX_MODES.length];
-  const currentPricingLabel = `Company docs + ${business.catalogLabel}`;
   const currentApproval = requireApprovalFirst
     ? "Draft First · Gate > ₹30,000"
     : "Direct Draft Mode";
   const currentCitation = "Page + Excel Row Proof";
+
+  // Persist & restore the active thread across browser reloads via sessionStorage keyed by workspace
+  const storageKey = `proxipilot.activeThread.${workspaceId}`;
+  const loadPersistedThread = React.useCallback(
+    async (threadId: string, aud: Audience) => {
+      try {
+        const detail = await getConversationThread(workspaceId, threadId, aud);
+        setActiveThreadId(detail.id);
+        if (detail.turns.length > 0) {
+          setMessages(detail.turns.flatMap(persistedTurnToMessages));
+        } else {
+          setMessages(createInitialMessages(companyName, business));
+        }
+      } catch {
+        // Thread may have been deleted or belong to internal scope after role change
+        setActiveThreadId(null);
+      }
+    },
+    [business, companyName, workspaceId]
+  );
+
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const saved = window.sessionStorage.getItem(storageKey);
+    if (!saved) return;
+    let cancelled = false;
+    getConversationThread(workspaceId, saved, audience)
+      .then((detail) => {
+        if (cancelled) return;
+        setActiveThreadId(detail.id);
+        if (detail.turns.length > 0) {
+          setMessages(detail.turns.flatMap(persistedTurnToMessages));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setActiveThreadId(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [storageKey, audience, workspaceId]);
 
   // Keyboard shortcut Escape for local popovers
   React.useEffect(() => {
@@ -167,6 +428,7 @@ export function WorkspaceClientView() {
       if (event.key === "Escape") {
         setModelMenuOpen(false);
         setAttachMenuOpen(false);
+        setInspectEvidenceId(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -190,240 +452,197 @@ export function WorkspaceClientView() {
     setStickToBottom(distanceFromBottom < 96);
   };
 
-  React.useEffect(() => {
-    if (!activeStream) return;
-
-    if (activeStream.stage === "thinking") {
-      const timer = window.setTimeout(() => {
-        const hasTools =
-          Boolean(activeStream.target.toolCalls?.length) ||
-          Boolean(activeStream.target.chainOfThought?.length);
-
-        if (hasTools) {
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === activeStream.msgId
-                ? {
-                    ...m,
-                    streamPhase: "tooling",
-                    toolCalls: activeStream.target.toolCalls?.map((t) => ({
-                      ...t,
-                      status: "running" as const,
-                    })),
-                    chainOfThought: activeStream.target.chainOfThought?.map(
-                      (s, idx) => ({
-                        ...s,
-                        status: idx === 0 ? ("active" as const) : ("pending" as const),
-                      })
-                    ),
-                  }
-                : m
-            )
-          );
-          setActiveStream((curr) =>
-            curr ? { ...curr, stage: "tooling" } : null
-          );
-        } else {
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === activeStream.msgId ? { ...m, streamPhase: "text" } : m
-            )
-          );
-          setActiveStream((curr) =>
-            curr ? { ...curr, stage: "text" } : null
-          );
-        }
-      }, 480);
-      return () => window.clearTimeout(timer);
-    }
-
-    if (activeStream.stage === "tooling") {
-      const timer = window.setTimeout(() => {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === activeStream.msgId
-              ? {
-                  ...m,
-                  streamPhase: "text",
-                  toolCalls: activeStream.target.toolCalls,
-                  chainOfThought: activeStream.target.chainOfThought,
-                }
-              : m
-          )
-        );
-        setActiveStream((curr) =>
-          curr ? { ...curr, stage: "text" } : null
-        );
-      }, 520);
-      return () => window.clearTimeout(timer);
-    }
-
-    const timer = window.setTimeout(() => {
-      const nextCursor = Math.min(
-        activeStream.wordCursor + 3,
-        activeStream.words.length
-      );
-      const partialText = activeStream.words.slice(0, nextCursor).join("");
-      const isComplete = nextCursor >= activeStream.words.length;
-
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === activeStream.msgId
-            ? {
-                ...m,
-                ...(isComplete ? activeStream.target : {}),
-                text: partialText,
-                streamPhase: isComplete ? "done" : "text",
-              }
-            : m
-        )
-      );
-
-      if (stickToBottom) {
-        window.requestAnimationFrame(() => scrollToBottom(false));
-      }
-
-      if (isComplete) {
-        if (activeStream.target.scheduleItem) {
-          const createdSchedule = activeStream.target.scheduleItem;
-          setSchedules((prev) => [createdSchedule, ...prev]);
-        }
-        setActiveStream(null);
-      } else {
-        setActiveStream((curr) =>
-          curr ? { ...curr, wordCursor: nextCursor } : null
-        );
-      }
-    }, 24);
-
-    return () => window.clearTimeout(timer);
-  }, [activeStream, stickToBottom, scrollToBottom, setSchedules]);
-
   const submitPrompt = React.useCallback(
-    (promptValue: string) => {
+    async (promptValue: string) => {
       if (!isWorkspaceUnlocked) {
         showToast(
           `Add Company Info & ${business.catalogLabel} first to unlock chat`
         );
         return;
       }
+      if (isSubmitting) return;
+
+      const pendingUploads = attachedFiles.filter((f) => f.status === "uploading");
+      if (pendingUploads.length > 0) {
+        showToast("Wait for attachment upload to finish before sending");
+        return;
+      }
+      const readyAttachments = attachedFiles.filter((f) => f.status === "ready" && f.attachmentId);
       const trimmed = promptValue.trim();
-      if (!trimmed && attachedFiles.length === 0) return;
+      if (!trimmed && readyAttachments.length === 0) return;
 
       const effectivePrompt =
-        trimmed || `Analyze attached RFQ: ${attachedFiles.join(", ")}`;
+        trimmed || `Process attached RFQ: ${readyAttachments.map((a) => a.fileName).join(", ")}`;
       const now = Date.now();
       const timeStr = new Date(now).toLocaleTimeString("en-IN", {
         hour: "numeric",
         minute: "2-digit",
       });
 
-      const userMsg: WorkspaceMessage = {
-        id: `user-${now}`,
-        role: "user",
-        timestamp: `${timeStr}, Today`,
-        text: effectivePrompt,
-      };
-
-      const reply = buildAssistantReply(
-        effectivePrompt,
-        companyName,
-        userName,
-        currentPricingLabel,
-        currentApproval
-      );
-      const assistantId = `assistant-${now + 1}`;
-      const words = reply.text.split(/(\s+)/);
-
-      const streamingAssistantMsg: WorkspaceMessage = {
-        id: assistantId,
-        role: "assistant",
-        timestamp: `${timeStr}, Today`,
-        text: "",
-        streamPhase: "thinking",
-        reasoning: reply.reasoning ?? {
-          durationLabel: "0.7s",
-          steps: [`Querying ${companyName} isolated rate cards & SLAs.`],
-        },
-      };
+      const optimisticUserId = `pending-user-${now}`;
+      const optimisticAssistantId = `pending-assistant-${now}`;
+      const effectiveAud: Audience = canReadInternal ? audience : "buyer";
 
       setActiveView("chat");
       setStickToBottom(true);
-      setMessages((prev) => [...prev, userMsg, streamingAssistantMsg]);
-      setChatThreads((prev) => [
+      setIsSubmitting(true);
+      setMessages((prev) => [
+        ...prev.filter((m) => m.id !== "msg-welcome"),
         {
-          id: `thread-${now}`,
-          title:
-            effectivePrompt.length > 32
-              ? `${effectivePrompt.slice(0, 32)}…`
-              : effectivePrompt,
-          preview: `${companyName} · ${currentPricingLabel}`,
-          timestamp: `${timeStr}`,
+          id: optimisticUserId,
+          role: "user",
+          timestamp: timeStr,
+          text: effectivePrompt,
+          effectiveAudience: effectiveAud,
         },
-        ...prev.slice(0, 7),
+        {
+          id: optimisticAssistantId,
+          role: "assistant",
+          timestamp: timeStr,
+          text: "",
+          streamPhase: "thinking",
+          progressLabel:
+            readyAttachments.length > 0
+              ? "Parsing attached RFQ and verifying catalog…"
+              : "Checking published company knowledge & prices…",
+          effectiveAudience: effectiveAud,
+        },
       ]);
       setComposerText("");
       setAttachedFiles([]);
       setAttachMenuOpen(false);
-      setActiveStream({
-        msgId: assistantId,
-        target: reply,
-        words,
-        stage: "thinking",
-        wordCursor: 0,
-      });
-
       window.requestAnimationFrame(() => scrollToBottom(true));
+
+      try {
+        const persisted = await submitConversationTurn(workspaceId, {
+          threadId: activeThreadId ?? undefined,
+          message: effectivePrompt,
+          attachmentIds: readyAttachments.map((a) => a.attachmentId!),
+          requestedAudience: effectiveAud,
+        });
+
+        setActiveThreadId(persisted.threadId);
+        if (typeof window !== "undefined") {
+          window.sessionStorage.setItem(storageKey, persisted.threadId);
+        }
+
+        const renderedPair = persistedTurnToMessages(persisted);
+        setMessages((prev) => {
+          const withoutPending = prev.filter(
+            (m) => m.id !== optimisticUserId && m.id !== optimisticAssistantId
+          );
+          return [...withoutPending, ...renderedPair];
+        });
+
+        setChatThreads((prev) => [
+          {
+            id: persisted.threadId,
+            title:
+              effectivePrompt.length > 36
+                ? `${effectivePrompt.slice(0, 36)}…`
+                : effectivePrompt,
+            preview: `${effectiveAud === "internal" ? "Internal" : "Buyer-safe"} · ${persisted.status}`,
+            timestamp: timeStr,
+          },
+          ...prev.filter((t) => t.id !== persisted.threadId).slice(0, 15),
+        ]);
+        void queryClient.invalidateQueries({
+          queryKey: conversationQueryKeys(userId, workspaceId).threads(),
+        });
+      } catch (err) {
+        const msg = describeApiError(err, "Could not complete this turn.");
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === optimisticAssistantId
+              ? {
+                  ...m,
+                  streamPhase: "done",
+                  text: `Request failed: ${msg}`,
+                  errorMessage: msg,
+                  retryable: true,
+                }
+              : m
+          )
+        );
+        showToast(msg);
+      } finally {
+        setIsSubmitting(false);
+        window.requestAnimationFrame(() => scrollToBottom(true));
+      }
     },
     [
+      activeThreadId,
       attachedFiles,
+      audience,
       business.catalogLabel,
-      companyName,
-      currentPricingLabel,
-      userName,
-      currentApproval,
+      canReadInternal,
+      isSubmitting,
       isWorkspaceUnlocked,
+      queryClient,
       scrollToBottom,
       setActiveView,
       setChatThreads,
       showToast,
+      storageKey,
+      userId,
+      workspaceId,
     ]
   );
 
+  const handleRetryTurn = React.useCallback(
+    async (turnId: string, msgId: string) => {
+      const effectiveAud: Audience = canReadInternal ? audience : "buyer";
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId
+            ? { ...m, streamPhase: "thinking", progressLabel: "Retrying affected requirements…" }
+            : m
+        )
+      );
+      try {
+        const updated = await retryConversationTurn(workspaceId, turnId, effectiveAud);
+        const [, assistantView] = persistedTurnToMessages(updated);
+        setMessages((prev) =>
+          prev.map((m) => (m.id === msgId ? assistantView : m))
+        );
+        showToast("Updated turn with retried results");
+      } catch (err) {
+        const msg = describeApiError(err, "Retry failed");
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === msgId ? { ...m, streamPhase: "done", errorMessage: msg } : m
+          )
+        );
+        showToast(msg);
+      }
+    },
+    [audience, canReadInternal, showToast, workspaceId]
+  );
+
   const handleNewChat = React.useCallback(() => {
-    setActiveStream(null);
+    setActiveThreadId(null);
+    if (typeof window !== "undefined") {
+      window.sessionStorage.removeItem(storageKey);
+    }
     setActiveView("chat");
     setStickToBottom(true);
     setMessages(createInitialMessages(companyName, business));
     setMobileSidebarOpen(false);
-    showToast("Started clean quotation session");
-  }, [business, companyName, setActiveView, setMobileSidebarOpen, showToast]);
+    showToast("Started clean session");
+  }, [business, companyName, setActiveView, setMobileSidebarOpen, showToast, storageKey]);
 
   const handleSelectThread = React.useCallback(
     (thread: ChatThreadSummary) => {
-      setActiveStream(null);
       setActiveView("chat");
       setStickToBottom(true);
       setMobileSidebarOpen(false);
-      setMessages([
-        {
-          id: `hist-u-${thread.id}`,
-          role: "user",
-          timestamp: thread.timestamp,
-          text: thread.title,
-        },
-        {
-          id: `hist-a-${thread.id}`,
-          role: "assistant",
-          timestamp: thread.timestamp,
-          text: `Restored thread context (${thread.preview}) from ${companyName}'s encrypted workspace memory.`,
-          citation: "Workspace Thread Archive",
-          hasQuoteCard: thread.id === "thread-1",
-        },
-      ]);
+      if (typeof window !== "undefined") {
+        window.sessionStorage.setItem(storageKey, thread.id);
+      }
+      void loadPersistedThread(thread.id, canReadInternal ? audience : "buyer");
       showToast(`Loaded thread: ${thread.title}`);
     },
-    [companyName, setActiveView, setMobileSidebarOpen, showToast]
+    [audience, canReadInternal, loadPersistedThread, setActiveView, setMobileSidebarOpen, showToast, storageKey]
   );
 
   React.useEffect(() => {
@@ -592,25 +811,58 @@ export function WorkspaceClientView() {
     showToast("Updated workspace integration");
   };
 
-  const handleFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const files = event.target.files;
     if (!files || files.length === 0) return;
-    const names = Array.from(files).map((f) => f.name);
-    setAttachedFiles((prev) => [...prev, ...names]);
-    const newDocs: KnowledgeDocItem[] = names.map((name, idx) => ({
-      id: `upload-${Date.now()}-${idx}`,
-      fileName: name,
-      docType: name.toLowerCase().endsWith("xlsx") ? "XLSX" : "PDF",
-      category: "Chat attachment",
-      pagesOrRows: "Attached to this conversation",
-      updatedAt: "Just now",
-      status: "Attached",
-    }));
-    setKnowledgeDocs((prev) => [...newDocs, ...prev]);
+    const selected = Array.from(files);
     setAttachMenuOpen(false);
-    // Attachments are for this chat only; lasting knowledge goes through the Knowledge hub.
-    showToast(`Attached ${names[0]} to this chat`);
     event.target.value = "";
+
+    for (const file of selected) {
+      const localId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      setAttachedFiles((prev) => [
+        ...prev,
+        { localId, fileName: file.name, status: "uploading", progress: 5 },
+      ]);
+      try {
+        const uploaded = await uploadConversationAttachment(workspaceId, file, {
+          threadId: activeThreadId,
+          onProgress: (pct) => {
+            setAttachedFiles((prev) =>
+              prev.map((item) =>
+                item.localId === localId ? { ...item, progress: pct } : item
+              )
+            );
+          },
+        });
+        setAttachedFiles((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? { ...item, status: "ready", progress: 100, attachmentId: uploaded.attachmentId }
+              : item
+          )
+        );
+        const newDoc: KnowledgeDocItem = {
+          id: uploaded.attachmentId,
+          fileName: uploaded.fileName,
+          docType: uploaded.format === "xlsx" || uploaded.format === "csv" ? "XLSX" : "PDF",
+          category: "Chat attachment",
+          pagesOrRows: "Uploaded privately to this chat",
+          updatedAt: "Just now",
+          status: "Ready",
+        };
+        setKnowledgeDocs((prev) => [newDoc, ...prev]);
+        showToast(`Uploaded ${uploaded.fileName} (ready to send)`);
+      } catch (err) {
+        const msg = describeApiError(err, `Failed to upload ${file.name}`);
+        setAttachedFiles((prev) =>
+          prev.map((item) =>
+            item.localId === localId ? { ...item, status: "failed", error: msg } : item
+          )
+        );
+        showToast(msg);
+      }
+    }
   };
 
   const filteredKnowledgeDocs = knowledgeDocs.filter(
@@ -704,9 +956,29 @@ export function WorkspaceClientView() {
             </div>
 
             <div className={styles.headerRightGroup}>
+              {canReadInternal ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next: Audience = audience === "buyer" ? "internal" : "buyer";
+                    setAudience(next);
+                    showToast(
+                      next === "internal"
+                        ? "Switched to Internal view (authorized)"
+                        : "Switched to Buyer-safe view"
+                    );
+                  }}
+                  className={styles.composerToolBtn}
+                  title="Switch retrieval visibility scope"
+                >
+                  <ShieldCheck size={13} aria-hidden="true" />
+                  <span>{audience === "internal" ? "Internal" : "Buyer-safe"}</span>
+                </button>
+              ) : null}
+
               <ContextMeterPill
                 docCount={knowledgeDocs.length}
-                usedTokensLabel="2.8k / 128k"
+                usedTokensLabel="Live RAG"
                 className="hidden sm:inline-flex"
               />
 
@@ -748,7 +1020,75 @@ export function WorkspaceClientView() {
               className={styles.centerScrollViewport}
             >
               <div className={styles.threadContainer}>
-                {!isWorkspaceUnlocked && activeView !== "integrations" ? (
+                {isVerifyingWorkspace && activeView !== "integrations" ? (
+                  <motion.section
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    aria-label="Verifying workspace knowledge"
+                    aria-busy="true"
+                    className="mx-auto flex w-full max-w-[700px] flex-col gap-6 px-2 py-6"
+                  >
+                    {/* Live status pill */}
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="inline-flex items-center gap-2.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3.5 py-1.5 shadow-[var(--shadow-xs)]">
+                        <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-500" />
+                        <span className="text-xs font-medium text-[var(--text-secondary)]">
+                          {workspaceVerificationError
+                            ? "Reconnecting to verify workspace knowledge…"
+                            : "Verifying workspace & knowledge base…"}
+                        </span>
+                      </div>
+                      {workspaceVerificationError ? (
+                        <button
+                          type="button"
+                          onClick={retryWorkspaceVerification}
+                          className={styles.composerToolBtn}
+                        >
+                          <RefreshCw size={12} aria-hidden="true" />
+                          <span>Retry now</span>
+                        </button>
+                      ) : null}
+                    </div>
+
+                    {/* Wireframe assistant message card */}
+                    <div className="flex flex-col gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)]/85 p-5 shadow-[var(--shadow-xs)] backdrop-blur-sm">
+                      <div className="flex items-center gap-2.5">
+                        <div className="h-6 w-6 animate-pulse rounded-full bg-[var(--surface-sheet-muted)]" />
+                        <div className="h-3 w-24 animate-pulse rounded-full bg-[var(--surface-sheet-muted)]" />
+                        <div className="h-2.5 w-14 animate-pulse rounded-full bg-[var(--surface-sheet-muted)] opacity-70" />
+                      </div>
+                      <div className="flex flex-col gap-2.5 pt-1">
+                        <div className="h-3.5 w-[92%] animate-pulse rounded-md bg-[var(--surface-sheet-muted)]" />
+                        <div className="h-3.5 w-[80%] animate-pulse rounded-md bg-[var(--surface-sheet-muted)]" />
+                        <div className="h-3.5 w-[64%] animate-pulse rounded-md bg-[var(--surface-sheet-muted)]" />
+                      </div>
+                      <div className="flex flex-wrap gap-2 pt-2">
+                        <div className="h-6 w-28 animate-pulse rounded-full bg-[var(--surface-sheet-muted)] opacity-80" />
+                        <div className="h-6 w-36 animate-pulse rounded-full bg-[var(--surface-sheet-muted)] opacity-80" />
+                        <div className="h-6 w-24 animate-pulse rounded-full bg-[var(--surface-sheet-muted)] opacity-70" />
+                      </div>
+                    </div>
+
+                    {/* Wireframe user bubble (right-aligned) */}
+                    <div className="ml-auto flex w-[62%] max-w-[360px] flex-col gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)]/70 p-4">
+                      <div className="h-3 w-[85%] animate-pulse rounded-md bg-[var(--surface-sheet-muted)]" />
+                      <div className="h-3 w-[55%] animate-pulse rounded-md bg-[var(--surface-sheet-muted)] opacity-80" />
+                    </div>
+
+                    {/* Wireframe follow-up assistant response & source bar */}
+                    <div className="flex flex-col gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)]/80 p-5">
+                      <div className="flex items-center gap-2.5">
+                        <div className="h-6 w-6 animate-pulse rounded-full bg-[var(--surface-sheet-muted)]" />
+                        <div className="h-3 w-20 animate-pulse rounded-full bg-[var(--surface-sheet-muted)]" />
+                      </div>
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        <div className="h-16 animate-pulse rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-sheet-muted)]/60" />
+                        <div className="h-16 animate-pulse rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-sheet-muted)]/60" />
+                      </div>
+                      <div className="h-8 w-52 animate-pulse rounded-xl bg-[var(--surface-sheet-muted)]/75" />
+                    </div>
+                  </motion.section>
+                ) : !isWorkspaceUnlocked && activeView !== "integrations" ? (
                   <motion.section
                     initial={{ opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
@@ -971,43 +1311,60 @@ export function WorkspaceClientView() {
 
                           {msg.streamPhase === "thinking" ? (
                             <ShimmerText className="py-1">
-                              Scanning {companyName} rate cards &amp; rules…
+                              {msg.progressLabel || `Verifying ${companyName} published records…`}
                             </ShimmerText>
                           ) : null}
 
                           {msg.text ? (
-                            <p className={styles.assistantBodyText}>
-                              {msg.text}
-                              {msg.streamPhase === "text" ? (
-                                <span
-                                  aria-hidden="true"
-                                  className="ml-0.5 inline-block h-4 w-1.5 animate-pulse rounded-xs bg-[var(--selected-violet-accent)] align-middle"
-                                />
-                              ) : null}
+                            <div className={styles.assistantBodyText}>
+                              {renderFormattedAssistantText(msg.text)}
                               {msg.streamPhase !== "text" &&
                               msg.sources &&
-                              msg.sources.length > 0
-                                ? msg.sources.map((src, sIdx) => (
+                              msg.sources.length > 0 ? (
+                                <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                                  {msg.sources.slice(0, 6).map((src, sIdx) => (
                                     <InlineCitationChip
                                       key={src.id}
                                       index={sIdx + 1}
                                       source={src}
-                                      onSelect={(chosen) =>
-                                        showToast(
-                                          `${chosen.label} · ${chosen.location}`
-                                        )
-                                      }
+                                      onSelect={(chosen) => setInspectEvidenceId(chosen.id)}
                                     />
-                                  ))
-                                : null}
-                            </p>
+                                  ))}
+                                </div>
+                              ) : null}
+                            </div>
+                          ) : null}
+
+                          {msg.rfqJobId ? (
+                            <RfqLedgerCard
+                              userId={userId}
+                              workspaceId={workspaceId}
+                              rfqJobId={msg.rfqJobId}
+                              audience={msg.effectiveAudience ?? audience}
+                              onInspectEvidence={(eid) => setInspectEvidenceId(eid)}
+                              onToast={showToast}
+                            />
+                          ) : null}
+
+                          {msg.retryable && msg.turnId && msg.streamPhase === "done" ? (
+                            <div style={{ marginTop: "6px" }}>
+                              <button
+                                type="button"
+                                onClick={() => void handleRetryTurn(msg.turnId!, msg.id)}
+                                className={styles.composerToolBtn}
+                              >
+                                <RefreshCw size={12} aria-hidden="true" />
+                                <span>Retry unresolved items</span>
+                              </button>
+                            </div>
                           ) : null}
 
                           {msg.chainOfThought &&
                           msg.chainOfThought.length > 0 ? (
                             <ChainOfThought
+                              title="Verification details"
                               steps={msg.chainOfThought}
-                              defaultOpen={msg.id !== "msg-seed-assistant"}
+                              defaultOpen={false}
                             />
                           ) : null}
 
@@ -1123,11 +1480,7 @@ export function WorkspaceClientView() {
                           msg.sources.length > 0 ? (
                             <Sources
                               sources={msg.sources}
-                              onInspectSource={(src) =>
-                                submitPrompt(
-                                  `Inspect exact clause inside ${src.label} at ${src.location}`
-                                )
-                              }
+                              onInspectSource={(src) => setInspectEvidenceId(src.id)}
                             />
                           ) : null}
 
@@ -1574,19 +1927,26 @@ export function WorkspaceClientView() {
                   exit={{ opacity: 0 }}
                   className={styles.attachedChipsRow}
                 >
-                  {attachedFiles.map((fileName) => (
-                    <span key={fileName} className={styles.attachedChip}>
+                  {attachedFiles.map((file) => (
+                    <span key={file.localId} className={styles.attachedChip}>
                       <FileSpreadsheet size={12} aria-hidden="true" />
-                      <span>{fileName}</span>
+                      <span>
+                        {file.fileName}
+                        {file.status === "uploading"
+                          ? ` (${file.progress}%)`
+                          : file.status === "failed"
+                            ? " (Failed)"
+                            : " (Ready)"}
+                      </span>
                       <button
                         type="button"
                         onClick={() =>
                           setAttachedFiles((prev) =>
-                            prev.filter((item) => item !== fileName)
+                            prev.filter((item) => item.localId !== file.localId)
                           )
                         }
                         className={styles.removeChipBtn}
-                        aria-label={`Remove ${fileName}`}
+                        aria-label={`Remove ${file.fileName}`}
                       >
                         <X size={12} aria-hidden="true" />
                       </button>
@@ -1604,7 +1964,7 @@ export function WorkspaceClientView() {
               />
               <textarea
                 rows={2}
-                disabled={!isWorkspaceUnlocked}
+                disabled={!isWorkspaceUnlocked || isVerifyingWorkspace}
                 value={composerText}
                 onChange={(e) => setComposerText(e.target.value)}
                 onKeyDown={(e) => {
@@ -1614,9 +1974,11 @@ export function WorkspaceClientView() {
                   }
                 }}
                 placeholder={
-                  isWorkspaceUnlocked
-                    ? "Ask anything about your company, search lakhs of products in Excel, draft emails, upload an RFQ, or schedule alarms..."
-                    : `Add Company Info and ${business.catalogLabel} in Knowledge & Catalog to unlock chat...`
+                  isVerifyingWorkspace
+                    ? "Verifying your workspace & knowledge base..."
+                    : isWorkspaceUnlocked
+                      ? "Ask anything about your company, search lakhs of products in Excel, draft emails, upload an RFQ, or schedule alarms..."
+                      : `Add Company Info and ${business.catalogLabel} in Knowledge & Catalog to unlock chat...`
                 }
                 aria-label="Ask proxipilot anything"
                 className={styles.composerTextarea}
@@ -1652,25 +2014,8 @@ export function WorkspaceClientView() {
                         className={styles.attachOptionBtn}
                       >
                         <Upload size={14} aria-hidden="true" />
-                        <span>Upload PDF / Excel from computer</span>
+                        <span>Upload RFQ (XLSX, CSV, PDF, DOCX)</span>
                       </button>
-                      {SAMPLE_RFQS.map((sample) => (
-                        <button
-                          key={sample}
-                          type="button"
-                          onClick={() => {
-                            setAttachedFiles((prev) =>
-                              prev.includes(sample) ? prev : [...prev, sample]
-                            );
-                            setAttachMenuOpen(false);
-                            showToast(`Attached sample RFQ: ${sample}`);
-                          }}
-                          className={styles.attachOptionBtn}
-                        >
-                          <FileText size={14} aria-hidden="true" />
-                          <span>{sample}</span>
-                        </button>
-                      ))}
                     </motion.div>
                   ) : null}
                 </AnimatePresence>
@@ -1708,17 +2053,24 @@ export function WorkspaceClientView() {
 
               <motion.button
                 type="button"
-                disabled={!isWorkspaceUnlocked}
+                disabled={!isWorkspaceUnlocked || isSubmitting}
                 whileTap={{ scale: 0.96 }}
-                onClick={() => submitPrompt(composerText)}
+                onClick={() => void submitPrompt(composerText)}
                 className={styles.sendActionBtn}
-                style={!isWorkspaceUnlocked ? { opacity: 0.5, cursor: "not-allowed" } : undefined}
+                style={!isWorkspaceUnlocked || isSubmitting ? { opacity: 0.5, cursor: "not-allowed" } : undefined}
               >
                 <Send size={13} aria-hidden="true" />
-                <span>Send</span>
+                <span>{isSubmitting ? "Verifying…" : "Send"}</span>
               </motion.button>
             </div>
           </div>
+
+          <EvidenceInspectorModal
+            workspaceId={workspaceId}
+            evidenceId={inspectEvidenceId}
+            audience={canReadInternal ? audience : "buyer"}
+            onClose={() => setInspectEvidenceId(null)}
+          />
         </main>
   );
 }

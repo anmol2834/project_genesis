@@ -37,6 +37,7 @@ export type CenterViewMode =
 interface WorkspaceSidebarProps {
   workspaceSlug?: string;
   isWorkspaceUnlocked?: boolean;
+  isVerifyingWorkspace?: boolean;
   currentPlanName: string;
   threads: readonly ChatThreadSummary[];
   activeView: CenterViewMode;
@@ -71,6 +72,7 @@ function renderToolIcon(iconKey: WorkspaceToolItem["iconKey"]) {
 export function WorkspaceSidebar({
   workspaceSlug = "workspace",
   isWorkspaceUnlocked = true,
+  isVerifyingWorkspace = false,
   currentPlanName,
   threads,
   activeView,
@@ -87,6 +89,7 @@ export function WorkspaceSidebar({
   drawerOpen = false,
 }: WorkspaceSidebarProps) {
   const layoutScope = isDrawer ? "drawer" : "desktop";
+  const showLocked = !isWorkspaceUnlocked && !isVerifyingWorkspace;
   const asideClassName = isDrawer
     ? `${styles.drawerLeft} ${drawerOpen ? styles.drawerLeftOpen : ""}`
     : styles.leftSidebarCard;
@@ -143,17 +146,19 @@ export function WorkspaceSidebar({
           onClick={onNewChat}
           whileTap={{ scale: 0.97 }}
           className={`${styles.newChatBtn} ${
-            !isWorkspaceUnlocked ? styles.newChatBtnLocked : ""
+            showLocked ? styles.newChatBtnLocked : ""
           }`}
           title={
-            !isWorkspaceUnlocked
-              ? "Add Company Info and Products & Services first to start chatting"
-              : "Start a new chat"
+            isVerifyingWorkspace
+              ? "Verifying workspace knowledge…"
+              : showLocked
+                ? "Add Company Info and Products & Services first to start chatting"
+                : "Start a new chat"
           }
         >
           <Plus size={15} strokeWidth={2.4} aria-hidden="true" />
           <span>New Chat</span>
-          {!isWorkspaceUnlocked ? (
+          {showLocked ? (
             <span className={styles.newChatLockBadge} aria-hidden="true">
               <Lock size={11} strokeWidth={2.3} />
             </span>
@@ -180,11 +185,11 @@ export function WorkspaceSidebar({
             className={`${styles.navActionRow} ${
               activeView === "projects" ? styles.navActionRowActive : ""
             }`}
-            style={!isWorkspaceUnlocked ? { opacity: 0.65 } : undefined}
+            style={showLocked ? { opacity: 0.65 } : undefined}
           >
             <FolderKanban size={15} aria-hidden="true" />
             <span>RFQ &amp; Draft Quotes</span>
-            {!isWorkspaceUnlocked ? (
+            {showLocked ? (
               <Lock size={12} style={{ marginLeft: "auto", opacity: 0.75 }} aria-hidden="true" />
             ) : null}
           </button>

@@ -1,27 +1,150 @@
 /**
- * Retrieval readiness: the typed, workspace-scoped queries future chat /
- * RFQ / quoting consumers will call. Every query:
- *  - filters by workspace_id first (tenant isolation does not depend on RLS),
- *  - reads only ACTIVE entities of LIVE sources,
- *  - for the buyer projection, never returns internal-only sources or facts,
- *  - reads prices and stock from typed observations, never from embeddings,
- *  - compares vectors only within the configured embedding model.
- * Exact (sequential) vector scan is used on purpose: no ANN index until a
- * measured, tenant-filtered recall check justifies one.
+ * Retrieval core: typed, workspace-scoped, access-controlled queries for
+ * workspace chat, RFQ batch resolution, and quoting consumers.
+ *
+ * Invariants:
+ *  - Every query filters by workspace_id AND runs inside DatabaseService.withTenant.
+ *  - Reads only ACTIVE entities of LIVE (deleted_at IS NULL) sources.
+ *  - Buyer projection NEVER returns internal_only sources, entities, facts,
+ *    observations, capabilities, or chunks.
+ *  - Prices and stock always come from typed commercial observations (Decimal),
+ *    never from vector chunks.
+ *  - Lexical, exact, typed SQL, and capability routes are completely decoupled
+ *    from embedding generation so an embedding outage never breaks them.
+ *  - Entity-level weighted 1-based RRF collapses duplicate chunks per entity
+ *    within each route group; absent routes contribute 0.
+ *  - Active-evidence rehydration prevents superseded/withdrawn v1 claims from
+ *    leaking during index lag.
  */
-import { Inject, Injectable } from '@nestjs/common';
+import { createHash } from 'node:crypto';
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Decimal } from 'decimal.js';
 import { sql, type SQL } from 'drizzle-orm';
 import { AiService } from '../../../infrastructure/ai/ai.service.js';
 import { DatabaseService } from '../../../infrastructure/database/database.service.js';
-import { type BillingBasis, type Currency, normalizeText, parseDuration } from '../domain/values.js';
+import {
+  BUILTIN_MEASURES,
+  evaluateMeasureFact,
+  fromWorkspaceMeasureRow,
+  type MeasureDefinitionSpec,
+  type MeasureEvaluationResult,
+  type MeasurePredicate,
+} from '../domain/measure-registry.js';
 import { queryVariants } from '../domain/transliterate.js';
-import { one, q, type Tx, uuidArray } from '../knowledge.db.js';
+import { type BillingBasis, type Currency, normalizeText, parseDuration } from '../domain/values.js';
+import { one, q, slices, textArray, type Tx, uuidArray } from '../knowledge.db.js';
+import {
+  type CapabilityDiscoveryHit,
+  type CapabilityRole,
+  KnowledgeCapabilityService,
+} from './knowledge-capability.service.js';
 
 export type Projection = 'buyer' | 'internal';
 
+export type RetrievalRouteName = 'exact' | 'typed_sql' | 'capability' | 'lexical' | 'semantic' | 'related';
+
+export interface RouteOutcome {
+  route: RetrievalRouteName;
+  status: 'ok' | 'empty' | 'degraded' | 'error' | 'skipped';
+  hitCount: number;
+  durationMs: number;
+  safeError: string | null;
+}
+
+export interface RehydratedFact {
+  factId: string;
+  fieldKey: string;
+  valueState: string;
+  valueText: string | null;
+  valueNumeric: string | null;
+  rangeMin: string | null;
+  rangeMax: string | null;
+  qualifier: string | null;
+  unit: string | null;
+  currency: string | null;
+  basis: string | null;
+  conditions: Record<string, unknown>;
+  visibility: string;
+  evidenceId: string;
+  sourceVersionId: string;
+}
+
+export interface RehydratedObservation {
+  id: string;
+  kind: string;
+  valueState: string;
+  amount: string | null;
+  currency: string | null;
+  quantity: string | null;
+  unit: string | null;
+  basis: string | null;
+  scope: string | null;
+  location: string | null;
+  minQuantity: string | null;
+  reservationsDeducted: boolean | null;
+  validFrom: string | null;
+  validTo: string | null;
+  observedAt: string;
+  visibility: string;
+  evidenceId: string;
+  sourceVersionId: string;
+}
+
+export interface DiscoveryCandidate {
+  entityId: string | null;
+  entityKind: string | null;
+  code: string | null;
+  title: string | null;
+  categorySlug: string | null;
+  sourceId: string | null;
+  sourceVersionId: string | null;
+  visibility: string | null;
+  score: number;
+  routes: Partial<Record<RetrievalRouteName, number>>;
+  contentSnippets: string[];
+  evidenceIds: string[];
+  chunkIds: string[];
+  indexLag: boolean;
+  capabilities: Array<{
+    conceptKey: string;
+    conceptLabel: string;
+    role: CapabilityRole;
+    polarity: string;
+    conditions: Record<string, unknown>;
+    evidenceId: string;
+  }>;
+  facts: RehydratedFact[];
+  observations: RehydratedObservation[];
+}
+
+export interface DiscoverResult {
+  model: string;
+  queryVariants: string[];
+  routes: RouteOutcome[];
+  recoveryApplied: boolean;
+  recoveryReason: string | null;
+  capabilityStatus: 'mapped' | 'unmapped' | 'skipped';
+  matchedConcepts: Array<{ conceptId: string; conceptKey: string; label: string; score: number; matchedPhrase: string }>;
+  candidates: DiscoveryCandidate[];
+  sourceVersions: string[];
+  degraded: boolean;
+}
+
 const STALE_PRICE_DAYS = 90;
-/** Trigram matching runs for at most this many unmatched RFQ lines per call. */
-const BULK_FUZZY_CAP = 500;
+/** Batch size for bulk trigram lookup — all unresolved items are processed in waves of 500 (never truncated!). */
+const BULK_FUZZY_BATCH = 500;
+const LEXICAL_BUDGET = 40;
+const SEMANTIC_BUDGET = 60;
+const MAX_DIVERSE_CANDIDATES = 24;
+const RRF_K = 60;
+const ROUTE_WEIGHTS: Record<RetrievalRouteName, number> = {
+  exact: 3.0,
+  capability: 2.2,
+  typed_sql: 2.0,
+  lexical: 1.5,
+  semantic: 1.4,
+  related: 0.8,
+};
 
 /** Entity is live and visible to the projection. */
 const liveEntity = (alias: string, projection: Projection): SQL =>
@@ -49,20 +172,77 @@ const decodeCursor = (s?: string | null): Cursor | null => {
   }
 };
 
-/** Duration measures for "how long can it fly without stopping". */
-const AIRBORNE_KEY = /(flight|flying|endurance|airborne|air[_ ]?time|hover|udan|udne)/i;
-const OTHER_MEASURE_KEY = /(controller|remote|transmitter|charging|charge[_ ]?time|standby|battery[_ ]?life[_ ]?of[_ ]?controller)/i;
-const NOT_CONTINUOUS = /(swap|total|combined|with (spare|extra) batter|multiple batter|cumulative)/i;
+/** Normalizes Unicode dashes/hyphens and whitespace while preserving leading zeros and case-insensitive code structure. */
+export function normalizeIdentifierCode(raw: string): string {
+  return raw
+    .normalize('NFKC')
+    .replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212\uFE58\uFE63\uFF0D]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+interface CacheEntry<T> {
+  expiresAt: number;
+  value: T;
+}
 
 @Injectable()
 export class KnowledgeRetrievalService {
+  private readonly logger = new Logger(KnowledgeRetrievalService.name);
+  private readonly cache = new Map<string, CacheEntry<unknown>>();
+  private readonly cacheMaxEntries = 400;
+  private readonly cacheTtlMs = 20_000;
+
   constructor(
     @Inject(DatabaseService) private readonly database: DatabaseService,
     @Inject(AiService) private readonly ai: AiService,
+    @Inject(KnowledgeCapabilityService) private readonly capabilities: KnowledgeCapabilityService,
   ) {}
 
   private run<T>(ws: string, fn: (tx: Tx) => Promise<T>) {
     return this.database.withTenant(ws, fn);
+  }
+
+  /** Invalidates all cached retrieval results for a workspace (call after publish/delete/capability update). */
+  invalidateWorkspaceCache(ws: string): void {
+    const prefix = `${ws}|`;
+    for (const key of this.cache.keys()) {
+      if (key.startsWith(prefix)) this.cache.delete(key);
+    }
+  }
+
+  private async getWorkspaceRevisionFingerprint(ws: string): Promise<string> {
+    return this.run(ws, async (tx) => {
+      const row = await one<{ fp: string }>(
+        tx,
+        sql`SELECT concat_ws(':',
+              (SELECT count(*) FROM knowledge_sources WHERE workspace_id = ${ws} AND deleted_at IS NULL),
+              COALESCE((SELECT max(active_generation) FROM knowledge_sources WHERE workspace_id = ${ws} AND deleted_at IS NULL), 0),
+              COALESCE((SELECT max(extract(epoch from updated_at))::bigint FROM knowledge_sources WHERE workspace_id = ${ws} AND deleted_at IS NULL), 0),
+              (SELECT count(*) FROM entity_capabilities WHERE workspace_id = ${ws} AND review_state = 'approved'),
+              COALESCE((SELECT max(extract(epoch from updated_at))::bigint FROM entity_capabilities WHERE workspace_id = ${ws}), 0)
+            ) AS fp`,
+      );
+      return row?.fp ?? '0:0:0:0:0';
+    });
+  }
+
+  private async cached<T>(ws: string, projection: Projection, op: string, payload: unknown, loader: () => Promise<T>): Promise<T> {
+    const fp = await this.getWorkspaceRevisionFingerprint(ws);
+    const hash = createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 24);
+    const key = `${ws}|${projection}|${fp}|${op}|${hash}`;
+    const now = Date.now();
+    const hit = this.cache.get(key);
+    if (hit && hit.expiresAt > now) {
+      return hit.value as T;
+    }
+    const value = await loader();
+    if (this.cache.size >= this.cacheMaxEntries) {
+      const firstKey = this.cache.keys().next().value;
+      if (firstKey) this.cache.delete(firstKey);
+    }
+    this.cache.set(key, { expiresAt: now + this.cacheTtlMs, value });
+    return value;
   }
 
   /* -------- “₹2,000 se ₹5,000 ke beech kaun si services hain?” ---------- */
@@ -85,8 +265,6 @@ export class KnowledgeRetrievalService {
           AND (o.valid_from IS NULL OR o.valid_from <= ${asOf}::timestamptz)
           AND (o.valid_to IS NULL OR o.valid_to >= ${asOf}::timestamptz)
           ${input.basis ? sql`AND o.basis = ${input.basis}` : sql``}`;
-      // Counts are computed over the FULL eligible set, per billing basis: per-hour and
-      // per-project rates are never merged into one number.
       const counts = await q<{ basis: string | null; n: number; min: string; max: string }>(
         tx,
         sql`SELECT o.basis, count(*)::int AS n, min(o.amount)::text AS min, max(o.amount)::text AS max ${base} GROUP BY o.basis ORDER BY o.basis`,
@@ -111,7 +289,9 @@ export class KnowledgeRetrievalService {
   /* -------------------------- entity resolution (code / alias) ---------- */
 
   async resolve(ws: string, query: string, projection: Projection, kinds: string[] = ['product_variant', 'service_offering', 'product_family', 'offer']) {
-    const norm = normalizeText(query);
+    const cleanCode = normalizeIdentifierCode(query);
+    const norm = normalizeText(cleanCode);
+    const compactCode = cleanCode.toLowerCase().replace(/[\s\-_/]+/g, '');
     return this.run(ws, async (tx) => {
       const kindList = sql.join(kinds.map((k) => sql`${k}`), sql`, `);
       const exact = await q<{ id: string; entity_kind: string; entity_key: string; title: string; via: string }>(
@@ -120,10 +300,16 @@ export class KnowledgeRetrievalService {
             FROM knowledge_entities e
             LEFT JOIN knowledge_aliases a ON a.workspace_id = e.workspace_id AND a.entity_id = e.id
             WHERE e.workspace_id = ${ws} AND e.entity_kind IN (${kindList}) AND ${liveEntity('e', projection)}
-              AND (lower(e.entity_key) = ${query.trim().toLowerCase()} OR a.alias_norm = ${norm})
+              AND (
+                lower(e.entity_key) = ${cleanCode.toLowerCase()}
+                OR lower(e.title) = ${cleanCode.toLowerCase()}
+                OR a.alias_norm = ${norm}
+                OR (length(${compactCode}) >= 4 AND regexp_replace(lower(e.entity_key), '[\\s\\-_/]+', '', 'g') = ${compactCode})
+              )
             LIMIT 20`,
       );
       if (exact.length) return exact;
+      if (norm.length < 3) return [];
       return q<{ id: string; entity_kind: string; entity_key: string; title: string; via: string; score: number }>(
         tx,
         sql`SELECT e.id, e.entity_kind, e.entity_key, e.title, 'similar' AS via, max(similarity(a.alias_norm, ${norm}))::float AS score
@@ -137,44 +323,92 @@ export class KnowledgeRetrievalService {
     });
   }
 
-  /* ------------- RFQ with 1,000+ lines: set-based, no per-item embeddings -- */
+  /* ------------- RFQ with 1,000+ lines: set-based, batched (NO 500 cap!) -- */
 
   /**
-   * Resolves many RFQ lines at once. Three set-based queries regardless of the
-   * line count: exact code/alias match, trigram match for what is left (capped),
-   * then current price and stock for every matched item. Everything is filtered
-   * by workspace first; the buyer projection never sees internal-only data.
+   * Resolves arbitrarily many RFQ lines:
+   *  1. Bulk exact join on entity_key (case-insensitive & Unicode-hyphen normalized) and alias_norm.
+   *  2. Short-code (<3 char) exact key route (never silently dropped).
+   *  3. ALL remaining unmatched rows (>=3 chars) processed in 500-row batches (500 + 500 + 200...).
+   *  4. Typed commercial observations (prices + sellable/physical stock) fetched with evidence IDs.
+   *     Physical-only stock never claims sellable sufficiency.
    */
   async bulkLookup(ws: string, input: { items: Array<{ ref?: string; query: string; quantity?: string }>; projection: Projection }) {
     const projection = input.projection;
     const kinds = sql`'product_variant', 'service_offering', 'offer'`;
-    const req = input.items.map((it, i) => ({ i, code: it.query.trim(), norm: normalizeText(it.query).slice(0, 300), qty: it.quantity ?? null }));
+    const req = input.items.map((it, i) => {
+      const code = normalizeIdentifierCode(it.query);
+      return {
+        i,
+        code,
+        codeLower: code.toLowerCase(),
+        compact: code.toLowerCase().replace(/[\s\-_/]+/g, ''),
+        norm: normalizeText(code).slice(0, 300),
+        qty: it.quantity ?? null,
+      };
+    });
+
     return this.run(ws, async (tx) => {
-      const reqJson = JSON.stringify(req.map(({ i, code, norm }) => ({ i, code, norm })));
-      const exact = await q<{ i: number; id: string; entity_key: string; title: string; entity_kind: string }>(
-        tx,
-        sql`WITH r AS (SELECT * FROM jsonb_to_recordset(${reqJson}::jsonb) AS x(i int, code text, norm text)),
-            hits AS (
-              SELECT r.i, e.id FROM r JOIN knowledge_entities e ON e.workspace_id = ${ws} AND e.entity_key = r.code AND e.entity_kind IN (${kinds})
-              UNION
-              SELECT r.i, a.entity_id FROM r JOIN knowledge_aliases a ON a.workspace_id = ${ws} AND a.alias_norm = r.norm
-            )
-            SELECT h.i, e.id, e.entity_key, e.title, e.entity_kind FROM hits h
-            JOIN knowledge_entities e ON e.workspace_id = ${ws} AND e.id = h.id
-            WHERE e.entity_kind IN (${kinds}) AND ${liveEntity('e', projection)}
-            ORDER BY h.i, e.entity_key`,
-      );
       const byItem = new Map<number, Array<{ id: string; entity_key: string; title: string; score: number; via: 'exact' | 'similar' }>>();
-      for (const h of exact) {
-        const list = byItem.get(h.i) ?? [];
-        if (list.length < 5) list.push({ id: h.id, entity_key: h.entity_key, title: h.title, score: 1, via: 'exact' });
-        byItem.set(h.i, list);
+
+      // 1) Bulk exact join in bounded JSONB chunks so 5,000+ line RFQs stay fast
+      for (const batch of slices(req, 1000)) {
+        const reqJson = JSON.stringify(batch.map(({ i, codeLower, compact, norm }) => ({ i, code_lower: codeLower, compact, norm })));
+        const exact = await q<{ i: number; id: string; entity_key: string; title: string; entity_kind: string }>(
+          tx,
+          sql`WITH r AS (SELECT * FROM jsonb_to_recordset(${reqJson}::jsonb) AS x(i int, code_lower text, compact text, norm text)),
+              hits AS (
+                SELECT r.i, e.id FROM r
+                JOIN knowledge_entities e ON e.workspace_id = ${ws}
+                  AND (lower(e.entity_key) = r.code_lower OR (length(r.compact) >= 4 AND regexp_replace(lower(e.entity_key), '[\\s\\-_/]+', '', 'g') = r.compact))
+                  AND e.entity_kind IN (${kinds})
+                UNION
+                SELECT r.i, a.entity_id FROM r
+                JOIN knowledge_aliases a ON a.workspace_id = ${ws} AND a.alias_norm = r.norm
+              )
+              SELECT h.i, e.id, e.entity_key, e.title, e.entity_kind FROM hits h
+              JOIN knowledge_entities e ON e.workspace_id = ${ws} AND e.id = h.id
+              WHERE e.entity_kind IN (${kinds}) AND ${liveEntity('e', projection)}
+              ORDER BY h.i, e.entity_key`,
+        );
+        for (const h of exact) {
+          const list = byItem.get(h.i) ?? [];
+          if (list.length < 5 && !list.some((x) => x.id === h.id)) {
+            list.push({ id: h.id, entity_key: h.entity_key, title: h.title, score: 1, via: 'exact' });
+          }
+          byItem.set(h.i, list);
+        }
       }
-      const left = req.filter((r) => !byItem.has(r.i) && r.norm.length >= 3).slice(0, BULK_FUZZY_CAP);
-      if (left.length) {
+
+      // 2) Short-code route (< 3 chars): exact prefix/title token match so short SKU codes are never skipped
+      const shortUnmatched = req.filter((r) => !byItem.has(r.i) && r.norm.length > 0 && r.norm.length < 3);
+      if (shortUnmatched.length) {
+        const shortHits = await q<{ i: number; id: string; entity_key: string; title: string }>(
+          tx,
+          sql`WITH r AS (SELECT * FROM jsonb_to_recordset(${JSON.stringify(shortUnmatched.map(({ i, codeLower }) => ({ i, code_lower: codeLower })))}::jsonb) AS x(i int, code_lower text))
+              SELECT r.i, e.id, e.entity_key, e.title
+              FROM r
+              JOIN knowledge_entities e ON e.workspace_id = ${ws} AND e.entity_kind IN (${kinds}) AND ${liveEntity('e', projection)}
+                AND (lower(e.entity_key) = r.code_lower OR lower(e.title) = r.code_lower)
+              ORDER BY r.i, e.entity_key`,
+        );
+        for (const h of shortHits) {
+          const list = byItem.get(h.i) ?? [];
+          if (list.length < 5 && !list.some((x) => x.id === h.id)) {
+            list.push({ id: h.id, entity_key: h.entity_key, title: h.title, score: 1, via: 'exact' });
+          }
+          byItem.set(h.i, list);
+        }
+      }
+
+      // 3) Batched trigram lookup across ALL remaining unmatched items (NO first-500 truncation!)
+      const leftAll = req.filter((r) => !byItem.has(r.i) && r.norm.length >= 3);
+      let fuzzyBatches = 0;
+      for (const batch of slices(leftAll, BULK_FUZZY_BATCH)) {
+        fuzzyBatches += 1;
         const fuzzy = await q<{ i: number; id: string; entity_key: string; title: string; score: number }>(
           tx,
-          sql`WITH r AS (SELECT * FROM jsonb_to_recordset(${JSON.stringify(left.map(({ i, norm }) => ({ i, norm })))}::jsonb) AS x(i int, norm text))
+          sql`WITH r AS (SELECT * FROM jsonb_to_recordset(${JSON.stringify(batch.map(({ i, norm }) => ({ i, norm })))}::jsonb) AS x(i int, norm text))
               SELECT r.i, m.id, m.entity_key, m.title, m.score FROM r
               CROSS JOIN LATERAL (
                 SELECT e.id, e.entity_key, e.title, max(similarity(a.alias_norm, r.norm))::float AS score
@@ -186,7 +420,9 @@ export class KnowledgeRetrievalService {
         );
         for (const h of fuzzy) {
           const list = byItem.get(h.i) ?? [];
-          list.push({ id: h.id, entity_key: h.entity_key, title: h.title, score: h.score, via: 'similar' });
+          if (!list.some((x) => x.id === h.id)) {
+            list.push({ id: h.id, entity_key: h.entity_key, title: h.title, score: h.score, via: 'similar' });
+          }
           byItem.set(h.i, list);
         }
       }
@@ -195,21 +431,43 @@ export class KnowledgeRetrievalService {
       for (const [i, list] of byItem) {
         const exactOnes = list.filter((c) => c.via === 'exact');
         if (exactOnes.length === 1) chosen.set(i, exactOnes[0]);
-        else if (!exactOnes.length && list[0].score >= 0.6 && (list.length === 1 || list[0].score - list[1].score >= 0.1)) chosen.set(i, list[0]);
+        else if (!exactOnes.length && list[0].score >= 0.6 && (list.length === 1 || list[0].score - list[1].score >= 0.1)) {
+          chosen.set(i, list[0]);
+        }
       }
+
       const ids = [...new Set([...chosen.values()].map((c) => c.id))];
-      const obs = ids.length
-        ? await q<{ entity_id: string; observation_kind: string; value_state: string; amount: string | null; currency: string | null; basis: string | null; scope: string | null; quantity: string | null; unit: string | null; min_quantity: string | null; valid_to: string | null; observed_at: string }>(
-            tx,
-            sql`SELECT DISTINCT ON (o.entity_id, o.observation_kind, coalesce(o.price_list_scope, ''))
-                  o.entity_id, o.observation_kind, o.value_state, o.amount::text, o.currency, o.basis, o.price_list_scope AS scope,
-                  o.quantity::text, o.unit, o.min_quantity::text, o.valid_to, o.observed_at
-                FROM knowledge_commercial_observations o
-                WHERE o.workspace_id = ${ws} AND o.entity_id = ANY(${uuidArray(ids)}) AND o.is_current
-                  AND o.observation_kind IN ('price', 'stock_sellable', 'stock_physical') AND ${obsVisible('o', projection)}
-                ORDER BY o.entity_id, o.observation_kind, coalesce(o.price_list_scope, ''), o.observed_at DESC`,
-          )
-        : [];
+      const obs: Array<{
+        entity_id: string;
+        observation_kind: string;
+        value_state: string;
+        amount: string | null;
+        currency: string | null;
+        basis: string | null;
+        scope: string | null;
+        quantity: string | null;
+        unit: string | null;
+        min_quantity: string | null;
+        reservations_deducted: boolean | null;
+        valid_to: string | null;
+        observed_at: string;
+        evidence_id: string;
+      }> = [];
+
+      for (const idBatch of slices(ids, 1000)) {
+        const rows = await q<(typeof obs)[number]>(
+          tx,
+          sql`SELECT DISTINCT ON (o.entity_id, o.observation_kind, coalesce(o.price_list_scope, ''), coalesce(o.min_quantity, 0))
+                o.entity_id, o.observation_kind, o.value_state, o.amount::text, o.currency, o.basis, o.price_list_scope AS scope,
+                o.quantity::text, o.unit, o.min_quantity::text, o.reservations_deducted, o.valid_to, o.observed_at, o.evidence_id
+              FROM knowledge_commercial_observations o
+              WHERE o.workspace_id = ${ws} AND o.entity_id = ANY(${uuidArray(idBatch)}) AND o.is_current
+                AND o.observation_kind IN ('price', 'stock_sellable', 'stock_physical') AND ${obsVisible('o', projection)}
+              ORDER BY o.entity_id, o.observation_kind, coalesce(o.price_list_scope, ''), coalesce(o.min_quantity, 0), o.observed_at DESC`,
+        );
+        obs.push(...rows);
+      }
+
       const obsBy = new Map<string, typeof obs>();
       for (const o of obs) obsBy.set(o.entity_id, [...(obsBy.get(o.entity_id) ?? []), o]);
 
@@ -218,17 +476,65 @@ export class KnowledgeRetrievalService {
         const item = input.items[r.i];
         const hit = chosen.get(r.i);
         if (!hit) {
-          const candidates = (byItem.get(r.i) ?? []).map((c) => ({ entityId: c.id, code: c.entity_key, title: c.title, score: Number(c.score.toFixed(3)) }));
-          return { ref: item.ref ?? null, query: item.query, status: candidates.length ? ('ambiguous' as const) : ('not_found' as const), candidates };
+          const candidates = (byItem.get(r.i) ?? []).map((c) => ({
+            entityId: c.id,
+            code: c.entity_key,
+            title: c.title,
+            score: Number(c.score.toFixed(3)),
+          }));
+          return {
+            ref: item.ref ?? null,
+            query: item.query,
+            status: candidates.length ? ('ambiguous' as const) : ('not_found' as const),
+            candidates,
+          };
         }
         matched += 1;
         const o = obsBy.get(hit.id) ?? [];
         const prices = o
           .filter((x) => x.observation_kind === 'price')
-          .map((x) => ({ scope: x.scope, state: x.value_state, amount: x.amount, currency: x.currency, basis: x.basis, minQuantity: x.min_quantity, validTo: x.valid_to, observedAt: x.observed_at }));
+          .map((x) => ({
+            scope: x.scope,
+            state: x.value_state,
+            amount: x.amount,
+            currency: x.currency,
+            basis: x.basis,
+            minQuantity: x.min_quantity,
+            validTo: x.valid_to,
+            observedAt: x.observed_at,
+            evidenceId: x.evidence_id,
+          }));
         const stockRow = o.find((x) => x.observation_kind === 'stock_sellable') ?? o.find((x) => x.observation_kind === 'stock_physical');
-        const stock = stockRow ? { kind: stockRow.observation_kind, state: stockRow.value_state, quantity: stockRow.quantity, unit: stockRow.unit, observedAt: stockRow.observed_at } : null;
-        const enough = r.qty && stock?.quantity != null ? Number(stock.quantity) >= Number(r.qty) : null;
+        const stock = stockRow
+          ? {
+              kind: stockRow.observation_kind,
+              state: stockRow.value_state,
+              quantity: stockRow.value_state === 'zero' ? '0' : stockRow.quantity,
+              unit: stockRow.unit,
+              reservationsDeducted: stockRow.reservations_deducted,
+              observedAt: stockRow.observed_at,
+              evidenceId: stockRow.evidence_id,
+            }
+          : null;
+
+        let stockCovers: boolean | null = null;
+        let stockStatus: 'sufficient' | 'insufficient' | 'on_hand_only' | 'unknown' = 'unknown';
+        if (r.qty && stock && stock.quantity !== null && stock.state !== 'unknown') {
+          const have = new Decimal(stock.quantity);
+          const need = new Decimal(r.qty);
+          const isSellable = stock.kind === 'stock_sellable' || stock.reservationsDeducted === true;
+          if (have.lessThan(need)) {
+            stockCovers = false;
+            stockStatus = 'insufficient';
+          } else if (isSellable) {
+            stockCovers = true;
+            stockStatus = 'sufficient';
+          } else {
+            // Physical-only stock cannot prove sellable availability
+            stockCovers = null;
+            stockStatus = 'on_hand_only';
+          }
+        }
         return {
           ref: item.ref ?? null,
           query: item.query,
@@ -238,22 +544,29 @@ export class KnowledgeRetrievalService {
           prices,
           stock,
           requestedQuantity: r.qty,
-          stockCovers: enough,
+          stockCovers,
+          stockStatus,
         };
       });
-      return { total: req.length, matched, unmatched: req.length - matched, results };
+      return { total: req.length, matched, unmatched: req.length - matched, fuzzyBatches, results };
     });
   }
 
   /* ---------------------------------------- “XYZ ka price kya hai?” ------ */
 
-  async priceOf(ws: string, query: string, projection: Projection) {
-    const candidates = await this.resolve(ws, priceSubject(query) || query, projection);
+  async priceOf(
+    ws: string,
+    query: string,
+    projection: Projection,
+    options?: { quantity?: string; asOf?: string; buyerScope?: string },
+  ) {
+    const subject = priceSubject(query) || query;
+    const candidates = await this.resolve(ws, subject, projection);
     if (!candidates.length) return { status: 'not_found' as const, query };
     const variants = candidates.filter((c) => c.entity_kind !== 'product_family');
     const families = candidates.filter((c) => c.entity_kind === 'product_family');
     const exact = candidates.filter((c) => c.via === 'exact');
-    // A family name or several matches is not one price.
+
     if (families.length && !variants.length) {
       const children = await this.run(ws, (tx) =>
         q<{ id: string; entity_key: string; title: string }>(
@@ -262,29 +575,141 @@ export class KnowledgeRetrievalService {
               AND ${liveEntity('v', projection)} ORDER BY v.entity_key, v.id LIMIT 10`,
         ),
       );
-      return { status: 'ambiguous' as const, reason: 'This name is a product family; choose a variant.', candidates: children.map((c) => ({ entityId: c.id, code: c.entity_key, title: c.title })) };
+      return {
+        status: 'ambiguous' as const,
+        reason: 'This name is a product family; choose a variant.',
+        candidates: children.map((c) => ({ entityId: c.id, code: c.entity_key, title: c.title })),
+      };
     }
     if (variants.length !== 1 || (exact.length === 0 && variants.length === 1 && (candidates[0] as { score?: number }).score! < 0.6)) {
-      return { status: 'ambiguous' as const, reason: variants.length > 1 ? 'Several items match.' : 'Only a similar name matched; confirm the item.', candidates: variants.map((c) => ({ entityId: c.id, code: c.entity_key, title: c.title })) };
+      return {
+        status: 'ambiguous' as const,
+        reason: variants.length > 1 ? 'Several items match.' : 'Only a similar name matched; confirm the item.',
+        candidates: variants.map((c) => ({ entityId: c.id, code: c.entity_key, title: c.title })),
+      };
     }
+
     const entity = variants[0];
-    const price = await this.run(ws, (tx) =>
-      one<{ value_state: string; amount: string | null; currency: string | null; basis: string | null; price_list_scope: string | null; min_quantity: string | null; valid_to: string | null; observed_at: string; evidence_id: string }>(
+    const asOfMs = options?.asOf ? new Date(options.asOf).getTime() : Date.now();
+    const requestedQty = options?.quantity ? new Decimal(options.quantity) : null;
+
+    const rows = await this.run(ws, (tx) =>
+      q<{
+        value_state: string;
+        amount: string | null;
+        currency: string | null;
+        basis: string | null;
+        price_list_scope: string | null;
+        min_quantity: string | null;
+        valid_from: string | null;
+        valid_to: string | null;
+        observed_at: string;
+        evidence_id: string;
+      }>(
         tx,
-        sql`SELECT value_state, amount::text, currency, basis, price_list_scope, min_quantity::text, valid_to, observed_at, evidence_id
+        sql`SELECT value_state, amount::text, currency, basis, price_list_scope, min_quantity::text, valid_from, valid_to, observed_at, evidence_id
             FROM knowledge_commercial_observations o
             WHERE o.workspace_id = ${ws} AND o.entity_id = ${entity.id} AND o.observation_kind = 'price' AND o.is_current AND ${obsVisible('o', projection)}
-            ORDER BY o.observed_at DESC LIMIT 1`,
+            ORDER BY o.observed_at DESC`,
       ),
     );
-    if (!price || price.value_state === 'unknown') return { status: 'unknown' as const, entity: { entityId: entity.id, code: entity.entity_key, title: entity.title } };
-    const expired = price.valid_to && new Date(price.valid_to).getTime() < Date.now();
-    const old = Date.now() - new Date(price.observed_at).getTime() > STALE_PRICE_DAYS * 86_400_000;
+
+    const valued = rows.filter((r) => r.value_state === 'value' || r.value_state === 'zero');
+    if (!valued.length) {
+      return {
+        status: 'unknown' as const,
+        entity: { entityId: entity.id, code: entity.entity_key, title: entity.title },
+      };
+    }
+
+    const isValidNow = (r: (typeof valued)[number]) =>
+      (!r.valid_from || new Date(r.valid_from).getTime() <= asOfMs) &&
+      (!r.valid_to || new Date(r.valid_to).getTime() >= asOfMs);
+
+    const activeRows = valued.filter(isValidNow);
+    const pool = activeRows.length ? activeRows : valued;
+
+    // Buyer / price-list scope selection
+    let scoped = pool;
+    if (options?.buyerScope) {
+      const scopeMatch = pool.filter((r) => (r.price_list_scope ?? '').toLowerCase() === options.buyerScope!.toLowerCase());
+      if (scopeMatch.length) scoped = scopeMatch;
+    } else {
+      const defaultScoped = pool.filter((r) => !r.price_list_scope || /^(default|standard|public|list|mrp|retail)$/i.test(r.price_list_scope));
+      if (defaultScoped.length) scoped = defaultScoped;
+    }
+
+    // Quantity tier selection (highest eligible min_quantity <= requestedQty)
+    let tierPool = scoped;
+    if (requestedQty && requestedQty.isFinite()) {
+      const eligible = scoped.filter((r) => !r.min_quantity || new Decimal(r.min_quantity).lessThanOrEqualTo(requestedQty));
+      if (eligible.length) {
+        const bestMin = eligible.reduce((max, r) => {
+          const m = r.min_quantity ? new Decimal(r.min_quantity) : new Decimal(0);
+          return m.greaterThan(max) ? m : max;
+        }, new Decimal(0));
+        tierPool = eligible.filter((r) => (r.min_quantity ? new Decimal(r.min_quantity) : new Decimal(0)).equals(bestMin));
+      }
+    }
+
+    // Detect conflicting equally-applicable active prices (different amount/currency/basis at same scope & tier)
+    const distinctSignatures = new Map<string, (typeof tierPool)[number]>();
+    for (const r of tierPool) {
+      const amt = r.value_state === 'zero' ? '0' : r.amount ? new Decimal(r.amount).toString() : '';
+      const sig = `${amt}|${r.currency ?? ''}|${r.basis ?? ''}|${r.price_list_scope ?? ''}`;
+      if (!distinctSignatures.has(sig)) distinctSignatures.set(sig, r);
+    }
+    const uniqueCandidates = [...distinctSignatures.values()];
+    if (uniqueCandidates.length > 1) {
+      const scopes = new Set(uniqueCandidates.map((c) => c.price_list_scope ?? 'default'));
+      // If multiple rows disagree within the same scope/tier (or ambiguous distinct price lists), report conflict!
+      if (scopes.size === 1 || !options?.buyerScope) {
+        return {
+          status: 'conflicting' as const,
+          reason:
+            scopes.size > 1
+              ? 'Multiple price lists apply to this item; specify the buyer price tier or contract.'
+              : 'Conflicting current prices exist in published sources; hold for reviewer confirmation.',
+          entity: { entityId: entity.id, code: entity.entity_key, title: entity.title },
+          conflicts: uniqueCandidates.map((c) => ({
+            amount: c.value_state === 'zero' ? '0' : c.amount,
+            currency: c.currency,
+            basis: c.basis,
+            scope: c.price_list_scope,
+            minQuantity: c.min_quantity,
+            validTo: c.valid_to,
+            observedAt: c.observed_at,
+            evidenceId: c.evidence_id,
+          })),
+        };
+      }
+    }
+
+    const price = tierPool[0];
+    const expired = Boolean(price.valid_to && new Date(price.valid_to).getTime() < asOfMs);
+    const old = asOfMs - new Date(price.observed_at).getTime() > STALE_PRICE_DAYS * 86_400_000;
+    const effectiveAmount = price.value_state === 'zero' ? '0' : price.amount;
+    const lineTotal =
+      requestedQty && effectiveAmount !== null && !expired
+        ? new Decimal(effectiveAmount).times(requestedQty).toString()
+        : null;
+
     return {
       status: expired || old ? ('stale' as const) : ('ok' as const),
       staleReason: expired ? 'Price validity has ended' : old ? `Last reported more than ${STALE_PRICE_DAYS} days ago` : null,
       entity: { entityId: entity.id, code: entity.entity_key, title: entity.title },
-      price: { amount: price.amount, currency: price.currency, basis: price.basis, scope: price.price_list_scope, minQuantity: price.min_quantity, validTo: price.valid_to, observedAt: price.observed_at, evidenceId: price.evidence_id },
+      price: {
+        amount: effectiveAmount,
+        currency: price.currency,
+        basis: price.basis,
+        scope: price.price_list_scope,
+        minQuantity: price.min_quantity,
+        validTo: price.valid_to,
+        observedAt: price.observed_at,
+        evidenceId: price.evidence_id,
+        lineTotal,
+        requestedQuantity: options?.quantity ?? null,
+      },
     };
   }
 
@@ -304,7 +729,6 @@ export class KnowledgeRetrievalService {
         familyId = fam?.id ?? null;
       }
       if (!familyId) return { status: 'not_found' as const, total: 0, items: [], nextCursor: null };
-      // The total is a COUNT over the eligible set, never the length of a top-k list.
       const total = await one<{ n: number }>(
         tx,
         sql`SELECT count(*)::int AS n FROM knowledge_entities v WHERE v.workspace_id = ${ws} AND v.parent_entity_id = ${familyId}
@@ -335,7 +759,12 @@ export class KnowledgeRetrievalService {
     let entityId = input.entityId ?? null;
     if (!entityId && input.query) {
       const c = await this.resolve(ws, input.query, input.projection, ['product_variant', 'service_offering']);
-      if (c.length !== 1) return { status: c.length ? ('ambiguous' as const) : ('not_found' as const), candidates: c.map((x) => ({ entityId: x.id, code: x.entity_key, title: x.title })) };
+      if (c.length !== 1) {
+        return {
+          status: c.length ? ('ambiguous' as const) : ('not_found' as const),
+          candidates: c.map((x) => ({ entityId: x.id, code: x.entity_key, title: x.title })),
+        };
+      }
       entityId = c[0].id;
     }
     return this.run(ws, async (tx) => {
@@ -345,7 +774,16 @@ export class KnowledgeRetrievalService {
       );
       if (!entity) return { status: 'not_found' as const };
       const kinds = entity.entity_kind === 'service_offering' ? ['service_capacity'] : ['stock_sellable', 'stock_physical'];
-      const rows = await q<{ observation_kind: string; value_state: string; quantity: string | null; unit: string | null; location: string | null; reservations_deducted: boolean | null; observed_at: string; evidence_id: string }>(
+      const rows = await q<{
+        observation_kind: string;
+        value_state: string;
+        quantity: string | null;
+        unit: string | null;
+        location: string | null;
+        reservations_deducted: boolean | null;
+        observed_at: string;
+        evidence_id: string;
+      }>(
         tx,
         sql`SELECT observation_kind, value_state, quantity::text, unit, location, reservations_deducted, observed_at, evidence_id
             FROM knowledge_commercial_observations o
@@ -354,139 +792,1131 @@ export class KnowledgeRetrievalService {
             ORDER BY (o.observation_kind = 'stock_sellable') DESC, o.observed_at DESC`,
       );
       const best = rows.find((r) => r.value_state !== 'unknown');
-      if (!best) return { status: 'unknown' as const, entity: { entityId: entity.id, code: entity.entity_key, title: entity.title }, reason: 'No quantity was reported for this item.' };
-      const qty = best.value_state === 'zero' ? 0 : Number(best.quantity);
-      const enough = qty >= Number(input.quantity);
+      if (!best) {
+        return {
+          status: 'unknown' as const,
+          entity: { entityId: entity.id, code: entity.entity_key, title: entity.title },
+          reason: 'No quantity was reported for this item.',
+        };
+      }
+      const qty = best.value_state === 'zero' ? new Decimal(0) : new Decimal(best.quantity ?? '0');
+      const requested = new Decimal(input.quantity);
+      const isPhysicalOnly = best.observation_kind === 'stock_physical' && best.reservations_deducted !== true;
+
+      let status: 'sufficient' | 'insufficient' | 'on_hand_only';
+      if (qty.lessThan(requested)) {
+        status = 'insufficient';
+      } else if (isPhysicalOnly) {
+        // Physical-only stock supports an on-hand statement, NEVER verified sellable sufficiency.
+        status = 'on_hand_only';
+      } else {
+        status = 'sufficient';
+      }
+
       return {
-        status: enough ? ('sufficient' as const) : ('insufficient' as const),
+        status,
         entity: { entityId: entity.id, code: entity.entity_key, title: entity.title },
         requested: input.quantity,
         quantity: best.value_state === 'zero' ? '0' : best.quantity,
         unit: best.unit,
         location: best.location,
-        basis: best.observation_kind === 'stock_sellable' ? 'sellable (reservations deducted)' : best.observation_kind === 'stock_physical' ? 'physical on hand (reservations NOT deducted)' : 'service capacity',
+        basis:
+          best.observation_kind === 'stock_sellable'
+            ? 'sellable (reservations deducted)'
+            : best.observation_kind === 'stock_physical'
+              ? 'physical on hand (reservations NOT deducted)'
+              : 'service capacity',
         observedAt: best.observed_at,
         evidenceId: best.evidence_id,
-        caveat: best.observation_kind === 'stock_physical' ? 'Physical stock may include reserved units.' : null,
+        caveat: isPhysicalOnly
+          ? 'Physical on-hand stock only; reserved units are not deducted, so sellable availability is unverified.'
+          : null,
       };
     });
   }
 
-  /* ------- “Naam nahi pata, 5 ghante non-stop udne wala chahiye.” ------- */
+  /* -------------- Generalized typed measure evaluation ------------------ */
+
+  async loadMeasureDefinition(ws: string, measureKey: string): Promise<MeasureDefinitionSpec | null> {
+    const custom = await this.run(ws, (tx) =>
+      one<{
+        measure_key: string;
+        label: string;
+        subject_role: string;
+        dimension: string;
+        canonical_unit: string;
+        allowed_operators: string[];
+        unit_conversions: Record<string, number> | null;
+        qualifier_policy: string;
+        field_aliases: string[];
+        excluded_field_aliases: string[];
+      }>(
+        tx,
+        sql`SELECT measure_key, label, subject_role, dimension, canonical_unit, allowed_operators, unit_conversions,
+                   qualifier_policy, field_aliases, excluded_field_aliases
+            FROM measure_definitions
+            WHERE workspace_id = ${ws} AND measure_key = ${measureKey}`,
+      ),
+    );
+    if (custom) return fromWorkspaceMeasureRow(custom);
+    return BUILTIN_MEASURES[measureKey] ?? null;
+  }
+
+  async evaluateMeasure(
+    ws: string,
+    input: {
+      predicate: MeasurePredicate;
+      projection: Projection;
+      entityIds?: string[];
+    },
+  ): Promise<{
+    status: 'ok' | 'unknown_measure';
+    measure: MeasureDefinitionSpec | null;
+    verified: MeasureEvaluationResult[];
+    considered: MeasureEvaluationResult[];
+  }> {
+    const definition = await this.loadMeasureDefinition(ws, input.predicate.measureKey);
+    if (!definition) return { status: 'unknown_measure', measure: null, verified: [], considered: [] };
+
+    const compatibleUnits = Object.keys(definition.unitConversions);
+    return this.run(ws, async (tx) => {
+      const rows = await q<{
+        entity_id: string;
+        entity_key: string;
+        title: string;
+        field_key: string;
+        value_state: string;
+        value_numeric: string | null;
+        range_min: string | null;
+        range_max: string | null;
+        min_inclusive: boolean | null;
+        max_inclusive: boolean | null;
+        qualifier: string | null;
+        unit: string | null;
+        conditions: Record<string, unknown>;
+        evidence_id: string;
+        raw: string | null;
+        header: string[];
+      }>(
+        tx,
+        sql`SELECT e.id AS entity_id, e.entity_key, e.title, f.field_key, f.value_state,
+                   f.value_numeric::text, f.range_min::text, f.range_max::text, f.min_inclusive, f.max_inclusive,
+                   f.qualifier, f.unit, f.conditions, f.evidence_id, ev.display_value AS raw, ev.header_path AS header
+            FROM knowledge_facts f
+            JOIN knowledge_entities e ON e.workspace_id = f.workspace_id AND e.id = f.entity_id
+            JOIN knowledge_evidence ev ON ev.workspace_id = f.workspace_id AND ev.id = f.evidence_id
+            WHERE f.workspace_id = ${ws} AND f.is_current AND f.value_state IN ('value','zero')
+              AND ${liveEntity('e', input.projection)}
+              ${input.projection === 'buyer' ? sql`AND f.visibility <> 'internal_only'` : sql``}
+              ${input.entityIds?.length ? sql`AND e.id = ANY(${uuidArray(input.entityIds)})` : sql``}
+              ${compatibleUnits.length ? sql`AND (f.unit IS NULL OR lower(replace(f.unit, ' ', '')) = ANY(${textArray(compatibleUnits)}))` : sql``}
+            ORDER BY e.entity_key, f.field_key`,
+      );
+
+      const considered: MeasureEvaluationResult[] = [];
+      for (const r of rows) {
+        const matchesAny =
+          definition.fieldAliases.some((re) => re.test(r.field_key) || re.test((r.header ?? []).join(' '))) ||
+          definition.excludedFieldAliases.some((re) => re.test(r.field_key) || re.test((r.header ?? []).join(' ')));
+        if (!matchesAny) continue;
+
+        const evaluated = evaluateMeasureFact(
+          {
+            entityId: r.entity_id,
+            code: r.entity_key,
+            title: r.title,
+            fieldKey: r.field_key,
+            valueState: r.value_state,
+            valueNumeric: r.value_numeric,
+            rangeMin: r.range_min,
+            rangeMax: r.range_max,
+            minInclusive: r.min_inclusive,
+            maxInclusive: r.max_inclusive,
+            qualifier: r.qualifier,
+            unit: r.unit,
+            conditions: r.conditions ?? {},
+            evidenceId: r.evidence_id,
+            raw: r.raw,
+            header: r.header ?? [],
+          },
+          input.predicate,
+          definition,
+        );
+        considered.push(evaluated);
+      }
+
+      return {
+        status: 'ok' as const,
+        measure: definition,
+        verified: considered.filter((c) => c.verdict === 'verified'),
+        considered,
+      };
+    });
+  }
 
   /**
-   * Typed capability check: only continuous airborne duration with an
-   * exact or minimum qualifier, at or above the threshold, VERIFIES a match.
-   * Everything else is returned with the reason it does not.
+   * Backward-compatible wrapper delegating to the generalized measure engine.
    */
   async continuousAirborne(ws: string, input: { minMinutes?: number; query?: string; projection: Projection }) {
     const minMinutes = input.minMinutes ?? Number(parseDuration(input.query ?? '').numeric ?? NaN);
     if (!Number.isFinite(minMinutes)) return { status: 'invalid_query' as const, items: [] };
-    return this.run(ws, async (tx) => {
-      const rows = await q<{ entity_id: string; entity_key: string; title: string; field_key: string; value_state: string; value_numeric: string | null; range_min: string | null; range_max: string | null; qualifier: string | null; conditions: Record<string, unknown>; evidence_id: string; raw: string | null; header: string[] }>(
-        tx,
-        sql`SELECT e.id AS entity_id, e.entity_key, e.title, f.field_key, f.value_state, f.value_numeric::text, f.range_min::text, f.range_max::text,
-                   f.qualifier, f.conditions, f.evidence_id, ev.display_value AS raw, ev.header_path AS header
-            FROM knowledge_facts f
-            JOIN knowledge_entities e ON e.workspace_id = f.workspace_id AND e.id = f.entity_id
-            JOIN knowledge_evidence ev ON ev.workspace_id = f.workspace_id AND ev.id = f.evidence_id
-            WHERE f.workspace_id = ${ws} AND f.is_current AND f.unit = 'min' AND f.value_state = 'value' AND ${liveEntity('e', input.projection)}
-              ${input.projection === 'buyer' ? sql`AND f.visibility <> 'internal_only'` : sql``}
-            ORDER BY e.entity_key, f.field_key`,
-      );
-      const items = rows
-        .filter((r) => AIRBORNE_KEY.test(r.field_key) || OTHER_MEASURE_KEY.test(r.field_key))
-        .map((r) => {
-          const label = `${r.field_key} ${(r.header ?? []).join(' ')} ${r.raw ?? ''} ${JSON.stringify(r.conditions ?? {})}`;
-          const minutes = Number(r.value_numeric ?? r.range_min ?? 0);
-          let verdict: 'verified' | 'below_threshold' | 'upper_bound_only' | 'typical_only' | 'not_continuous' | 'different_measure';
-          if (OTHER_MEASURE_KEY.test(r.field_key) || !AIRBORNE_KEY.test(r.field_key)) verdict = 'different_measure';
-          else if (NOT_CONTINUOUS.test(label)) verdict = 'not_continuous';
-          else if (r.qualifier === 'up_to') verdict = 'upper_bound_only';
-          else if (r.qualifier === 'typical' || r.qualifier === 'approx') verdict = 'typical_only';
-          else if (r.qualifier === 'range') verdict = Number(r.range_min) >= minMinutes ? 'verified' : 'below_threshold';
-          else verdict = minutes >= minMinutes ? 'verified' : 'below_threshold';
-          return { entityId: r.entity_id, code: r.entity_key, title: r.title, fieldKey: r.field_key, minutes, qualifier: r.qualifier, rawValue: r.raw, verdict, evidenceId: r.evidence_id };
-        });
-      return { status: 'ok' as const, minMinutes, verified: items.filter((i) => i.verdict === 'verified'), considered: items };
+    const evaluated = await this.evaluateMeasure(ws, {
+      predicate: {
+        measureKey: 'continuous_airborne_duration',
+        operator: '>=',
+        value: minMinutes,
+        unit: 'min',
+        requiresContinuous: true,
+      },
+      projection: input.projection,
     });
+    const toLegacy = (c: MeasureEvaluationResult) => ({
+      entityId: c.entityId,
+      code: c.code,
+      title: c.title,
+      fieldKey: c.fieldKey,
+      minutes: Number(c.canonicalValue ?? c.canonicalRangeMin ?? 0),
+      qualifier: c.qualifier,
+      rawValue: c.rawValue,
+      verdict: c.verdict,
+      evidenceId: c.evidenceId,
+    });
+    const considered = evaluated.considered.map(toLegacy);
+    return {
+      status: 'ok' as const,
+      minMinutes,
+      verified: considered.filter((i) => i.verdict === 'verified'),
+      considered,
+    };
   }
 
-  /* ------------------------------ similarity + lexical (fusion) --------- */
+  /* -------- Multi-route decoupled retrieval + Entity 1-based RRF -------- */
 
+  private projectionChunkFilter(projection: Projection): SQL {
+    return projection === 'buyer'
+      ? sql`c.projection = 'buyer'`
+      : sql`(c.projection = 'internal' OR (c.projection = 'buyer' AND (c.entity_id IS NULL OR NOT EXISTS (
+              SELECT 1 FROM knowledge_chunks ci
+              WHERE ci.workspace_id = c.workspace_id AND ci.source_id = c.source_id
+                AND ci.generation = c.generation AND ci.entity_id = c.entity_id
+                AND ci.projection = 'internal'
+            ))))`;
+  }
+
+  /**
+   * Independent multi-route discovery engine with:
+   *  - decoupled exact, typed SQL, capability, lexical, semantic, and related routes
+   *  - entity-level weighted 1-based RRF (absent route = 0)
+   *  - active-evidence rehydration (defeats v2 withdrawal lag)
+   *  - bounded single-pass search recovery when coverage is weak
+   */
+  async discover(
+    ws: string,
+    input: {
+      query: string;
+      projection: Projection;
+      k?: number;
+      categoryHint?: string | null;
+      entityKinds?: string[];
+      semanticQueries?: string[];
+      disableSemantic?: boolean;
+      disableCapability?: boolean;
+      allowRecovery?: boolean;
+      routeTimeoutMs?: number;
+      asOf?: string;
+    },
+  ): Promise<DiscoverResult> {
+    return this.cached(
+      ws,
+      input.projection,
+      'discover',
+      {
+        q: input.query,
+        k: input.k ?? MAX_DIVERSE_CANDIDATES,
+        cat: input.categoryHint ?? null,
+        kinds: input.entityKinds ?? null,
+        sq: input.semanticQueries ?? null,
+        ds: Boolean(input.disableSemantic),
+        dc: Boolean(input.disableCapability),
+        ar: input.allowRecovery !== false,
+      },
+      () => this.executeDiscover(ws, input),
+    );
+  }
+
+  private async executeDiscover(
+    ws: string,
+    input: {
+      query: string;
+      projection: Projection;
+      k?: number;
+      categoryHint?: string | null;
+      entityKinds?: string[];
+      semanticQueries?: string[];
+      disableSemantic?: boolean;
+      disableCapability?: boolean;
+      allowRecovery?: boolean;
+      routeTimeoutMs?: number;
+      asOf?: string;
+    },
+  ): Promise<DiscoverResult> {
+    const k = Math.min(50, Math.max(1, input.k ?? MAX_DIVERSE_CANDIDATES));
+    const model = this.ai.embeddingModel;
+    const timeoutMs = input.routeTimeoutMs ?? 8_000;
+    const variants = queryVariants(input.query);
+    const routes: RouteOutcome[] = [];
+
+    const runPass = async (passVariants: string[], categoryHint: string | null) => {
+      const projectionFilter = this.projectionChunkFilter(input.projection);
+      const kindFilter = input.entityKinds?.length ? sql`AND e.entity_kind = ANY(${textArray(input.entityKinds)})` : sql``;
+      const catFilter = categoryHint ? sql`AND e.category_slug = ${categoryHint}` : sql``;
+
+      // 1) Exact identity route
+      const exactPromise = (async () => {
+        const started = Date.now();
+        try {
+          const clean = normalizeIdentifierCode(input.query);
+          const norm = normalizeText(clean);
+          const tokens = clean.match(/\b[A-Za-z0-9]+(?:[-_/][A-Za-z0-9]+)+\b/g) ?? [];
+          const needles = [...new Set([clean.toLowerCase(), ...tokens.map((t) => t.toLowerCase())])].slice(0, 6);
+          const normNeedles = [...new Set([norm, ...tokens.map((t) => normalizeText(t))])].filter(Boolean).slice(0, 6);
+
+          const rows = await this.run(ws, (tx) =>
+            q<{ entity_id: string; entity_key: string; title: string; evidence_id: string | null }>(
+              tx,
+              sql`SELECT DISTINCT e.id AS entity_id, e.entity_key, e.title, e.evidence_id
+                  FROM knowledge_entities e
+                  LEFT JOIN knowledge_aliases a ON a.workspace_id = e.workspace_id AND a.entity_id = e.id
+                  WHERE e.workspace_id = ${ws} AND ${liveEntity('e', input.projection)} ${kindFilter}
+                    AND (lower(e.entity_key) = ANY(${textArray(needles)}) OR a.alias_norm = ANY(${textArray(normNeedles)}))
+                  ORDER BY e.entity_key
+                  LIMIT 20`,
+            ),
+          );
+          routes.push({ route: 'exact', status: rows.length ? 'ok' : 'empty', hitCount: rows.length, durationMs: Date.now() - started, safeError: null });
+          return rows;
+        } catch (err) {
+          this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Exact route failed');
+          routes.push({ route: 'exact', status: 'error', hitCount: 0, durationMs: Date.now() - started, safeError: 'Exact lookup temporarily unavailable' });
+          return [];
+        }
+      })();
+
+      // 2) Capability discovery route
+      const capabilityPromise = (async () => {
+        const started = Date.now();
+        if (input.disableCapability) {
+          routes.push({ route: 'capability', status: 'skipped', hitCount: 0, durationMs: 0, safeError: null });
+          return { status: 'unmapped' as const, matchedConcepts: [], hits: [] as CapabilityDiscoveryHit[] };
+        }
+        try {
+          const res = await this.capabilities.discoverByNeed(ws, passVariants.join(' '), input.projection, {
+            asOf: input.asOf,
+            limit: MAX_DIVERSE_CANDIDATES,
+          });
+          routes.push({
+            route: 'capability',
+            status: res.hits.length ? 'ok' : 'empty',
+            hitCount: res.hits.length,
+            durationMs: Date.now() - started,
+            safeError: null,
+          });
+          return res;
+        } catch (err) {
+          this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Capability route failed');
+          routes.push({ route: 'capability', status: 'error', hitCount: 0, durationMs: Date.now() - started, safeError: 'Capability discovery unavailable' });
+          return { status: 'unmapped' as const, matchedConcepts: [], hits: [] as CapabilityDiscoveryHit[] };
+        }
+      })();
+
+      // 3) Lexical route (FTS + trigram + transliteration) — strictly independent of embeddings!
+      const lexicalPromise = (async () => {
+        const started = Date.now();
+        try {
+          const CONVERSATIONAL_FILLER = new Set([
+            'i', 'we', 'me', 'my', 'our', 'you', 'your', 'want', 'need', 'looking', 'look', 'for',
+            'show', 'give', 'tell', 'find', 'search', 'get', 'list', 'please', 'pls', 'plz', 'can',
+            'could', 'would', 'do', 'does', 'have', 'has', 'is', 'are', 'a', 'an', 'the', 'some',
+            'any', 'something', 'anything', 'about', 'me', 'us', 'sir', 'bhai', 'hello', 'hi', 'hey',
+            'mujhe', 'hume', 'hum', 'mera', 'meri', 'mere', 'chahiye', 'chaiye', 'batao', 'bataiye',
+            'dikhao', 'dikhaiye', 'kya', 'koi', 'ek', 'hai', 'hain', 'ho', 'ka', 'ki', 'ke', 'ko',
+          ]);
+          const stripFiller = (text: string): string => {
+            const kept = normalizeText(text)
+              .split(/\s+/)
+              .filter((tok) => tok.length >= 2 && !CONVERSATIONAL_FILLER.has(tok));
+            return kept.join(' ').trim();
+          };
+          const safeVariants = [...new Set(
+            passVariants
+              .flatMap((v) => {
+                const stripped = stripFiller(v);
+                return stripped ? [stripped] : [v.trim()];
+              })
+              .filter((v) => v.length > 0),
+          )];
+          if (!safeVariants.length) {
+            routes.push({ route: 'lexical', status: 'empty', hitCount: 0, durationMs: 0, safeError: null });
+            return [];
+          }
+          const tsQuerySimple = sql`(${sql.join(safeVariants.map((v) => sql`plainto_tsquery('simple', ${v})`), sql` || `)})`;
+          const tsQueryEnglish = sql`(${sql.join(safeVariants.map((v) => sql`websearch_to_tsquery('english', ${v})`), sql` || `)})`;
+          const norm = normalizeText(safeVariants[0] || safeVariants[safeVariants.length - 1]);
+          const rows = await this.run(ws, async (tx) => {
+            if (norm.length >= 3) {
+              await tx.execute(sql`SELECT set_config('pg_trgm.word_similarity_threshold', '0.45', true)`);
+            }
+            return q<{
+              chunk_id: string;
+              entity_id: string | null;
+              title: string | null;
+              content: string;
+              evidence_id: string | null;
+              source_id: string;
+              source_version_id: string;
+              active_version_id: string | null;
+              rank: number;
+            }>(
+              tx,
+              sql`SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id,
+                         c.source_id, c.source_version_id, s.active_version_id,
+                         (GREATEST(
+                            ts_rank(to_tsvector('simple', c.content), ${tsQuerySimple}),
+                            ts_rank(to_tsvector('english', c.content), ${tsQueryEnglish})
+                          )
+                          + COALESCE((SELECT max(word_similarity(${norm}, a.alias_norm)) FROM knowledge_aliases a WHERE a.workspace_id = c.workspace_id AND a.entity_id = c.entity_id), 0)
+                          + COALESCE(word_similarity(${norm}, e.title), 0) * 0.65)::float AS rank
+                  FROM knowledge_chunks c
+                  JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
+                  LEFT JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
+                  WHERE c.workspace_id = ${ws} AND c.status = 'active' AND ${projectionFilter}
+                    AND s.deleted_at IS NULL AND c.generation = s.active_generation
+                    AND (c.entity_id IS NULL OR e.status = 'active')
+                    ${kindFilter} ${catFilter}
+                    AND (
+                      to_tsvector('simple', c.content) @@ ${tsQuerySimple}
+                      OR to_tsvector('english', c.content) @@ ${tsQueryEnglish}
+                      OR (length(${norm}) >= 3 AND EXISTS (SELECT 1 FROM knowledge_aliases a WHERE a.workspace_id = c.workspace_id AND a.entity_id = c.entity_id AND ${norm} <% a.alias_norm))
+                      OR (length(${norm}) >= 3 AND e.title IS NOT NULL AND ${norm} <% e.title)
+                    )
+                  ORDER BY rank DESC
+                  LIMIT ${LEXICAL_BUDGET}`,
+            );
+          });
+          routes.push({ route: 'lexical', status: rows.length ? 'ok' : 'empty', hitCount: rows.length, durationMs: Date.now() - started, safeError: null });
+          return rows;
+        } catch (err) {
+          this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Lexical route failed');
+          routes.push({ route: 'lexical', status: 'error', hitCount: 0, durationMs: Date.now() - started, safeError: 'Lexical search temporarily unavailable' });
+          return [];
+        }
+      })();
+
+      // 4) Semantic vector route — batched, bounded, isolated failure!
+      const semanticPromise = (async () => {
+        const started = Date.now();
+        if (input.disableSemantic) {
+          routes.push({ route: 'semantic', status: 'skipped', hitCount: 0, durationMs: 0, safeError: null });
+          return [];
+        }
+        try {
+          const allQueries = [...new Set([...passVariants, ...(input.semanticQueries ?? [])])]
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .slice(0, 4);
+          if (!allQueries.length) {
+            routes.push({ route: 'semantic', status: 'empty', hitCount: 0, durationMs: 0, safeError: null });
+            return [];
+          }
+          const embedded = await this.ai.embedBatch(allQueries, { timeoutMs });
+          if (embedded.model !== model) {
+            throw new Error(`Embedding model mismatch: expected ${model}, got ${embedded.model}`);
+          }
+          const vectors = embedded.vectors.map((v) => `[${v.join(',')}]`);
+          const distance =
+            vectors.length === 1
+              ? sql`(emb.embedding <=> ${vectors[0]}::vector)`
+              : sql`LEAST(${sql.join(vectors.map((v) => sql`(emb.embedding <=> ${v}::vector)`), sql`, `)})`;
+
+          const rows = await this.run(ws, (tx) =>
+            q<{
+              chunk_id: string;
+              entity_id: string | null;
+              title: string | null;
+              content: string;
+              evidence_id: string | null;
+              source_id: string;
+              source_version_id: string;
+              active_version_id: string | null;
+              distance: number;
+            }>(
+              tx,
+              sql`SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id,
+                         c.source_id, c.source_version_id, s.active_version_id, ${distance}::float AS distance
+                  FROM knowledge_chunks c
+                  JOIN knowledge_embeddings emb ON emb.workspace_id = c.workspace_id AND emb.chunk_id = c.id AND emb.model = ${model}
+                  JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
+                  LEFT JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
+                  WHERE c.workspace_id = ${ws} AND c.status = 'active' AND ${projectionFilter}
+                    AND s.deleted_at IS NULL AND c.generation = s.active_generation
+                    AND (c.entity_id IS NULL OR e.status = 'active')
+                    ${kindFilter} ${catFilter}
+                  ORDER BY distance ASC
+                  LIMIT ${SEMANTIC_BUDGET}`,
+            ),
+          );
+          routes.push({ route: 'semantic', status: rows.length ? 'ok' : 'empty', hitCount: rows.length, durationMs: Date.now() - started, safeError: null });
+          return rows;
+        } catch (err) {
+          this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Semantic route degraded (lexical/structured unaffected)');
+          routes.push({
+            route: 'semantic',
+            status: 'error',
+            hitCount: 0,
+            durationMs: Date.now() - started,
+            safeError: 'Semantic search is temporarily unavailable; exact, structured, and keyword search remained active.',
+          });
+          return [];
+        }
+      })();
+
+      const [exactRows, capabilityRes, lexicalRows, semanticRows] = await Promise.all([
+        exactPromise,
+        capabilityPromise,
+        lexicalPromise,
+        semanticPromise,
+      ]);
+
+      return { exactRows, capabilityRes, lexicalRows, semanticRows };
+    };
+
+    // Pass 1
+    let pass = await runPass(variants, input.categoryHint ?? null);
+    let recoveryApplied = false;
+    let recoveryReason: string | null = null;
+
+    // Bounded second-pass recovery: if pass 1 returned weak coverage, try relaxing categoryHint or broadening tokens once.
+    const totalPass1 =
+      pass.exactRows.length + pass.capabilityRes.hits.length + pass.lexicalRows.length + pass.semanticRows.length;
+    if (input.allowRecovery !== false && totalPass1 === 0) {
+      const broadenedTokens = variants
+        .flatMap((v) =>
+          normalizeText(v)
+            .split(/[^a-z0-9\p{Script=Devanagari}]+/u)
+            .filter((t) => t.length >= 3),
+        )
+        .slice(0, 8);
+      if (input.categoryHint || broadenedTokens.length > 1) {
+        recoveryApplied = true;
+        recoveryReason = input.categoryHint
+          ? 'relaxed_inferred_category_and_expanded_terms'
+          : 'expanded_alternate_terms';
+        const extraVariants = [...new Set([...variants, ...broadenedTokens.slice(0, 4)])];
+        pass = await runPass(extraVariants, null);
+      }
+    }
+
+    // Entity-level 1-based weighted RRF fusion:
+    //   score(entity) = sum(weight[group] / (60 + bestRankInGroup))
+    // Duplicate chunks for the same entity collapse to bestRankInGroup (1-based).
+    interface Aggregated {
+      key: string;
+      entityId: string | null;
+      bestRanks: Partial<Record<RetrievalRouteName, number>>;
+      snippets: string[];
+      chunkIds: Set<string>;
+      evidenceIds: Set<string>;
+      indexLag: boolean;
+      capHits: CapabilityDiscoveryHit[];
+    }
+    const agg = new Map<string, Aggregated>();
+    const touch = (key: string, entityId: string | null): Aggregated => {
+      let cur = agg.get(key);
+      if (!cur) {
+        cur = { key, entityId, bestRanks: {}, snippets: [], chunkIds: new Set(), evidenceIds: new Set(), indexLag: false, capHits: [] };
+        agg.set(key, cur);
+      }
+      return cur;
+    };
+    const recordRank = (entry: Aggregated, route: RetrievalRouteName, rankOneBased: number) => {
+      const prev = entry.bestRanks[route];
+      if (prev === undefined || rankOneBased < prev) entry.bestRanks[route] = rankOneBased;
+    };
+
+    // Route 1: exact
+    const exactSeen = new Set<string>();
+    let exactRank = 0;
+    for (const r of pass.exactRows) {
+      if (exactSeen.has(r.entity_id)) continue;
+      exactSeen.add(r.entity_id);
+      exactRank += 1;
+      const e = touch(r.entity_id, r.entity_id);
+      recordRank(e, 'exact', exactRank);
+      if (r.evidence_id) e.evidenceIds.add(r.evidence_id);
+    }
+
+    // Route 2: capability
+    const capSeen = new Set<string>();
+    let capRank = 0;
+    for (const h of pass.capabilityRes.hits) {
+      const e = touch(h.entityId, h.entityId);
+      e.capHits.push(h);
+      e.evidenceIds.add(h.evidenceId);
+      if (!capSeen.has(h.entityId)) {
+        capSeen.add(h.entityId);
+        capRank += 1;
+        recordRank(e, 'capability', capRank);
+      }
+    }
+
+    // Route 3: lexical (entity-level collapse)
+    const lexSeen = new Set<string>();
+    let lexRank = 0;
+    for (const r of pass.lexicalRows) {
+      const key = r.entity_id ?? `chunk:${r.chunk_id}`;
+      const e = touch(key, r.entity_id);
+      e.chunkIds.add(r.chunk_id);
+      if (r.evidence_id) e.evidenceIds.add(r.evidence_id);
+      if (e.snippets.length < 3 && !e.snippets.includes(r.content)) e.snippets.push(r.content);
+      if (r.active_version_id && r.source_version_id !== r.active_version_id) e.indexLag = true;
+      if (!lexSeen.has(key)) {
+        lexSeen.add(key);
+        lexRank += 1;
+        recordRank(e, 'lexical', lexRank);
+      }
+    }
+
+    // Route 4: semantic (entity-level collapse)
+    const semSeen = new Set<string>();
+    let semRank = 0;
+    for (const r of pass.semanticRows) {
+      const key = r.entity_id ?? `chunk:${r.chunk_id}`;
+      const e = touch(key, r.entity_id);
+      e.chunkIds.add(r.chunk_id);
+      if (r.evidence_id) e.evidenceIds.add(r.evidence_id);
+      if (e.snippets.length < 3 && !e.snippets.includes(r.content)) e.snippets.push(r.content);
+      if (r.active_version_id && r.source_version_id !== r.active_version_id) e.indexLag = true;
+      if (!semSeen.has(key)) {
+        semSeen.add(key);
+        semRank += 1;
+        recordRank(e, 'semantic', semRank);
+      }
+    }
+
+    // Compute 1-based weighted RRF scores; absent routes contribute 0
+    const scored = [...agg.values()]
+      .map((entry) => {
+        let score = 0;
+        for (const [route, rank] of Object.entries(entry.bestRanks) as Array<[RetrievalRouteName, number]>) {
+          if (rank > 0) score += ROUTE_WEIGHTS[route] / (RRF_K + rank);
+        }
+        return { entry, score };
+      })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, k);
+
+    // Active-evidence rehydration: verify every entity against LIVE DB state & pull current facts, observations & chunk_evidence
+    const entityIds = scored.map((s) => s.entry.entityId).filter((id): id is string => Boolean(id));
+    const chunkIds = [...new Set(scored.flatMap((s) => [...s.entry.chunkIds]))];
+
+    const rehydrated = await this.run(ws, async (tx) => {
+      const entities = entityIds.length
+        ? await q<{
+            id: string;
+            entity_kind: string;
+            entity_key: string;
+            title: string;
+            category_slug: string;
+            owner_source_id: string;
+            source_version_id: string;
+            visibility: string;
+            evidence_id: string | null;
+          }>(
+            tx,
+            sql`SELECT e.id, e.entity_kind, e.entity_key, e.title, e.category_slug, e.owner_source_id, e.source_version_id, e.visibility, e.evidence_id
+                FROM knowledge_entities e
+                WHERE e.workspace_id = ${ws} AND e.id = ANY(${uuidArray(entityIds)}) AND ${liveEntity('e', input.projection)}`,
+          )
+        : [];
+
+      const liveIds = entities.map((e) => e.id);
+      const facts = liveIds.length
+        ? await q<{
+            id: string;
+            entity_id: string;
+            field_key: string;
+            value_state: string;
+            value_text: string | null;
+            value_numeric: string | null;
+            range_min: string | null;
+            range_max: string | null;
+            qualifier: string | null;
+            unit: string | null;
+            currency: string | null;
+            basis: string | null;
+            conditions: Record<string, unknown>;
+            visibility: string;
+            evidence_id: string;
+            source_version_id: string;
+          }>(
+            tx,
+            sql`SELECT id, entity_id, field_key, value_state, value_text, value_numeric::text, range_min::text, range_max::text,
+                       qualifier, unit, currency, basis, conditions, visibility, evidence_id, source_version_id
+                FROM knowledge_facts
+                WHERE workspace_id = ${ws} AND entity_id = ANY(${uuidArray(liveIds)}) AND is_current
+                  ${input.projection === 'buyer' ? sql`AND visibility <> 'internal_only'` : sql``}
+                ORDER BY field_key`,
+          )
+        : [];
+      const obs = liveIds.length
+        ? await q<{
+            id: string;
+            entity_id: string;
+            observation_kind: string;
+            value_state: string;
+            amount: string | null;
+            currency: string | null;
+            quantity: string | null;
+            unit: string | null;
+            basis: string | null;
+            price_list_scope: string | null;
+            location: string | null;
+            min_quantity: string | null;
+            reservations_deducted: boolean | null;
+            valid_from: string | null;
+            valid_to: string | null;
+            observed_at: string;
+            visibility: string;
+            evidence_id: string;
+            source_version_id: string;
+          }>(
+            tx,
+            sql`SELECT id, entity_id, observation_kind, value_state, amount::text, currency, quantity::text, unit, basis,
+                       price_list_scope, location, min_quantity::text, reservations_deducted, valid_from, valid_to,
+                       observed_at, visibility, evidence_id, source_version_id
+                FROM knowledge_commercial_observations
+                WHERE workspace_id = ${ws} AND entity_id = ANY(${uuidArray(liveIds)}) AND is_current
+                  AND ${obsVisible('knowledge_commercial_observations', input.projection)}
+                ORDER BY observed_at DESC`,
+          )
+        : [];
+      const chunkEv = chunkIds.length
+        ? await q<{ chunk_id: string; evidence_id: string }>(
+            tx,
+            sql`SELECT ce.chunk_id, ce.evidence_id
+                FROM chunk_evidence ce
+                JOIN knowledge_evidence ev ON ev.workspace_id = ce.workspace_id AND ev.id = ce.evidence_id
+                JOIN knowledge_sources s ON s.workspace_id = ev.workspace_id AND s.id = ev.source_id
+                WHERE ce.workspace_id = ${ws} AND ce.chunk_id = ANY(${uuidArray(chunkIds)})
+                  AND s.deleted_at IS NULL
+                  ${input.projection === 'buyer' ? sql`AND ev.visibility <> 'internal_only'` : sql``}`,
+          )
+        : [];
+
+      return { entities, facts, obs, chunkEv };
+    });
+
+    const entityById = new Map(rehydrated.entities.map((e) => [e.id, e]));
+    const factsByEntity = new Map<string, RehydratedFact[]>();
+    for (const f of rehydrated.facts) {
+      const list = factsByEntity.get(f.entity_id) ?? [];
+      list.push({
+        factId: f.id,
+        fieldKey: f.field_key,
+        valueState: f.value_state,
+        valueText: f.value_text,
+        valueNumeric: f.value_numeric,
+        rangeMin: f.range_min,
+        rangeMax: f.range_max,
+        qualifier: f.qualifier,
+        unit: f.unit,
+        currency: f.currency,
+        basis: f.basis,
+        conditions: f.conditions ?? {},
+        visibility: f.visibility,
+        evidenceId: f.evidence_id,
+        sourceVersionId: f.source_version_id,
+      });
+      factsByEntity.set(f.entity_id, list);
+    }
+
+    const obsByEntity = new Map<string, RehydratedObservation[]>();
+    for (const o of rehydrated.obs) {
+      const list = obsByEntity.get(o.entity_id) ?? [];
+      list.push({
+        id: o.id,
+        kind: o.observation_kind,
+        valueState: o.value_state,
+        amount: o.amount,
+        currency: o.currency,
+        quantity: o.quantity,
+        unit: o.unit,
+        basis: o.basis,
+        scope: o.price_list_scope,
+        location: o.location,
+        minQuantity: o.min_quantity,
+        reservationsDeducted: o.reservations_deducted,
+        validFrom: o.valid_from,
+        validTo: o.valid_to,
+        observedAt: o.observed_at,
+        visibility: o.visibility,
+        evidenceId: o.evidence_id,
+        sourceVersionId: o.source_version_id,
+      });
+      obsByEntity.set(o.entity_id, list);
+    }
+
+    const evByChunk = new Map<string, string[]>();
+    for (const row of rehydrated.chunkEv) {
+      const list = evByChunk.get(row.chunk_id) ?? [];
+      list.push(row.evidence_id);
+      evByChunk.set(row.chunk_id, list);
+    }
+
+    const sourceVersions = new Set<string>();
+    const candidates: DiscoveryCandidate[] = [];
+
+    for (const { entry, score } of scored) {
+      const live = entry.entityId ? entityById.get(entry.entityId) ?? null : null;
+      // Drop entities that were archived or revoked between chunk generation and now!
+      if (entry.entityId && !live) continue;
+
+      const entityFacts = live ? factsByEntity.get(live.id) ?? [] : [];
+      const entityObs = live ? obsByEntity.get(live.id) ?? [] : [];
+      if (live) sourceVersions.add(live.source_version_id);
+
+      const evidenceIds = new Set<string>(entry.evidenceIds);
+      if (live?.evidence_id) evidenceIds.add(live.evidence_id);
+      for (const cid of entry.chunkIds) {
+        for (const eid of evByChunk.get(cid) ?? []) evidenceIds.add(eid);
+      }
+      for (const f of entityFacts) evidenceIds.add(f.evidenceId);
+      for (const o of entityObs) evidenceIds.add(o.evidenceId);
+
+      // When indexLag is true (v2 published, v1 chunk still active), rebuild snippet from active rehydrated facts
+      // so withdrawn v1 text NEVER enters the answer model context!
+      const safeSnippets =
+        entry.indexLag && live
+          ? [
+              `${live.title} (${live.entity_key})\n` +
+                entityFacts.map((f) => `${f.fieldKey}: ${f.valueText ?? f.valueNumeric ?? f.valueState}`).join('\n'),
+            ]
+          : entry.snippets;
+
+      candidates.push({
+        entityId: live?.id ?? null,
+        entityKind: live?.entity_kind ?? null,
+        code: live?.entity_key ?? null,
+        title: live?.title ?? null,
+        categorySlug: live?.category_slug ?? null,
+        sourceId: live?.owner_source_id ?? null,
+        sourceVersionId: live?.source_version_id ?? null,
+        visibility: live?.visibility ?? null,
+        score: Number(score.toFixed(6)),
+        routes: entry.bestRanks,
+        contentSnippets: safeSnippets,
+        evidenceIds: [...evidenceIds],
+        chunkIds: [...entry.chunkIds],
+        indexLag: entry.indexLag,
+        capabilities: entry.capHits.map((c) => ({
+          conceptKey: c.conceptKey,
+          conceptLabel: c.conceptLabel,
+          role: c.role,
+          polarity: c.polarity,
+          conditions: c.conditions,
+          evidenceId: c.evidenceId,
+        })),
+        facts: entityFacts,
+        observations: entityObs,
+      });
+    }
+
+    const degraded = routes.some((r) => r.status === 'error' || r.status === 'degraded');
+    return {
+      model,
+      queryVariants: variants,
+      routes,
+      recoveryApplied,
+      recoveryReason,
+      capabilityStatus: input.disableCapability ? 'skipped' : pass.capabilityRes.status,
+      matchedConcepts: pass.capabilityRes.matchedConcepts,
+      candidates,
+      sourceVersions: [...sourceVersions],
+      degraded,
+    };
+  }
+
+  /**
+   * Backward-compatible hybrid search endpoint used by existing retrieval API & specs.
+   * Decoupled from embeddings: if embedBatch fails, lexical results still return with
+   * `degraded: true` and `semanticError`. Uses 1-based RRF (`1 / (60 + rank)`).
+   */
   async search(ws: string, input: { query: string; projection: Projection; k?: number }) {
     const k = Math.min(50, Math.max(1, input.k ?? 10));
     const model = this.ai.embeddingModel;
-    // A Devanagari query is also matched in romanised form: catalogues and
-    // buyers mix scripts, and the model links them weakly across scripts.
     const variants = queryVariants(input.query);
-    const embedded = await this.ai.embedBatch(variants);
-    if (embedded.model !== model) throw new Error('Query and documents must use the same embedding model');
-    const vectors = embedded.vectors.map((v) => `[${v.join(',')}]`);
-    const distance = vectors.length === 1
-      ? sql`(emb.embedding <=> ${vectors[0]}::vector)`
-      : sql`LEAST(${sql.join(vectors.map((v) => sql`(emb.embedding <=> ${v}::vector)`), sql`, `)})`;
-    const tsQuery = sql`(${sql.join(variants.map((v) => sql`plainto_tsquery('simple', ${v})`), sql` || `)})`;
-    return this.run(ws, async (tx) => {
-      // Buyer search strictly reads 'buyer' chunks only (internal_only facts can
-      // never enter buyer chunks). Internal search reads 'internal' chunks and
-      // falls back to 'buyer' chunks for entities that have no separate internal
-      // override (avoiding 2× duplicate vectors for identical public content).
-      const projectionFilter =
-        input.projection === 'buyer'
-          ? sql`c.projection = 'buyer'`
-          : sql`(c.projection = 'internal' OR (c.projection = 'buyer' AND (c.entity_id IS NULL OR NOT EXISTS (
-                  SELECT 1 FROM knowledge_chunks ci
-                  WHERE ci.workspace_id = c.workspace_id AND ci.source_id = c.source_id
-                    AND ci.generation = c.generation AND ci.entity_id = c.entity_id
-                    AND ci.projection = 'internal'
-                ))))`;
-      const read = sql`
-        FROM knowledge_chunks c
-        JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
-        LEFT JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
-        WHERE c.workspace_id = ${ws} AND c.status = 'active' AND ${projectionFilter}
-          AND s.deleted_at IS NULL AND c.generation = s.active_generation
-          AND (c.entity_id IS NULL OR e.status = 'active')`;
-      const vectorHits = await q<{ chunk_id: string; entity_id: string | null; title: string | null; content: string; evidence_id: string | null; distance: number }>(
+    const projectionFilter = this.projectionChunkFilter(input.projection);
+    const tsQuerySimple = sql`(${sql.join(variants.map((v) => sql`plainto_tsquery('simple', ${v})`), sql` || `)})`;
+    const tsQueryEnglish = sql`(${sql.join(variants.map((v) => sql`websearch_to_tsquery('english', ${v})`), sql` || `)})`;
+    const norm = normalizeText(variants[variants.length - 1]);
+
+    // Run lexical and semantic independently so an embedding outage never breaks lexical search.
+    const lexicalPromise = this.run(ws, (tx) =>
+      q<{ chunk_id: string; entity_id: string | null; title: string | null; content: string; evidence_id: string | null; rank: number }>(
         tx,
-        sql`SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id, ${distance}::float AS distance
+        sql`SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id,
+                   (GREATEST(
+                      ts_rank(to_tsvector('simple', c.content), ${tsQuerySimple}),
+                      ts_rank(to_tsvector('english', c.content), ${tsQueryEnglish})
+                    )
+                    + COALESCE((SELECT max(similarity(a.alias_norm, ${norm})) FROM knowledge_aliases a WHERE a.workspace_id = c.workspace_id AND a.entity_id = c.entity_id), 0))::float AS rank
             FROM knowledge_chunks c
-            JOIN knowledge_embeddings emb ON emb.workspace_id = c.workspace_id AND emb.chunk_id = c.id AND emb.model = ${model}
             JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
             LEFT JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
             WHERE c.workspace_id = ${ws} AND c.status = 'active' AND ${projectionFilter}
-              AND s.deleted_at IS NULL AND c.generation = s.active_generation AND (c.entity_id IS NULL OR e.status = 'active')
-            ORDER BY distance LIMIT ${k * 3}`,
-      );
-      const norm = normalizeText(variants[variants.length - 1]);
-      const lexicalHits = await q<{ chunk_id: string; entity_id: string | null; title: string | null; content: string; evidence_id: string | null; rank: number }>(
-        tx,
-        sql`SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id,
-                   (ts_rank(to_tsvector('simple', c.content), ${tsQuery})
-                    + COALESCE((SELECT max(similarity(a.alias_norm, ${norm})) FROM knowledge_aliases a WHERE a.workspace_id = c.workspace_id AND a.entity_id = c.entity_id), 0))::float AS rank
-            ${read}
-              AND (to_tsvector('simple', c.content) @@ ${tsQuery}
-                   OR EXISTS (SELECT 1 FROM knowledge_aliases a WHERE a.workspace_id = c.workspace_id AND a.entity_id = c.entity_id AND a.alias_norm % ${norm}))
-            ORDER BY rank DESC LIMIT ${k * 3}`,
-      );
-      // Reciprocal rank fusion.
-      const scores = new Map<string, { score: number; hit: { chunk_id: string; entity_id: string | null; title: string | null; content: string; evidence_id: string | null }; vectorRank?: number; lexicalRank?: number }>();
-      vectorHits.forEach((h, i) => scores.set(h.chunk_id, { score: 1 / (60 + i), hit: h, vectorRank: i + 1 }));
-      lexicalHits.forEach((h, i) => {
-        const cur = scores.get(h.chunk_id);
-        if (cur) {
-          cur.score += 1 / (60 + i);
+              AND s.deleted_at IS NULL AND c.generation = s.active_generation
+              AND (c.entity_id IS NULL OR e.status = 'active')
+              AND (to_tsvector('simple', c.content) @@ ${tsQuerySimple}
+                   OR to_tsvector('english', c.content) @@ ${tsQueryEnglish}
+                   OR (length(${norm}) >= 3 AND EXISTS (SELECT 1 FROM knowledge_aliases a WHERE a.workspace_id = c.workspace_id AND a.entity_id = c.entity_id AND a.alias_norm % ${norm})))
+            ORDER BY rank DESC LIMIT ${Math.max(k * 3, LEXICAL_BUDGET)}`,
+      ),
+    );
+
+    let semanticError: string | null = null;
+    const vectorPromise = (async () => {
+      try {
+        const embedded = await this.ai.embedBatch(variants);
+        if (embedded.model !== model) throw new Error('Query and documents must use the same embedding model');
+        const vectors = embedded.vectors.map((v) => `[${v.join(',')}]`);
+        const distance =
+          vectors.length === 1
+            ? sql`(emb.embedding <=> ${vectors[0]}::vector)`
+            : sql`LEAST(${sql.join(vectors.map((v) => sql`(emb.embedding <=> ${v}::vector)`), sql`, `)})`;
+        return await this.run(ws, (tx) =>
+          q<{ chunk_id: string; entity_id: string | null; title: string | null; content: string; evidence_id: string | null; distance: number }>(
+            tx,
+            sql`SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id, ${distance}::float AS distance
+                FROM knowledge_chunks c
+                JOIN knowledge_embeddings emb ON emb.workspace_id = c.workspace_id AND emb.chunk_id = c.id AND emb.model = ${model}
+                JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
+                LEFT JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
+                WHERE c.workspace_id = ${ws} AND c.status = 'active' AND ${projectionFilter}
+                  AND s.deleted_at IS NULL AND c.generation = s.active_generation AND (c.entity_id IS NULL OR e.status = 'active')
+                ORDER BY distance LIMIT ${Math.max(k * 3, SEMANTIC_BUDGET)}`,
+          ),
+        );
+      } catch (err) {
+        semanticError = 'Semantic search temporarily unavailable; showing keyword matches.';
+        this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Hybrid search semantic branch failed; lexical fallback served');
+        return [];
+      }
+    })();
+
+    const [lexicalHits, vectorHits] = await Promise.all([lexicalPromise, vectorPromise]);
+
+    // 1-based Reciprocal Rank Fusion (collapse by chunk_id / entity_id)
+    const scores = new Map<
+      string,
+      { score: number; hit: { chunk_id: string; entity_id: string | null; title: string | null; content: string; evidence_id: string | null }; vectorRank?: number; lexicalRank?: number }
+    >();
+    vectorHits.forEach((h, i) => {
+      const key = h.entity_id ?? h.chunk_id;
+      if (!scores.has(key)) {
+        scores.set(key, { score: ROUTE_WEIGHTS.semantic / (RRF_K + i + 1), hit: h, vectorRank: i + 1 });
+      }
+    });
+    lexicalHits.forEach((h, i) => {
+      const key = h.entity_id ?? h.chunk_id;
+      const cur = scores.get(key);
+      if (cur) {
+        if (!cur.lexicalRank) {
+          cur.score += ROUTE_WEIGHTS.lexical / (RRF_K + i + 1);
           cur.lexicalRank = i + 1;
-        } else scores.set(h.chunk_id, { score: 1 / (60 + i), hit: h, lexicalRank: i + 1 });
-      });
+        }
+      } else {
+        scores.set(key, { score: ROUTE_WEIGHTS.lexical / (RRF_K + i + 1), hit: h, lexicalRank: i + 1 });
+      }
+    });
+
+    return {
+      model,
+      queryVariants: variants,
+      degraded: semanticError !== null,
+      semanticError,
+      items: [...scores.values()]
+        .sort((a, b) => b.score - a.score)
+        .slice(0, k)
+        .map((s) => ({
+          chunkId: s.hit.chunk_id,
+          entityId: s.hit.entity_id,
+          title: s.hit.title,
+          content: s.hit.content,
+          evidenceId: s.hit.evidence_id,
+          score: s.score,
+          vectorRank: s.vectorRank ?? null,
+          lexicalRank: s.lexicalRank ?? null,
+        })),
+    };
+  }
+
+  /* ------------------ Authorized Evidence & Entity Inspection ----------- */
+
+  /**
+   * Reauthorizes workspace + live source + visibility before returning an
+   * evidence record for clickable chat citations or RFQ provenance drawers.
+   */
+  async getEvidenceById(ws: string, evidenceId: string, projection: Projection) {
+    return this.run(ws, (tx) =>
+      one<{
+        id: string;
+        source_id: string;
+        source_version_id: string;
+        source_name: string;
+        category_slug: string;
+        locator_type: string;
+        sheet_name: string | null;
+        cell_address: string | null;
+        row_ordinal: number | null;
+        header_path: string[];
+        page: number | null;
+        paragraph: number | null;
+        heading_path: string[];
+        field_key: string | null;
+        raw_value: string | null;
+        display_value: string | null;
+        normalized_value: string | null;
+        visibility: string;
+        reviewed_at: string;
+      }>(
+        tx,
+        sql`SELECT ev.id, ev.source_id, ev.source_version_id, s.display_name AS source_name, s.category_slug,
+                   ev.locator_type, ev.sheet_name, ev.cell_address, ev.row_ordinal, ev.header_path,
+                   ev.page, ev.paragraph, ev.heading_path, ev.field_key, ev.raw_value, ev.display_value,
+                   ev.normalized_value, ev.visibility, ev.reviewed_at
+            FROM knowledge_evidence ev
+            JOIN knowledge_sources s ON s.workspace_id = ev.workspace_id AND s.id = ev.source_id
+            WHERE ev.workspace_id = ${ws} AND ev.id = ${evidenceId}
+              AND s.deleted_at IS NULL
+              ${projection === 'buyer' ? sql`AND ev.visibility <> 'internal_only' AND s.visibility <> 'internal_only'` : sql``}`,
+      ),
+    );
+  }
+
+  /** Fetches live rehydrated facts & observations for a specific entity (used on follow-up re-checks). */
+  async getEntitySnapshot(ws: string, entityId: string, projection: Projection) {
+    return this.run(ws, async (tx) => {
+      const entity = await one<{
+        id: string;
+        entity_kind: string;
+        entity_key: string;
+        title: string;
+        summary: string;
+        category_slug: string;
+        owner_source_id: string;
+        source_version_id: string;
+        visibility: string;
+        evidence_id: string | null;
+      }>(
+        tx,
+        sql`SELECT e.id, e.entity_kind, e.entity_key, e.title, e.summary, e.category_slug, e.owner_source_id, e.source_version_id, e.visibility, e.evidence_id
+            FROM knowledge_entities e
+            WHERE e.workspace_id = ${ws} AND e.id = ${entityId} AND ${liveEntity('e', projection)}`,
+      );
+      if (!entity) return null;
+      const facts = await q<{
+        id: string;
+        field_key: string;
+        value_state: string;
+        value_text: string | null;
+        value_numeric: string | null;
+        range_min: string | null;
+        range_max: string | null;
+        qualifier: string | null;
+        unit: string | null;
+        currency: string | null;
+        basis: string | null;
+        conditions: Record<string, unknown>;
+        visibility: string;
+        evidence_id: string;
+        source_version_id: string;
+      }>(
+        tx,
+        sql`SELECT id, field_key, value_state, value_text, value_numeric::text, range_min::text, range_max::text,
+                   qualifier, unit, currency, basis, conditions, visibility, evidence_id, source_version_id
+            FROM knowledge_facts
+            WHERE workspace_id = ${ws} AND entity_id = ${entity.id} AND is_current
+              ${projection === 'buyer' ? sql`AND visibility <> 'internal_only'` : sql``}
+            ORDER BY field_key`,
+      );
+      const observations = await q<{
+        id: string;
+        observation_kind: string;
+        value_state: string;
+        amount: string | null;
+        currency: string | null;
+        quantity: string | null;
+        unit: string | null;
+        basis: string | null;
+        price_list_scope: string | null;
+        location: string | null;
+        min_quantity: string | null;
+        reservations_deducted: boolean | null;
+        valid_from: string | null;
+        valid_to: string | null;
+        observed_at: string;
+        visibility: string;
+        evidence_id: string;
+        source_version_id: string;
+      }>(
+        tx,
+        sql`SELECT id, observation_kind, value_state, amount::text, currency, quantity::text, unit, basis,
+                   price_list_scope, location, min_quantity::text, reservations_deducted, valid_from, valid_to,
+                   observed_at, visibility, evidence_id, source_version_id
+            FROM knowledge_commercial_observations
+            WHERE workspace_id = ${ws} AND entity_id = ${entity.id} AND is_current
+              AND ${obsVisible('knowledge_commercial_observations', projection)}
+            ORDER BY observed_at DESC`,
+      );
       return {
-        model,
-        queryVariants: variants,
-        items: [...scores.values()]
-          .sort((a, b) => b.score - a.score)
-          .slice(0, k)
-          .map((s) => ({ chunkId: s.hit.chunk_id, entityId: s.hit.entity_id, title: s.hit.title, content: s.hit.content, evidenceId: s.hit.evidence_id, score: s.score, vectorRank: s.vectorRank ?? null, lexicalRank: s.lexicalRank ?? null })),
+        entity,
+        facts: facts.map((f) => ({
+          factId: f.id,
+          fieldKey: f.field_key,
+          valueState: f.value_state,
+          valueText: f.value_text,
+          valueNumeric: f.value_numeric,
+          rangeMin: f.range_min,
+          rangeMax: f.range_max,
+          qualifier: f.qualifier,
+          unit: f.unit,
+          currency: f.currency,
+          basis: f.basis,
+          conditions: f.conditions ?? {},
+          visibility: f.visibility,
+          evidenceId: f.evidence_id,
+          sourceVersionId: f.source_version_id,
+        })),
+        observations: observations.map((o) => ({
+          id: o.id,
+          kind: o.observation_kind,
+          valueState: o.value_state,
+          amount: o.amount,
+          currency: o.currency,
+          quantity: o.quantity,
+          unit: o.unit,
+          basis: o.basis,
+          scope: o.price_list_scope,
+          location: o.location,
+          minQuantity: o.min_quantity,
+          reservationsDeducted: o.reservations_deducted,
+          validFrom: o.valid_from,
+          validTo: o.valid_to,
+          observedAt: o.observed_at,
+          visibility: o.visibility,
+          evidenceId: o.evidence_id,
+          sourceVersionId: o.source_version_id,
+        })),
       };
     });
   }

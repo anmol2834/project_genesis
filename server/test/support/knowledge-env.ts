@@ -3,7 +3,10 @@
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { installDnsFallback } from '../../src/infrastructure/network/dns-fallback.js';
 import { startOidcTestIssuer } from './oidc-test-issuer.mjs';
+
+installDnsFallback();
 
 const appUrl = process.env.KNOWLEDGE_DATABASE_URL;
 const migrationUrl = process.env.KNOWLEDGE_MIGRATION_DATABASE_URL;

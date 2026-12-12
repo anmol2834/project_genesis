@@ -1,6 +1,9 @@
 // Runs before each authz spec file is imported: points the app at the
 // isolated test database and the in-process OIDC issuer.
+import { installDnsFallback } from '../../src/infrastructure/network/dns-fallback.js';
 import { startOidcTestIssuer } from './oidc-test-issuer.mjs';
+
+installDnsFallback();
 
 const appUrl = process.env.AUTHZ_DATABASE_URL;
 const migrationUrl = process.env.AUTHZ_MIGRATION_DATABASE_URL;

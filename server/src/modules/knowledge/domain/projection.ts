@@ -14,6 +14,7 @@ import { PREPROCESSING_VERSION, type Visibility } from './categories.js';
 import { normalizeText } from './values.js';
 
 export interface ProjectionFact {
+  factId?: string;
   fieldKey: string;
   label: string;
   display: string;
@@ -21,6 +22,13 @@ export interface ProjectionFact {
   qualifier: string | null;
   conditions: Record<string, unknown>;
   evidenceId: string;
+}
+
+export interface ProjectionCapability {
+  label: string;
+  role: string;
+  polarity: string;
+  evidenceId?: string | null;
 }
 
 export interface ProjectionEntity {
@@ -36,7 +44,14 @@ export interface ProjectionEntity {
   aliases: string[];
   attributes: Record<string, unknown>;
   facts: ProjectionFact[];
+  capabilities?: ProjectionCapability[];
   evidenceId: string | null;
+}
+
+export interface ChunkEvidenceLink {
+  factId: string | null;
+  fieldKey: string | null;
+  evidenceId: string;
 }
 
 export interface ChunkDraft {
@@ -48,6 +63,7 @@ export interface ChunkDraft {
   language: string;
   content: string;
   contentHash: string;
+  evidenceLinks: ChunkEvidenceLink[];
 }
 
 /** Commercial values live in observations, not in embedded text. */
@@ -128,22 +144,62 @@ export function buildChunks(entity: ProjectionEntity): ChunkDraft[] {
     const headingPath = entity.attributes.headingPath;
     if (Array.isArray(headingPath) && headingPath.length) head.push(`Section: ${headingPath.join(' > ')}`);
     if (entity.aliases.length) head.push(`Also known as: ${entity.aliases.slice(0, 12).map((a) => a.slice(0, 80)).join(', ')}`);
+    const approvedCaps = (entity.capabilities ?? []).filter((c) => c.polarity !== 'excludes');
+    const excludedCaps = (entity.capabilities ?? []).filter((c) => c.polarity === 'excludes');
+    if (approvedCaps.length) {
+      head.push(`Capabilities: ${approvedCaps.slice(0, 10).map((c) => c.label).join(', ')}`);
+    }
+    if (excludedCaps.length) {
+      head.push(`Excludes: ${excludedCaps.slice(0, 6).map((c) => c.label).join(', ')}`);
+    }
 
-    const lines = facts.map((fact) => {
+    const lineEntries: Array<{ text: string; link: ChunkEvidenceLink | null }> = facts.map((fact) => {
       const qualifier = fact.qualifier && fact.qualifier !== 'exact' ? ` (${fact.qualifier.replace('_', ' ')})` : '';
       const conditions = Object.entries(fact.conditions ?? {})
         .filter(([k]) => k !== 'appliesToClause' && k !== 'heading')
         .map(([k, v]) => `${k}: ${String(v)}`)
         .join('; ');
-      return `${fact.label}: ${fact.display}${qualifier}${conditions ? ` [${conditions}]` : ''}`;
+      return {
+        text: `${fact.label}: ${fact.display}${qualifier}${conditions ? ` [${conditions}]` : ''}`,
+        link: {
+          factId: fact.factId ?? null,
+          fieldKey: fact.fieldKey,
+          evidenceId: fact.evidenceId,
+        },
+      };
     });
     if (entity.kind === 'brand_block' && entity.attributes.samplePriceNote) {
-      lines.push(String(entity.attributes.samplePriceNote));
+      lineEntries.push({ text: String(entity.attributes.samplePriceNote), link: null });
     }
-    const body = lines.join('\n');
+    const body = lineEntries.map((l) => l.text).join('\n');
     const pieces = splitLong(body);
     pieces.forEach((piece, index) => {
       const content = `${head.join('\n')}\n${piece}`.trim();
+      const pieceLinks: ChunkEvidenceLink[] = [];
+      const seen = new Set<string>();
+      if (entity.evidenceId) {
+        seen.add(`entity|${entity.evidenceId}`);
+        pieceLinks.push({ factId: null, fieldKey: '_entity', evidenceId: entity.evidenceId });
+      }
+      for (const entry of lineEntries) {
+        if (!entry.link) continue;
+        if (pieces.length === 1 || piece.includes(entry.text.slice(0, 60))) {
+          const k = `${entry.link.fieldKey ?? ''}|${entry.link.evidenceId}`;
+          if (!seen.has(k)) {
+            seen.add(k);
+            pieceLinks.push(entry.link);
+          }
+        }
+      }
+      for (const cap of entity.capabilities ?? []) {
+        if (cap.evidenceId) {
+          const k = `capability|${cap.evidenceId}`;
+          if (!seen.has(k)) {
+            seen.add(k);
+            pieceLinks.push({ factId: null, fieldKey: '_capability', evidenceId: cap.evidenceId });
+          }
+        }
+      }
       chunks.push({
         entityId: entity.id,
         evidenceId: entity.evidenceId,
@@ -153,6 +209,7 @@ export function buildChunks(entity: ProjectionEntity): ChunkDraft[] {
         language: entity.language,
         content,
         contentHash: contentHash(content),
+        evidenceLinks: pieceLinks,
       });
     });
   }

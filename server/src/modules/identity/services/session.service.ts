@@ -121,6 +121,33 @@ export class SessionService {
     };
   }
 
+  private isTransientConnectionError(error: unknown): boolean {
+    const queue: unknown[] = [error];
+    const seen = new Set<unknown>();
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+      seen.add(cur);
+      const err = cur as { message?: string; code?: string; cause?: unknown };
+      const msg = (err.message ?? '').toLowerCase();
+      const code = (err.code ?? '').toUpperCase();
+      if (
+        code === 'ECONNRESET' ||
+        code === 'ETIMEDOUT' ||
+        code === 'EPIPE' ||
+        code === '57P01' ||
+        msg.includes('connection terminated') ||
+        msg.includes('connection timeout') ||
+        msg.includes('socket hang up') ||
+        msg.includes('econnreset')
+      ) {
+        return true;
+      }
+      if (err.cause) queue.push(err.cause);
+    }
+    return false;
+  }
+
   /**
    * Resolves the presented handle to the current principal, or null when the
    * session is unknown, revoked or expired. Database failures surface as 503:
@@ -128,11 +155,8 @@ export class SessionService {
    */
   async resolve(token: string): Promise<AuthContext | null> {
     const tokenHash = sha256(token);
-    try {
-      const now = new Date();
-      // Validity is checked against the database on every request (one round
-      // trip, no transaction), so revocation and expiry apply immediately.
-      const [session] = await this.database
+    const lookupSession = async (now: Date) =>
+      this.database
         .getDb()
         .select()
         .from(sessions)
@@ -145,6 +169,25 @@ export class SessionService {
           ),
         )
         .limit(1);
+
+    try {
+      const now = new Date();
+      // Validity is checked against the database on every request (one round
+      // trip, no transaction), so revocation and expiry apply immediately.
+      // Retry once on a dropped/timed-out idle serverless Postgres socket.
+      let rows;
+      try {
+        rows = await lookupSession(now);
+      } catch (firstError) {
+        if (!this.isTransientConnectionError(firstError)) throw firstError;
+        this.logger.warn(
+          { err: firstError instanceof Error ? firstError.message : 'transient_db_error' },
+          'Transient session lookup connection drop; retrying once on fresh connection',
+        );
+        await new Promise((r) => setTimeout(r, 150));
+        rows = await lookupSession(new Date());
+      }
+      const [session] = rows;
       if (!session) return null;
 
       const user = await this.users.profile(session.userId);

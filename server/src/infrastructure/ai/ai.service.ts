@@ -47,6 +47,70 @@ export function buildDeterministicFixtureEmbedding(
   return vec.map((val) => Number((val / norm).toFixed(6)));
 }
 
+export function normalizeOpenAiStrictSchema(node: unknown): unknown {
+  if (Array.isArray(node)) {
+    return node.map((item) => normalizeOpenAiStrictSchema(item));
+  }
+  if (!node || typeof node !== 'object') {
+    return node;
+  }
+
+  const record = { ...(node as Record<string, unknown>) };
+  delete record.$schema;
+  delete record.default;
+
+  if (record.properties && typeof record.properties === 'object' && !Array.isArray(record.properties)) {
+    const props = record.properties as Record<string, unknown>;
+    const normalizedProps: Record<string, unknown> = {};
+    const existingRequired = new Set(
+      Array.isArray(record.required) ? record.required.filter((k): k is string => typeof k === 'string') : [],
+    );
+
+    for (const [key, value] of Object.entries(props)) {
+      let normalized = normalizeOpenAiStrictSchema(value);
+      // OpenAI strict mode requires every key in `properties` to be in `required`.
+      // If a field was optional in Zod, allow null so strict validation still passes.
+      if (!existingRequired.has(key) && normalized && typeof normalized === 'object' && !Array.isArray(normalized)) {
+        const sub = normalized as Record<string, unknown>;
+        if (typeof sub.type === 'string' && sub.type !== 'null') {
+          normalized = { ...sub, type: [sub.type, 'null'] };
+        } else if (Array.isArray(sub.type) && !sub.type.includes('null')) {
+          normalized = { ...sub, type: [...sub.type, 'null'] };
+        } else if (Array.isArray(sub.anyOf) && !sub.anyOf.some((x) => (x as Record<string, unknown>)?.type === 'null')) {
+          normalized = { ...sub, anyOf: [...sub.anyOf, { type: 'null' }] };
+        }
+      }
+      normalizedProps[key] = normalized;
+    }
+
+    record.properties = normalizedProps;
+    record.required = Object.keys(normalizedProps);
+    record.additionalProperties = false;
+  }
+
+  if (record.items !== undefined) {
+    record.items = normalizeOpenAiStrictSchema(record.items);
+  }
+  if (Array.isArray(record.anyOf)) {
+    record.anyOf = record.anyOf.map((item) => normalizeOpenAiStrictSchema(item));
+  }
+  if (Array.isArray(record.oneOf)) {
+    record.oneOf = record.oneOf.map((item) => normalizeOpenAiStrictSchema(item));
+  }
+  if (Array.isArray(record.allOf)) {
+    record.allOf = record.allOf.map((item) => normalizeOpenAiStrictSchema(item));
+  }
+  if (record.$defs && typeof record.$defs === 'object') {
+    const defs: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(record.$defs as Record<string, unknown>)) {
+      defs[k] = normalizeOpenAiStrictSchema(v);
+    }
+    record.$defs = defs;
+  }
+
+  return record;
+}
+
 @Injectable()
 export class AiService implements AiProviderContract, OnModuleInit {
   private openaiClient: OpenAI | null = null;
@@ -156,7 +220,7 @@ export class AiService implements AiProviderContract, OnModuleInit {
     if (response.data.length !== inputs.length) {
       throw new EmbeddingValidationError(`Expected ${inputs.length} embeddings, got ${response.data.length}`);
     }
-    const vectors: number[][] = new Array(inputs.length);
+    const vectors: number[][] = Array.from({ length: inputs.length });
     for (const item of response.data) {
       if (!Number.isInteger(item.index) || item.index < 0 || item.index >= inputs.length || vectors[item.index]) {
         throw new EmbeddingValidationError(`Invalid or duplicate embedding position ${item.index}`);
@@ -199,10 +263,9 @@ export class AiService implements AiProviderContract, OnModuleInit {
       throw new Error('OPENAI_CHAT_MODEL is required when AI_PROVIDER=openai');
     }
 
-    const jsonSchema = toJSONSchema(request.outputSchema) as Record<
-      string,
-      unknown
-    >;
+    const jsonSchema = normalizeOpenAiStrictSchema(
+      toJSONSchema(request.outputSchema),
+    ) as Record<string, unknown>;
 
     const completion = await this.getOpenAiClient().chat.completions.create({
       model,

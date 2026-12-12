@@ -6,6 +6,7 @@ import { q } from './knowledge.db.js';
 import { ConfigService } from '@nestjs/config';
 import { AiModule } from '../../infrastructure/ai/ai.module.js';
 import { ColumnModelService } from './services/column-model.service.js';
+import { KnowledgeCapabilityService } from './services/knowledge-capability.service.js';
 import { KnowledgeIndexService } from './services/knowledge-index.service.js';
 import { KnowledgeJobsService } from './services/knowledge-jobs.service.js';
 import { KnowledgePublicationService } from './services/knowledge-publication.service.js';
@@ -21,6 +22,7 @@ const SERVICES = [
   KnowledgeStagingService,
   KnowledgePublicationService,
   KnowledgeIndexService,
+  KnowledgeCapabilityService,
   KnowledgeReadService,
   KnowledgeRetrievalService,
 ];
@@ -42,6 +44,7 @@ export class KnowledgeCoreModule implements OnModuleInit, OnApplicationBootstrap
     @Inject(KnowledgeJobsService) private readonly jobs: KnowledgeJobsService,
     @Inject(KnowledgeStagingService) private readonly staging: KnowledgeStagingService,
     @Inject(KnowledgeIndexService) private readonly index: KnowledgeIndexService,
+    @Inject(KnowledgeCapabilityService) private readonly capabilities: KnowledgeCapabilityService,
     @Inject(KnowledgePublicationService) private readonly publication: KnowledgePublicationService,
     @Inject(ColumnModelService) private readonly columnModel: ColumnModelService,
     @Inject(ConfigService) private readonly config: ConfigService,
@@ -109,5 +112,6 @@ export class KnowledgeCoreModule implements OnModuleInit, OnApplicationBootstrap
       return result;
     });
     this.jobs.register('index_generation', (job, ctx) => this.index.runIndexJob(job, ctx.extendLease));
+    this.jobs.register('enrich_capabilities', (job, ctx) => this.capabilities.runEnrichCapabilitiesJob(job, ctx.extendLease));
   }
 }

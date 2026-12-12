@@ -21,7 +21,6 @@ import { describeApiError } from "@/lib/api/errors";
 import { clearLegacyWorkspaceStorage } from "@/components/auth/auth-messages";
 import { useCan, useWorkspaceAccess } from "./WorkspaceAccessContext";
 import {
-  CHAT_HISTORY_SEED,
   INITIAL_SCHEDULES,
   KNOWLEDGE_CATEGORIES,
   REQUIRED_KNOWLEDGE_CATEGORIES,
@@ -32,6 +31,7 @@ import {
   type WorkspaceToolItem,
 } from "./workspace-data";
 import { useAllKnowledgeSources, useKnowledgeOverview } from "@/lib/knowledge/hooks";
+import { useConversationThreads } from "@/lib/conversations/hooks";
 import { WorkspaceSidebar, type CenterViewMode } from "./WorkspaceSidebar";
 import { WorkspaceInspector } from "./WorkspaceInspector";
 import { TeamMemberList } from "./TeamMemberList";
@@ -84,6 +84,11 @@ interface WorkspaceShellContextValue {
   uploadedCategories: KnowledgeCategorySlug[];
   missingRequiredCategories: KnowledgeCategorySlug[];
   isWorkspaceUnlocked: boolean;
+  /** True while the workspace knowledge status is still being verified on initial load or network recovery. */
+  isVerifyingWorkspace: boolean;
+  /** True when verification is retrying after a transient backend/network failure. */
+  workspaceVerificationError: boolean;
+  retryWorkspaceVerification: () => void;
   markCategoryUploaded: (slug: KnowledgeCategorySlug) => void;
   schedules: ScheduleReminderItem[];
   setSchedules: React.Dispatch<React.SetStateAction<ScheduleReminderItem[]>>;
@@ -209,7 +214,8 @@ export function WorkspaceShellProvider({
   }, [allSources, chatAttachments]);
   // Completion comes from the knowledge store itself (what was actually
   // added), plus anything marked explicitly during this visit.
-  const { data: knowledgeOverview } = useKnowledgeOverview();
+  const overviewQuery = useKnowledgeOverview();
+  const knowledgeOverview = overviewQuery.data;
   const [markedCategories, setUploadedCategories] = React.useState<
     KnowledgeCategorySlug[]
   >([]);
@@ -218,8 +224,15 @@ export function WorkspaceShellProvider({
     for (const c of knowledgeOverview?.categories ?? []) {
       if (c.onboardingSatisfied) done.add(c.slug);
     }
+    // Also cross-check live sources so a transient overview hiccup never falsely locks
+    // a workspace whose required categories already have published records.
+    for (const src of allSources ?? []) {
+      if (src.importState === "published" || src.indexState === "search_ready" || src.recordCount > 0) {
+        done.add(src.categorySlug);
+      }
+    }
     return [...done];
-  }, [knowledgeOverview, markedCategories]);
+  }, [allSources, knowledgeOverview, markedCategories]);
   const missingRequiredCategories = React.useMemo(
     () =>
       REQUIRED_KNOWLEDGE_CATEGORIES.filter(
@@ -227,7 +240,15 @@ export function WorkspaceShellProvider({
       ),
     [uploadedCategories]
   );
-  const isWorkspaceUnlocked = missingRequiredCategories.length === 0;
+  const allRequiredSatisfied = missingRequiredCategories.length === 0;
+  // Never show the "Setup Required" lock screen until the server has positively
+  // confirmed workspace overview (or live sources already prove all required categories exist).
+  const isVerifyingWorkspace = !allRequiredSatisfied && !knowledgeOverview;
+  const workspaceVerificationError = isVerifyingWorkspace && overviewQuery.isError;
+  const isWorkspaceUnlocked = allRequiredSatisfied;
+  const retryWorkspaceVerification = React.useCallback(() => {
+    void overviewQuery.refetch();
+  }, [overviewQuery]);
   const markCategoryUploaded = React.useCallback(
     (slug: KnowledgeCategorySlug) => {
       setUploadedCategories((prev) =>
@@ -245,9 +266,25 @@ export function WorkspaceShellProvider({
     enabled: canReadMembers,
   });
   const members = React.useMemo(() => membersQuery.data ?? [], [membersQuery.data]);
-  const [chatThreads, setChatThreads] = React.useState<ChatThreadSummary[]>(
-    () => [...CHAT_HISTORY_SEED]
-  );
+  const threadsQuery = useConversationThreads(userId, workspaceId, true);
+  const [optimisticThreads, setChatThreads] = React.useState<ChatThreadSummary[]>([]);
+  const chatThreads = React.useMemo<ChatThreadSummary[]>(() => {
+    const serverThreads: ChatThreadSummary[] = (threadsQuery.data ?? []).map((t) => ({
+      id: t.id,
+      title: t.title,
+      preview: `${t.turn_count} ${t.turn_count === 1 ? "turn" : "turns"} · ${t.default_audience === "internal" ? "Internal" : "Buyer-safe"}`,
+      timestamp: new Date(t.updated_at).toLocaleTimeString("en-IN", {
+        hour: "numeric",
+        minute: "2-digit",
+      }),
+    }));
+    const seen = new Set(serverThreads.map((t) => t.id));
+    const merged = [
+      ...optimisticThreads.filter((t) => !seen.has(t.id)),
+      ...serverThreads,
+    ];
+    return merged;
+  }, [optimisticThreads, threadsQuery.data]);
 
   const [requireApprovalFirst, setRequireApprovalFirst] = React.useState(true);
   const [alertsEnabled, setAlertsEnabled] = React.useState(true);
@@ -339,12 +376,16 @@ export function WorkspaceShellProvider({
   );
 
   const redirectToRequiredUpload = React.useCallback(() => {
+    if (isVerifyingWorkspace) {
+      showToast("Verifying workspace knowledge, please wait…");
+      return;
+    }
     const nextReq = missingRequiredCategories[0] ?? "company-info";
     showToast(
       "Upload Company Info & Products & Services first to unlock full app"
     );
     router.push(`${knowledgeRoute}/${nextReq}/upload`);
-  }, [knowledgeRoute, missingRequiredCategories, router, showToast]);
+  }, [isVerifyingWorkspace, knowledgeRoute, missingRequiredCategories, router, showToast]);
 
   const askAiInWorkspace = React.useCallback(
     (prompt: string) => {
@@ -638,6 +679,9 @@ export function WorkspaceShellProvider({
       uploadedCategories,
       missingRequiredCategories,
       isWorkspaceUnlocked,
+      isVerifyingWorkspace,
+      workspaceVerificationError,
+      retryWorkspaceVerification,
       markCategoryUploaded,
       schedules,
       setSchedules,
@@ -683,6 +727,9 @@ export function WorkspaceShellProvider({
       uploadedCategories,
       missingRequiredCategories,
       isWorkspaceUnlocked,
+      isVerifyingWorkspace,
+      workspaceVerificationError,
+      retryWorkspaceVerification,
       markCategoryUploaded,
       schedules,
       members,
@@ -731,6 +778,7 @@ export function WorkspaceShellProvider({
             <WorkspaceSidebar
               workspaceSlug={rawSlug}
               isWorkspaceUnlocked={isWorkspaceUnlocked}
+              isVerifyingWorkspace={isVerifyingWorkspace}
               currentPlanName="Starter Trial"
               threads={chatThreads}
               activeView={sidebarHighlightView}
@@ -1149,6 +1197,7 @@ export function WorkspaceShellProvider({
           drawerOpen={mobileSidebarOpen}
           workspaceSlug={rawSlug}
           isWorkspaceUnlocked={isWorkspaceUnlocked}
+          isVerifyingWorkspace={isVerifyingWorkspace}
           currentPlanName="Starter Trial"
           threads={chatThreads}
           activeView={sidebarHighlightView}

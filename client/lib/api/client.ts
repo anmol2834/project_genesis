@@ -16,6 +16,7 @@ export type WorkspaceCapability =
   | "diagnostics.read"
   | "diagnostics.run"
   | "knowledge.read"
+  | "knowledge.read_internal"
   | "knowledge.import"
   | "knowledge.publish";
 

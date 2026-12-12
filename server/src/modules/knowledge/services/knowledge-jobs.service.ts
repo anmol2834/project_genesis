@@ -17,7 +17,12 @@ import { DatabaseService } from '../../../infrastructure/database/database.servi
 import { withSystemWorkerContext } from '../../../infrastructure/database/rls/tenant-context.js';
 import { jsonb, one, q, redact, type Tx } from '../knowledge.db.js';
 
-export type KnowledgeJobKind = 'parse_import' | 'index_generation' | 'reindex_workspace';
+export type KnowledgeJobKind =
+  | 'parse_import'
+  | 'index_generation'
+  | 'reindex_workspace'
+  | 'enrich_capabilities'
+  | 'process_rfq';
 
 export interface KnowledgeJob {
   id: string;

@@ -56,8 +56,14 @@ export function useKnowledgeOverview() {
   return useQuery({
     queryKey: keys.overview(),
     queryFn: () => provider.getOverview(scope),
-    // Published sources become search-ready a little later: refresh while indexing.
-    refetchInterval: (query) => ((query.state.data?.counts?.indexingSources ?? 0) > 0 ? 4000 : false),
+    retry: 4,
+    retryDelay: (attemptIndex) => Math.min(1000 * 2 ** attemptIndex, 5000),
+    // Keep retrying automatically if initial verification hit a transient 503/network error,
+    // and refresh every 4s while published sources are still indexing.
+    refetchInterval: (query) => {
+      if (query.state.status === "error" && !query.state.data) return 3500;
+      return (query.state.data?.counts?.indexingSources ?? 0) > 0 ? 4000 : false;
+    },
   });
 }
 
@@ -67,6 +73,8 @@ export function useAllKnowledgeSources() {
   return useQuery({
     queryKey: [...keys.root, "all-sources"] as const,
     queryFn: () => provider.listAllSources(scope),
+    retry: 3,
+    retryDelay: (attemptIndex) => Math.min(1000 * 2 ** attemptIndex, 5000),
   });
 }
 

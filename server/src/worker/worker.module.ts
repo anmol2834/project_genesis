@@ -11,6 +11,7 @@ import { QueueModule } from '../infrastructure/queue/queue.module.js';
 import { StorageModule } from '../infrastructure/storage/storage.module.js';
 import { KnowledgeCoreModule } from '../modules/knowledge/knowledge-core.module.js';
 import { KnowledgeJobsService } from '../modules/knowledge/services/knowledge-jobs.service.js';
+import { RfqModule } from '../modules/rfq/rfq.module.js';
 import { DiagnosticProcessor } from './diagnostic.processor.js';
 
 @Module({
@@ -25,6 +26,7 @@ import { DiagnosticProcessor } from './diagnostic.processor.js';
     PdfModule,
     QueueModule,
     KnowledgeCoreModule,
+    RfqModule,
   ],
   providers: [DiagnosticProcessor],
 })

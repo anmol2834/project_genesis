@@ -1,13 +1,15 @@
-import { Body, Controller, Delete, Get, HttpCode, Inject, Param, Patch, Post, Put, Query, Req } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Inject, Param, Patch, Post, Put, Query, Req } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import type { FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { RequireWorkspace } from '../../../common/decorators/auth-policy.decorator.js';
 import { CurrentUser, CurrentWorkspace } from '../../../common/decorators/current.decorator.js';
+import { apiError } from '../../../common/utils/api-error.js';
 import type { AuthContext } from '../../identity/auth.types.js';
 import type { WorkspaceAccess } from '../../workspaces/workspace.types.js';
 import { KNOWLEDGE_CATEGORIES, VISIBILITIES } from '../domain/categories.js';
+import { KnowledgeCapabilityService } from '../services/knowledge-capability.service.js';
 import { KnowledgeIndexService } from '../services/knowledge-index.service.js';
 import { KnowledgeJobsService } from '../services/knowledge-jobs.service.js';
 import { KnowledgePublicationService } from '../services/knowledge-publication.service.js';
@@ -109,6 +111,17 @@ const manualSchema = z.discriminatedUnion('kind', [
 
 const requestIdOf = (request: FastifyRequest) => (typeof request.id === 'string' ? request.id : undefined);
 
+/**
+ * Derives authorized read projection from server-verified workspace capabilities.
+ * Callers cannot escalate from buyer to internal without `knowledge.read_internal`.
+ */
+function authorizeProjection(access: WorkspaceAccess, requested: 'buyer' | 'internal'): 'buyer' | 'internal' {
+  if (requested === 'internal' && !access.capabilities.includes('knowledge.read_internal')) {
+    throw apiError(HttpStatus.FORBIDDEN, 'internal_projection_denied', 'Your role does not permit viewing internal-only records.');
+  }
+  return requested;
+}
+
 @ApiTags('knowledge')
 @Controller({ path: 'workspaces/:workspaceId/knowledge', version: '1' })
 export class KnowledgeController {
@@ -118,6 +131,7 @@ export class KnowledgeController {
     @Inject(KnowledgePublicationService) private readonly publication: KnowledgePublicationService,
     @Inject(KnowledgeReadService) private readonly read: KnowledgeReadService,
     @Inject(KnowledgeIndexService) private readonly index: KnowledgeIndexService,
+    @Inject(KnowledgeCapabilityService) private readonly capabilities: KnowledgeCapabilityService,
     @Inject(KnowledgeRetrievalService) private readonly retrieval: KnowledgeRetrievalService,
     @Inject(KnowledgeJobsService) private readonly jobs: KnowledgeJobsService,
     @Inject(DatabaseService) private readonly database: DatabaseService,
@@ -348,7 +362,7 @@ export class KnowledgeController {
     })
     query: { min: string; max: string; currency: 'INR'; basis?: 'hourly'; projection: 'buyer' | 'internal'; cursor?: string; limit?: number },
   ) {
-    return this.retrieval.servicesByRate(access.workspaceId, query);
+    return this.retrieval.servicesByRate(access.workspaceId, { ...query, projection: authorizeProjection(access, query.projection) });
   }
 
   /** RFQ with many lines (up to 2,000) resolved in one call: codes, names, prices, stock. */
@@ -374,13 +388,25 @@ export class KnowledgeController {
     })
     body: { projection: 'buyer' | 'internal'; items: Array<{ ref?: string; query: string; quantity?: string }> },
   ) {
-    return this.retrieval.bulkLookup(access.workspaceId, body);
+    return this.retrieval.bulkLookup(access.workspaceId, { ...body, projection: authorizeProjection(access, body.projection) });
   }
 
   @RequireWorkspace('knowledge.read')
   @Get('retrieval/price')
-  price(@CurrentWorkspace() access: WorkspaceAccess, @Query({ schema: z.object({ q: z.string().trim().min(1).max(200), projection }) }) query: { q: string; projection: 'buyer' | 'internal' }) {
-    return this.retrieval.priceOf(access.workspaceId, query.q, query.projection);
+  price(
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Query({
+      schema: z.object({
+        q: z.string().trim().min(1).max(200),
+        quantity: z.string().regex(/^\d+(\.\d+)?$/).optional(),
+        projection,
+      }),
+    })
+    query: { q: string; quantity?: string; projection: 'buyer' | 'internal' },
+  ) {
+    return this.retrieval.priceOf(access.workspaceId, query.q, authorizeProjection(access, query.projection), {
+      quantity: query.quantity,
+    });
   }
 
   @RequireWorkspace('knowledge.read')
@@ -390,7 +416,7 @@ export class KnowledgeController {
     @Query({ schema: z.object({ familyId: uuid.optional(), family: z.string().trim().max(200).optional(), projection, cursor: z.string().max(400).optional(), limit: z.coerce.number().int().min(1).max(500).optional() }) })
     query: { familyId?: string; family?: string; projection: 'buyer' | 'internal'; cursor?: string; limit?: number },
   ) {
-    return this.retrieval.variants(access.workspaceId, query);
+    return this.retrieval.variants(access.workspaceId, { ...query, projection: authorizeProjection(access, query.projection) });
   }
 
   @RequireWorkspace('knowledge.read')
@@ -400,7 +426,7 @@ export class KnowledgeController {
     @Query({ schema: z.object({ entityId: uuid.optional(), q: z.string().trim().max(200).optional(), quantity: z.string().regex(/^\d+(\.\d+)?$/), projection }) })
     query: { entityId?: string; q?: string; quantity: string; projection: 'buyer' | 'internal' },
   ) {
-    return this.retrieval.availability(access.workspaceId, { entityId: query.entityId, query: query.q, quantity: query.quantity, projection: query.projection });
+    return this.retrieval.availability(access.workspaceId, { entityId: query.entityId, query: query.q, quantity: query.quantity, projection: authorizeProjection(access, query.projection) });
   }
 
   @RequireWorkspace('knowledge.read')
@@ -410,13 +436,111 @@ export class KnowledgeController {
     @Query({ schema: z.object({ minMinutes: z.coerce.number().positive().optional(), q: z.string().trim().max(200).optional(), projection }) })
     query: { minMinutes?: number; q?: string; projection: 'buyer' | 'internal' },
   ) {
-    return this.retrieval.continuousAirborne(access.workspaceId, { minMinutes: query.minMinutes, query: query.q, projection: query.projection });
+    return this.retrieval.continuousAirborne(access.workspaceId, { minMinutes: query.minMinutes, query: query.q, projection: authorizeProjection(access, query.projection) });
   }
 
   @RequireWorkspace('knowledge.read')
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
   @Get('retrieval/search')
   search(@CurrentWorkspace() access: WorkspaceAccess, @Query({ schema: z.object({ q: z.string().trim().min(1).max(500), projection, k: z.coerce.number().int().min(1).max(50).optional() }) }) query: { q: string; projection: 'buyer' | 'internal'; k?: number }) {
-    return this.retrieval.search(access.workspaceId, { query: query.q, projection: query.projection, k: query.k });
+    return this.retrieval.search(access.workspaceId, { query: query.q, projection: authorizeProjection(access, query.projection), k: query.k });
+  }
+
+  @RequireWorkspace('knowledge.read')
+  @Get('retrieval/evidence/:evidenceId')
+  async evidence(
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('evidenceId', { schema: uuid }) evidenceId: string,
+    @Query({ schema: z.object({ projection }) }) query: { projection: 'buyer' | 'internal' },
+  ) {
+    const ev = await this.retrieval.getEvidenceById(access.workspaceId, evidenceId, authorizeProjection(access, query.projection));
+    if (!ev) throw apiError(HttpStatus.NOT_FOUND, 'evidence_not_found', 'Evidence record not found or not accessible.');
+    return ev;
+  }
+
+  @RequireWorkspace('knowledge.read')
+  @Get('capabilities/concepts')
+  listCapabilityConcepts(
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Query({ schema: z.object({ reviewState: z.enum(['proposed', 'approved', 'rejected', 'deprecated']).optional(), q: z.string().trim().max(120).optional(), limit: z.coerce.number().int().min(1).max(200).optional() }) })
+    query: { reviewState?: string; q?: string; limit?: number },
+  ) {
+    return this.capabilities.listConcepts(access.workspaceId, { reviewState: query.reviewState, query: query.q, limit: query.limit });
+  }
+
+  @RequireWorkspace('knowledge.publish')
+  @Post('capabilities/concepts')
+  upsertCapabilityConcept(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Body({
+      schema: z.object({
+        conceptKey: z.string().trim().min(2).max(80),
+        label: z.string().trim().min(2).max(160),
+        task: z.string().trim().max(160).optional(),
+        objectNoun: z.string().trim().max(160).optional(),
+        definition: z.string().trim().max(600).optional(),
+        language: z.string().trim().max(16).optional(),
+        phrases: z.array(z.string().trim().min(1).max(160)).max(40).optional(),
+        exclusions: z.array(z.string().trim().min(1).max(160)).max(20).optional(),
+        parentConceptId: uuid.nullable().optional(),
+        reviewState: z.enum(['proposed', 'approved', 'rejected', 'deprecated']).optional(),
+      }),
+    })
+    body: {
+      conceptKey: string;
+      label: string;
+      task?: string;
+      objectNoun?: string;
+      definition?: string;
+      language?: string;
+      phrases?: string[];
+      exclusions?: string[];
+      parentConceptId?: string | null;
+      reviewState?: 'proposed' | 'approved' | 'rejected' | 'deprecated';
+    },
+    @Req() req: FastifyRequest,
+  ) {
+    return this.capabilities.upsertConcept(access.workspaceId, user.userId, body, requestIdOf(req)).then((res) => {
+      this.retrieval.invalidateWorkspaceCache(access.workspaceId);
+      return res;
+    });
+  }
+
+  @RequireWorkspace('knowledge.publish')
+  @Post('capabilities/links')
+  linkCapability(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Body({
+      schema: z.object({
+        entityId: uuid,
+        conceptId: uuid,
+        role: z.enum(['complete_offering', 'complete_equipment', 'accessory', 'spare_part', 'installation_service', 'subscription', 'support_process', 'component']).optional(),
+        polarity: z.enum(['supports', 'excludes', 'requires', 'conditional']).optional(),
+        conditions: z.record(z.string(), z.unknown()).optional(),
+        effectiveFrom: z.string().datetime().nullable().optional(),
+        effectiveTo: z.string().datetime().nullable().optional(),
+        evidenceId: uuid.nullable().optional(),
+        reviewState: z.enum(['proposed', 'approved', 'rejected']).optional(),
+      }),
+    })
+    body: {
+      entityId: string;
+      conceptId: string;
+      role?: 'complete_offering' | 'complete_equipment' | 'accessory' | 'spare_part' | 'installation_service' | 'subscription' | 'support_process' | 'component';
+      polarity?: 'supports' | 'excludes' | 'requires' | 'conditional';
+      conditions?: Record<string, unknown>;
+      effectiveFrom?: string | null;
+      effectiveTo?: string | null;
+      evidenceId?: string | null;
+      reviewState?: 'proposed' | 'approved' | 'rejected';
+    },
+    @Req() req: FastifyRequest,
+  ) {
+    return this.capabilities.linkEntityCapability(access.workspaceId, user.userId, body, requestIdOf(req)).then((res) => {
+      this.retrieval.invalidateWorkspaceCache(access.workspaceId);
+      return res;
+    });
   }
 }

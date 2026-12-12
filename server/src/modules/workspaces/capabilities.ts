@@ -12,6 +12,7 @@ export const WORKSPACE_CAPABILITIES = [
   'diagnostics.read',
   'diagnostics.run',
   'knowledge.read',
+  'knowledge.read_internal',
   'knowledge.import',
   'knowledge.publish',
 ] as const;
@@ -35,6 +36,7 @@ export const ROLE_CAPABILITIES: Record<WorkspaceRole, readonly WorkspaceCapabili
     'diagnostics.read',
     'diagnostics.run',
     'knowledge.read',
+    'knowledge.read_internal',
     'knowledge.import',
     'knowledge.publish',
   ],

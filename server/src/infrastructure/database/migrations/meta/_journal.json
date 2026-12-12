@@ -43,6 +43,13 @@
       "when": 1796542500000,
       "tag": "0005_knowledge_gc_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796542600000,
+      "tag": "0006_rag_chat_rfq",
+      "breakpoints": true
     }
   ]
 }

@@ -1,0 +1,277 @@
+import { Body, Controller, Get, HttpCode, HttpStatus, Inject, Param, Post, Put, Query, Req, Res } from '@nestjs/common';
+import { ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
+import type { FastifyReply, FastifyRequest } from 'fastify';
+import { z } from 'zod';
+import { RequireWorkspace } from '../../../common/decorators/auth-policy.decorator.js';
+import { CurrentUser, CurrentWorkspace } from '../../../common/decorators/current.decorator.js';
+import { apiError } from '../../../common/utils/api-error.js';
+import type { AuthContext } from '../../identity/auth.types.js';
+import type { WorkspaceAccess } from '../../workspaces/workspace.types.js';
+import { type Audience, turnInputSchema, type TurnInput } from '../dto/conversation.contracts.js';
+import { ConversationAttachmentService } from '../services/conversation-attachment.service.js';
+import { ConversationService } from '../services/conversation.service.js';
+
+const uuid = z.string().uuid();
+const audienceSchema = z.enum(['buyer', 'internal']).default('buyer');
+const idemKey = z.string().trim().regex(/^[A-Za-z0-9_:-]{6,120}$/);
+
+const requestIdOf = (req: FastifyRequest) => (typeof req.id === 'string' ? req.id : undefined);
+
+function authorizeAudience(access: WorkspaceAccess, requested: Audience): Audience {
+  if (requested === 'internal' && !access.capabilities.includes('knowledge.read_internal')) {
+    throw apiError(
+      HttpStatus.FORBIDDEN,
+      'internal_projection_denied',
+      'Your role does not permit viewing internal-only knowledge.',
+    );
+  }
+  return requested;
+}
+
+@ApiTags('conversations')
+@Controller({ path: 'workspaces/:workspaceId/conversations', version: '1' })
+export class ConversationsController {
+  constructor(
+    @Inject(ConversationService) private readonly conversations: ConversationService,
+    @Inject(ConversationAttachmentService) private readonly attachments: ConversationAttachmentService,
+  ) {}
+
+  /* ------------------------------------------------------ Threads ------- */
+
+  @RequireWorkspace('knowledge.read')
+  @Get('threads')
+  listThreads(
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Query({ schema: z.object({ limit: z.coerce.number().int().min(1).max(100).optional() }) }) query: { limit?: number },
+  ) {
+    return this.conversations.listThreads(access.workspaceId, query.limit);
+  }
+
+  @RequireWorkspace('knowledge.read')
+  @Post('threads')
+  createThread(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Body({
+      schema: z.object({
+        title: z.string().trim().min(1).max(140).optional(),
+        defaultAudience: audienceSchema,
+      }),
+    })
+    body: { title?: string; defaultAudience: Audience },
+  ) {
+    const audience = authorizeAudience(access, body.defaultAudience);
+    return this.conversations.createThread(access.workspaceId, user.userId, {
+      title: body.title,
+      defaultAudience: audience,
+      channel: 'workspace_chat',
+    });
+  }
+
+  @RequireWorkspace('knowledge.read')
+  @Get('threads/:threadId')
+  getThread(
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('threadId', { schema: uuid }) threadId: string,
+    @Query({ schema: z.object({ audience: audienceSchema }) }) query: { audience: Audience },
+  ) {
+    return this.conversations.getThread(access.workspaceId, threadId, authorizeAudience(access, query.audience));
+  }
+
+  /* --------------------------------------------------- Attachments ------ */
+
+  @RequireWorkspace('knowledge.read')
+  @Post('attachments/grant')
+  grantAttachment(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Body({
+      schema: z.object({
+        fileName: z.string().trim().min(1).max(255),
+        sizeBytes: z.number().int().positive(),
+        contentType: z.string().trim().max(120).optional(),
+        sha256: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
+        threadId: uuid.nullable().optional(),
+        idempotencyKey: idemKey,
+      }),
+    })
+    body: {
+      fileName: string;
+      sizeBytes: number;
+      contentType?: string;
+      sha256?: string;
+      threadId?: string | null;
+      idempotencyKey: string;
+    },
+    @Req() req: FastifyRequest,
+  ) {
+    return this.attachments.grant(access.workspaceId, user.userId, body, requestIdOf(req));
+  }
+
+  @RequireWorkspace('knowledge.read')
+  @Put('attachments/:attachmentId/content')
+  uploadAttachmentBytes(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('attachmentId', { schema: uuid }) attachmentId: string,
+    @Req() req: FastifyRequest,
+  ) {
+    const raw = req.body;
+    const buffer = Buffer.isBuffer(raw) ? raw : typeof raw === 'string' ? Buffer.from(raw, 'utf8') : Buffer.alloc(0);
+    return this.attachments.uploadBytes(access.workspaceId, user.userId, attachmentId, buffer);
+  }
+
+  @RequireWorkspace('knowledge.read')
+  @Post('attachments/:attachmentId/finalize')
+  @HttpCode(200)
+  finalizeAttachment(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('attachmentId', { schema: uuid }) attachmentId: string,
+    @Req() req: FastifyRequest,
+  ) {
+    return this.attachments.finalize(access.workspaceId, user.userId, attachmentId, requestIdOf(req));
+  }
+
+  /* -------------------------------------------------------- Turns ------- */
+
+  @RequireWorkspace('knowledge.read')
+  @Throttle({ default: { limit: 40, ttl: 60_000 } })
+  @Post('turns')
+  submitTurn(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Body({ schema: turnInputSchema }) body: TurnInput,
+  ) {
+    const effectiveAudience = authorizeAudience(access, body.requestedAudience);
+    return this.conversations.submitTurn(
+      {
+        workspaceId: access.workspaceId,
+        actorId: user.userId,
+        effectiveAudience,
+        capabilities: access.capabilities,
+        currentTime: new Date().toISOString(),
+        channel: 'workspace_chat',
+      },
+      body,
+    );
+  }
+
+  @RequireWorkspace('knowledge.read')
+  @Get('turns/:turnId')
+  getTurn(
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('turnId', { schema: uuid }) turnId: string,
+    @Query({ schema: z.object({ audience: audienceSchema }) }) query: { audience: Audience },
+  ) {
+    return this.conversations.getTurn(access.workspaceId, turnId, authorizeAudience(access, query.audience));
+  }
+
+  /**
+   * Resumable turn progress events: supports both SSE (default) and JSON
+   * polling fallback (`?format=json&afterSeq=0`).
+   */
+  @RequireWorkspace('knowledge.read')
+  @Get('turns/:turnId/events')
+  async turnEvents(
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('turnId', { schema: uuid }) turnId: string,
+    @Query({
+      schema: z.object({
+        audience: audienceSchema,
+        afterSeq: z.coerce.number().int().min(0).default(0),
+        format: z.enum(['sse', 'json']).default('json'),
+      }),
+    })
+    query: { audience: Audience; afterSeq: number; format: 'sse' | 'json' },
+    @Res() reply: FastifyReply,
+  ) {
+    const audience = authorizeAudience(access, query.audience);
+    const events = await this.conversations.listTurnEvents(access.workspaceId, turnId, audience, query.afterSeq);
+    if (query.format === 'json') {
+      return reply.send({ turnId, afterSeq: query.afterSeq, events });
+    }
+    const ssePayload = events
+      .map((e) => `id: ${e.seq}\nevent: ${e.event_type}\ndata: ${JSON.stringify(e)}\n\n`)
+      .join('');
+    return reply
+      .header('Content-Type', 'text/event-stream; charset=utf-8')
+      .header('Cache-Control', 'no-cache, no-transform')
+      .send(ssePayload || `: heartbeat\n\n`);
+  }
+
+  @RequireWorkspace('knowledge.read')
+  @Post('turns/:turnId/cancel')
+  @HttpCode(200)
+  cancelTurn(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('turnId', { schema: uuid }) turnId: string,
+  ) {
+    return this.conversations.cancelTurn(access.workspaceId, user.userId, turnId);
+  }
+
+  @RequireWorkspace('knowledge.read')
+  @Post('turns/:turnId/retry')
+  @HttpCode(200)
+  retryTurn(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('turnId', { schema: uuid }) turnId: string,
+    @Body({
+      schema: z.object({
+        requestedAudience: audienceSchema,
+        requirementIds: z.array(z.string().min(1).max(60)).max(20).optional(),
+      }),
+    })
+    body: { requestedAudience: Audience; requirementIds?: string[] },
+  ) {
+    const effectiveAudience = authorizeAudience(access, body.requestedAudience);
+    return this.conversations.retryTurn(
+      {
+        workspaceId: access.workspaceId,
+        actorId: user.userId,
+        effectiveAudience,
+        capabilities: access.capabilities,
+        currentTime: new Date().toISOString(),
+        channel: 'workspace_chat',
+      },
+      turnId,
+      body.requirementIds,
+    );
+  }
+
+  @RequireWorkspace('knowledge.read')
+  @Post('turns/:turnId/buyer-draft')
+  @HttpCode(200)
+  buyerSafeDraft(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('turnId', { schema: uuid }) turnId: string,
+    @Body({ schema: z.object({ sourceAudience: audienceSchema }) }) body: { sourceAudience: Audience },
+  ) {
+    const sourceAudience = authorizeAudience(access, body.sourceAudience);
+    return this.conversations.buildBuyerSafeDraftFromTurn(
+      {
+        workspaceId: access.workspaceId,
+        actorId: user.userId,
+        effectiveAudience: sourceAudience,
+        capabilities: access.capabilities,
+        currentTime: new Date().toISOString(),
+        channel: 'workspace_chat',
+      },
+      turnId,
+    );
+  }
+
+  @RequireWorkspace('knowledge.read')
+  @Get('evidence/:evidenceId')
+  evidence(
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('evidenceId', { schema: uuid }) evidenceId: string,
+    @Query({ schema: z.object({ audience: audienceSchema }) }) query: { audience: Audience },
+  ) {
+    return this.conversations.getAuthorizedEvidence(access.workspaceId, evidenceId, authorizeAudience(access, query.audience));
+  }
+}

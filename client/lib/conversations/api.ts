@@ -1,0 +1,356 @@
+import { apiRequest, apiUploadBinary, buildProxyUrl } from "@/lib/api/client";
+
+export type Audience = "buyer" | "internal";
+
+export interface ConversationThreadItem {
+  id: string;
+  title: string;
+  channel: "workspace_chat" | "whatsapp" | "email";
+  default_audience: Audience;
+  active_revision: number;
+  created_at: string;
+  updated_at: string;
+  turn_count: number;
+}
+
+export interface EvidenceRef {
+  sourceId: string | null;
+  sourceVersionId: string | null;
+  entityId: string | null;
+  factId: string | null;
+  evidenceId: string;
+  locator: string | null;
+  observedAt: string | null;
+  visibility: string;
+}
+
+export interface TurnClaim {
+  requirementId: string;
+  subjectId: string | null;
+  subjectCode: string | null;
+  subjectTitle: string | null;
+  field: string;
+  typedValue: string;
+  unit: string | null;
+  currency?: string | null;
+  basis?: string | null;
+  verdict: "supported" | "conditional" | "contradicted" | "unknown" | "conflicting" | "stale";
+  reason?: string | null;
+  evidenceRefs: EvidenceRef[];
+}
+
+export interface TurnGap {
+  requirementId: string;
+  kind: string;
+  message: string;
+  retryable: boolean;
+  candidates?: Array<{ entityId: string; code: string; title: string }>;
+}
+
+export interface BranchOutcome {
+  requirementId: string;
+  route: string;
+  status: "ok" | "empty" | "degraded" | "error" | "skipped";
+  candidates: number;
+  coverage: "complete" | "partial" | "none";
+  duration: number;
+  safeError: string | null;
+}
+
+export interface TurnAction {
+  kind: string;
+  label: string;
+  targetId?: string | null;
+  requiresApproval?: boolean;
+}
+
+export interface TurnResult {
+  revision: number;
+  status: "completed" | "partial" | "failed" | "cancelled";
+  answerText: string;
+  answerLanguage: "en" | "hi" | "hinglish";
+  branchOutcomes: BranchOutcome[];
+  supportedClaims: TurnClaim[];
+  conditionalClaims: TurnClaim[];
+  gaps: TurnGap[];
+  clarification: string | null;
+  actions: TurnAction[];
+  coverage: {
+    totalRequirements: number;
+    verifiedRequirements: number;
+    partialRequirements: number;
+    failedRequirements: number;
+    degraded: boolean;
+  };
+  displayedEntityIds: string[];
+  rfqJobId: string | null;
+  sourceVersions: string[];
+}
+
+export interface PersistedTurn {
+  id: string;
+  threadId: string;
+  parentTurnId: string | null;
+  turnOrdinal: number;
+  requestId: string;
+  channel: "workspace_chat" | "whatsapp" | "email";
+  requestedAudience: Audience;
+  effectiveAudience: Audience;
+  messageText: string;
+  attachmentIds: string[];
+  status: string;
+  revision: number;
+  answerText: string | null;
+  answerLanguage: string;
+  displayedEntityIds: string[];
+  result: TurnResult | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface ThreadDetailResponse {
+  id: string;
+  title: string;
+  channel: string;
+  defaultAudience: Audience;
+  activeRevision: number;
+  createdAt: string;
+  updatedAt: string;
+  turns: PersistedTurn[];
+}
+
+export interface AuthorizedEvidenceDetail {
+  id: string;
+  source_id: string;
+  source_version_id: string;
+  source_name: string;
+  category_slug: string;
+  locator_type: string;
+  sheet_name: string | null;
+  cell_address: string | null;
+  row_ordinal: number | null;
+  header_path: string[];
+  page: number | null;
+  paragraph: number | null;
+  heading_path: string[];
+  field_key: string | null;
+  raw_value: string | null;
+  display_value: string | null;
+  normalized_value: string | null;
+  visibility: string;
+  reviewed_at: string;
+}
+
+export interface RfqJobView {
+  id: string;
+  threadId: string | null;
+  turnId: string | null;
+  attachmentId: string | null;
+  effectiveAudience: Audience;
+  status: string;
+  totalRegions: number;
+  totalLines: number;
+  processedLines: number;
+  verifiedCount: number;
+  clarificationCount: number;
+  unmatchedCount: number;
+  failedCount: number;
+  summaryText: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+export interface RfqLineItemView {
+  lineId: string;
+  lineOrdinal: number;
+  lineKey: string;
+  sheetName: string | null;
+  pageNumber: number | null;
+  rowOrdinal: number | null;
+  rawText: string;
+  extractedCode: string | null;
+  extractedDescription: string;
+  quantity: string | null;
+  unit: string | null;
+  status: string;
+  routeUsed: string | null;
+  candidateCode: string | null;
+  candidateTitle: string | null;
+  commercialSummary: Record<string, unknown>;
+  verdict: string;
+  missingData: string[];
+  nextAction: string | null;
+  evidenceRefs: Array<{ evidenceId: string; field?: string }>;
+}
+
+export interface RfqLinesPage {
+  total: number;
+  page: number;
+  pageSize: number;
+  items: RfqLineItemView[];
+}
+
+function randomId(prefix: string): string {
+  const rand =
+    typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID().replace(/-/g, "").slice(0, 16)
+      : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}_${rand}`;
+}
+
+export function listConversationThreads(workspaceId: string, limit = 40): Promise<ConversationThreadItem[]> {
+  return apiRequest<ConversationThreadItem[]>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/conversations/threads?limit=${limit}`,
+  );
+}
+
+export function getConversationThread(
+  workspaceId: string,
+  threadId: string,
+  audience: Audience,
+): Promise<ThreadDetailResponse> {
+  return apiRequest<ThreadDetailResponse>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/conversations/threads/${encodeURIComponent(threadId)}?audience=${audience}`,
+  );
+}
+
+export function submitConversationTurn(
+  workspaceId: string,
+  input: {
+    requestId?: string;
+    threadId?: string;
+    parentTurnId?: string | null;
+    message: string;
+    attachmentIds?: string[];
+    requestedAudience: Audience;
+  },
+): Promise<PersistedTurn> {
+  return apiRequest<PersistedTurn>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/conversations/turns`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        requestId: input.requestId ?? randomId("turn"),
+        threadId: input.threadId,
+        parentTurnId: input.parentTurnId ?? null,
+        message: input.message,
+        attachmentIds: input.attachmentIds ?? [],
+        requestedAudience: input.requestedAudience,
+      }),
+    },
+  );
+}
+
+export function retryConversationTurn(
+  workspaceId: string,
+  turnId: string,
+  requestedAudience: Audience,
+  requirementIds?: string[],
+): Promise<PersistedTurn> {
+  return apiRequest<PersistedTurn>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/conversations/turns/${encodeURIComponent(turnId)}/retry`,
+    {
+      method: "POST",
+      body: JSON.stringify({ requestedAudience, requirementIds }),
+    },
+  );
+}
+
+export function cancelConversationTurn(workspaceId: string, turnId: string): Promise<{ cancelled: boolean }> {
+  return apiRequest<{ cancelled: boolean }>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/conversations/turns/${encodeURIComponent(turnId)}/cancel`,
+    { method: "POST" },
+  );
+}
+
+export function getAuthorizedEvidence(
+  workspaceId: string,
+  evidenceId: string,
+  audience: Audience,
+): Promise<AuthorizedEvidenceDetail> {
+  return apiRequest<AuthorizedEvidenceDetail>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/conversations/evidence/${encodeURIComponent(evidenceId)}?audience=${audience}`,
+  );
+}
+
+export async function uploadConversationAttachment(
+  workspaceId: string,
+  file: File,
+  options?: { threadId?: string | null; onProgress?: (pct: number) => void },
+): Promise<{ attachmentId: string; fileName: string; format: string; status: string }> {
+  const grant = await apiRequest<{
+    attachmentId: string;
+    uploadPath: string;
+    fileName: string;
+    format: string;
+  }>(`/workspaces/${encodeURIComponent(workspaceId)}/conversations/attachments/grant`, {
+    method: "POST",
+    body: JSON.stringify({
+      fileName: file.name,
+      sizeBytes: file.size,
+      contentType: file.type || "application/octet-stream",
+      threadId: options?.threadId ?? null,
+      idempotencyKey: randomId("att"),
+    }),
+  });
+
+  await apiUploadBinary(grant.uploadPath, file, {
+    contentType: "application/octet-stream",
+    onProgress: ({ pct }) => {
+      if (options?.onProgress) {
+        options.onProgress(Math.min(95, Math.round(pct)));
+      }
+    },
+  });
+
+  const finalized = await apiRequest<{ id: string; fileName: string; format: string; status: string }>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/conversations/attachments/${encodeURIComponent(grant.attachmentId)}/finalize`,
+    { method: "POST" },
+  );
+  options?.onProgress?.(100);
+  return {
+    attachmentId: finalized.id,
+    fileName: finalized.fileName,
+    format: finalized.format,
+    status: finalized.status,
+  };
+}
+
+export function getRfqJob(workspaceId: string, rfqJobId: string, audience: Audience): Promise<RfqJobView> {
+  return apiRequest<RfqJobView>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/rfqs/${encodeURIComponent(rfqJobId)}?audience=${audience}`,
+  );
+}
+
+export function listRfqLines(
+  workspaceId: string,
+  rfqJobId: string,
+  audience: Audience,
+  params: { status?: string; page: number; pageSize?: number },
+): Promise<RfqLinesPage> {
+  const qs = new URLSearchParams({
+    audience,
+    page: String(params.page),
+    pageSize: String(params.pageSize ?? 25),
+  });
+  if (params.status) qs.set("status", params.status);
+  return apiRequest<RfqLinesPage>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/rfqs/${encodeURIComponent(rfqJobId)}/lines?${qs.toString()}`,
+  );
+}
+
+export function retryRfqJob(workspaceId: string, rfqJobId: string): Promise<{ retriedLines: number }> {
+  return apiRequest<{ retriedLines: number }>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/rfqs/${encodeURIComponent(rfqJobId)}/retry`,
+    { method: "POST" },
+  );
+}
+
+export function getRfqExportUrl(workspaceId: string, rfqJobId: string, audience: Audience): string {
+  return buildProxyUrl(
+    `/workspaces/${encodeURIComponent(workspaceId)}/rfqs/${encodeURIComponent(rfqJobId)}/export?audience=${audience}`,
+  );
+}
