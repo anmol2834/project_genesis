@@ -2,6 +2,7 @@ import * as React from "react";
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { WorkspaceClientView } from "@/components/workspace/WorkspaceClientView";
+import { WorkspaceRouteSkeleton } from "@/components/workspace/WorkspaceRouteSkeleton";
 
 // Rendered only inside the access gate in app/w/[slug]/layout.tsx, which renders a
 // sign-in redirect or "Workspace unavailable" instead of this page when the
@@ -18,21 +19,7 @@ export const metadata: Metadata = {
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function WorkspaceLoadingFallback() {
-  return (
-    <div
-      style={{
-        minHeight: "100dvh",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        background: "var(--surface-hero)",
-        color: "var(--text-secondary)",
-        fontSize: "0.9rem",
-      }}
-    >
-      Loading isolated workspace…
-    </div>
-  );
+  return <WorkspaceRouteSkeleton label="Loading isolated workspace…" />;
 }
 
 async function WorkspaceRootGate({

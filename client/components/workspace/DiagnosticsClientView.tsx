@@ -167,7 +167,7 @@ export function DiagnosticsClientView() {
     : null;
 
   return (
-    <main className="mx-auto flex min-h-dvh max-w-4xl flex-col gap-6 px-6 py-10">
+    <main className="mx-auto flex h-full w-full flex-1 min-w-0 max-w-4xl flex-col gap-6 overflow-y-auto px-6 py-10">
       <header className="flex flex-wrap items-center justify-between gap-4 border-b pb-4">
         <div>
           <p className="text-xs uppercase tracking-wider text-muted-foreground">

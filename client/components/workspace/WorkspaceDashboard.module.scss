@@ -676,6 +676,19 @@
 // --------------------------------------------------------------------------
 // CENTER WORKSPACE COLUMN (TOP HEADER + SCROLL STAGE + BOTTOM COMPOSER)
 // --------------------------------------------------------------------------
+// --------------------------------------------------------------------------
+// CENTER MAIN STAGE (FLEX-GROWS & LOCKS RIGHT INSPECTOR COLUMN ALIGNMENT)
+// --------------------------------------------------------------------------
+.shellCenterSlot {
+  position: relative;
+  z-index: 3;
+  flex: 1 1 0%;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+}
+
 .centerStage {
   position: relative;
   z-index: 3;

@@ -850,7 +850,7 @@ export function WorkspaceShellProvider({
           ) : null}
 
           {/* Center Main Workspace / Nested Route Stage */}
-          {children}
+          <div className={styles.shellCenterSlot}>{children}</div>
 
           {/* Desktop Right Inspector Card */}
           <WorkspaceInspector

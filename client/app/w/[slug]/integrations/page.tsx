@@ -1,6 +1,7 @@
 import * as React from "react";
 import type { Metadata } from "next";
 import { IntegrationsCenterView } from "@/components/workspace/IntegrationsCenterView";
+import { WorkspaceRouteSkeleton } from "@/components/workspace/WorkspaceRouteSkeleton";
 
 // Rendered only inside the access gate in app/w/[slug]/layout.tsx, which renders a
 // sign-in redirect or "Workspace unavailable" instead of this page when the
@@ -17,20 +18,7 @@ export const metadata: Metadata = {
 export default function WorkspaceIntegrationsPage() {
   return (
     <React.Suspense
-      fallback={
-        <div
-          style={{
-            flex: 1,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            color: "var(--text-secondary)",
-            fontSize: "0.9rem",
-          }}
-        >
-          Loading Integrations…
-        </div>
-      }
+      fallback={<WorkspaceRouteSkeleton label="Loading Integrations…" />}
     >
       <IntegrationsCenterView />
     </React.Suspense>

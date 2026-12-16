@@ -1,6 +1,7 @@
 import * as React from "react";
 import type { Metadata } from "next";
 import { RfqQuotesCenterView } from "@/components/workspace/RfqQuotesCenterView";
+import { WorkspaceRouteSkeleton } from "@/components/workspace/WorkspaceRouteSkeleton";
 
 // Rendered inside the protected workspace gate in app/w/[slug]/layout.tsx.
 export const instant = false;
@@ -14,20 +15,7 @@ export const metadata: Metadata = {
 export default function WorkspaceRfqsPage() {
   return (
     <React.Suspense
-      fallback={
-        <div
-          style={{
-            flex: 1,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            color: "var(--text-secondary)",
-            fontSize: "0.9rem",
-          }}
-        >
-          Loading RFQ &amp; Draft Quotes…
-        </div>
-      }
+      fallback={<WorkspaceRouteSkeleton label="Loading RFQ & Draft Quotes…" />}
     >
       <RfqQuotesCenterView />
     </React.Suspense>

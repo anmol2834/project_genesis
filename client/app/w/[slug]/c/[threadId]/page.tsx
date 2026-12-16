@@ -2,6 +2,7 @@ import * as React from "react";
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { WorkspaceClientView } from "@/components/workspace/WorkspaceClientView";
+import { WorkspaceRouteSkeleton } from "@/components/workspace/WorkspaceRouteSkeleton";
 
 // Rendered inside the workspace gate in app/w/[slug]/layout.tsx.
 export const instant = false;
@@ -15,21 +16,7 @@ export const metadata: Metadata = {
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function ThreadLoadingFallback() {
-  return (
-    <div
-      style={{
-        minHeight: "100dvh",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        background: "var(--surface-hero)",
-        color: "var(--text-secondary)",
-        fontSize: "0.9rem",
-      }}
-    >
-      Loading isolated conversation…
-    </div>
-  );
+  return <WorkspaceRouteSkeleton label="Loading isolated conversation…" />;
 }
 
 async function WorkspaceThreadGate({

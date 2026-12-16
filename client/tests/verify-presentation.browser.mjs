@@ -13,6 +13,9 @@ const serverRequire = createRequire(path.join(repoRoot, 'server', 'package.json'
 const esbuild = serverRequire('esbuild');
 const { chromium } = serverRequire('playwright');
 
+const clientRequire = createRequire(path.join(clientDir, 'package.json'));
+const sass = clientRequire('sass');
+
 function makeAliasPlugin() {
   return {
     name: 'client-alias-and-css-modules',
@@ -25,7 +28,7 @@ function makeAliasPlugin() {
         });
       });
 
-      build.onResolve({ filter: /\.module\.css$/ }, (args) => {
+      build.onResolve({ filter: /\.module\.s?css$/ }, (args) => {
         const resolved = path.isAbsolute(args.path)
           ? args.path
           : path.resolve(args.resolveDir, args.path);
@@ -34,7 +37,7 @@ function makeAliasPlugin() {
 
       build.onLoad({ filter: /.*/, namespace: 'css-module' }, () => ({
         contents:
-          'export default new Proxy({}, { get(_t, prop) { return "cm_" + String(prop); } });',
+          'export default new Proxy({}, { get(_t, prop) { return String(prop); } });',
         loader: 'js',
       }));
 
@@ -63,7 +66,6 @@ function makeAliasPlugin() {
 }
 
 // 1) Pure Node verification of real TypeScript modules (turn-presentation.ts + BrowseCatalogCards.tsx)
-const clientRequire = createRequire(path.join(clientDir, 'package.json'));
 const logicOut = await esbuild.build({
   stdin: {
     contents: `
@@ -484,6 +486,8 @@ const uiBundle = await esbuild.build({
       import { FormattedEmailCard } from './components/workspace/WorkspaceDomainCards.tsx';
       import { BrowseCatalogCards } from './components/workspace/BrowseCatalogCards.tsx';
       import { WorkspaceAccessProvider } from './components/workspace/WorkspaceAccessContext.tsx';
+      import { WorkspaceRouteSkeleton } from './components/workspace/WorkspaceRouteSkeleton.tsx';
+      import dashStyles from './components/workspace/WorkspaceDashboard.module.scss';
       import { persistedTurnToMessages, emailBlockToDraftView, stripEvidenceTags, serializePresentationTableMarkdown } from './components/workspace/turn-presentation.ts';
 
       window.__clipboardCopied = [];
@@ -575,8 +579,11 @@ const uiBundle = await esbuild.build({
         ].join('\\n');
 
         return React.createElement(
-          'div',
-          { style: { maxWidth: '880px', margin: '0 auto', padding: '16px', fontFamily: 'sans-serif' } },
+          React.Fragment,
+          null,
+          React.createElement(
+            'div',
+            { style: { maxWidth: '880px', margin: '0 auto', padding: '16px', fontFamily: 'sans-serif' } },
           React.createElement('section', { id: 'help-section' },
             React.createElement(MarkdownMessageRenderer, { text: stripEvidenceTags(helpMd), animate: false })
           ),
@@ -611,6 +618,21 @@ const uiBundle = await esbuild.build({
               onQuoteStarted: () => {},
               onInspectEvidence: () => {},
             })
+          )
+          ),
+          React.createElement('section', { id: 'shell-skeleton-probe', className: dashStyles.workspaceBackdrop },
+            React.createElement('aside', { id: 'probe-left', className: dashStyles.leftSidebarCard }, 'Sidebar'),
+            React.createElement('div', { id: 'probe-slot', className: dashStyles.shellCenterSlot },
+              React.createElement(WorkspaceRouteSkeleton, { label: 'Loading isolated conversation…' })
+            ),
+            React.createElement('aside', { id: 'probe-right', className: dashStyles.rightInspectorCard }, 'Inspector')
+          ),
+          React.createElement('section', { id: 'shell-bare-probe', className: dashStyles.workspaceBackdrop },
+            React.createElement('aside', { id: 'bare-left', className: dashStyles.leftSidebarCard }, 'Sidebar'),
+            React.createElement('div', { id: 'bare-slot', className: dashStyles.shellCenterSlot },
+              React.createElement('div', null, 'Loading…')
+            ),
+            React.createElement('aside', { id: 'bare-right', className: dashStyles.rightInspectorCard }, 'Inspector')
           )
         );
       }
@@ -657,6 +679,10 @@ function collectBuiltCss(dir) {
 }
 
 const builtCss = collectBuiltCss(path.join(clientDir, '.next', 'static'));
+const workspaceDashboardCss = sass.compile(
+  path.join(clientDir, 'components', 'workspace', 'WorkspaceDashboard.module.scss'),
+  { loadPaths: [clientDir] },
+).css;
 const browserJs = uiBundle.outputFiles[0].text;
 const html = `<!doctype html>
 <html>
@@ -665,6 +691,7 @@ const html = `<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ProxiPilot Presentation DOM Verification</title>
   <style>${builtCss}</style>
+  <style>${workspaceDashboardCss}</style>
   <style>
     * { box-sizing: border-box; }
     body { margin: 0; padding: 0; background: #fff; color: #111; }
@@ -759,7 +786,32 @@ try {
   assert.equal(await startBtn.isDisabled(), false, 'Start quote enables after selecting a catalog item');
   assert.match((await startBtn.textContent()) ?? '', /Start quote \(1\)/);
 
-  // Desktop viewport overflow check
+  // Desktop viewport overflow + 3-column shell alignment check during Suspense fallback
+  const shellGeometry = await page.evaluate(() => {
+    const left = document.getElementById('probe-left')?.getBoundingClientRect();
+    const slot = document.getElementById('probe-slot')?.getBoundingClientRect();
+    const main = document.querySelector('#probe-slot main')?.getBoundingClientRect();
+    const right = document.getElementById('probe-right')?.getBoundingClientRect();
+    const bareSlot = document.getElementById('bare-slot')?.getBoundingClientRect();
+    const bareRight = document.getElementById('bare-right')?.getBoundingClientRect();
+    return {
+      leftW: left?.width ?? 0,
+      slotW: slot?.width ?? 0,
+      mainW: main?.width ?? 0,
+      mainH: main?.height ?? 0,
+      rightW: right?.width ?? 0,
+      rightRight: right?.right ?? 0,
+      bareSlotW: bareSlot?.width ?? 0,
+      bareRightRight: bareRight?.right ?? 0,
+    };
+  });
+  assert.ok(shellGeometry.slotW >= 800, `shellCenterSlot must fill middle column, got ${shellGeometry.slotW}`);
+  assert.ok(shellGeometry.mainW >= 800, `WorkspaceRouteSkeleton must fill full center width, got ${shellGeometry.mainW}`);
+  assert.ok(shellGeometry.mainH <= 900, `WorkspaceRouteSkeleton must not overflow 100dvh, got ${shellGeometry.mainH}`);
+  assert.ok(shellGeometry.rightRight >= 1400, `Right Inspector must stay pinned to right edge, got ${shellGeometry.rightRight}`);
+  assert.ok(shellGeometry.bareSlotW >= 800, `Even unflexed fallback must not squeeze right inspector, got ${shellGeometry.bareSlotW}`);
+  assert.ok(shellGeometry.bareRightRight >= 1400, `Right Inspector pinned with unflexed child, got ${shellGeometry.bareRightRight}`);
+
   const desktopOverflow = await page.evaluate(
     () => document.documentElement.scrollWidth <= window.innerWidth + 2,
   );
@@ -767,6 +819,10 @@ try {
 
   // Mobile responsive viewport check (390x844)
   await page.setViewportSize({ width: 390, height: 844 });
+  const mobileShellMainW = await page.evaluate(
+    () => document.querySelector('#probe-slot main')?.getBoundingClientRect().width ?? 0,
+  );
+  assert.ok(mobileShellMainW >= 360, `Mobile skeleton should span full viewport card width, got ${mobileShellMainW}`);
   const mobileOverflow = await page.evaluate(
     () => document.documentElement.scrollWidth <= window.innerWidth + 2,
   );
