@@ -5,6 +5,7 @@ import { CacheModule } from '../infrastructure/cache/cache.module.js';
 import { DatabaseModule } from '../infrastructure/database/database.module.js';
 import { DocumentsModule } from '../infrastructure/documents/documents.module.js';
 import { AppLoggerModule } from '../infrastructure/logger/logger.module.js';
+import { MailModule } from '../infrastructure/mail/mail.module.js';
 import { PdfModule } from '../infrastructure/pdf/pdf.module.js';
 import { OutboxRelayService } from '../infrastructure/queue/outbox/outbox-relay.service.js';
 import { QueueModule } from '../infrastructure/queue/queue.module.js';
@@ -24,6 +25,7 @@ import { DiagnosticProcessor } from './diagnostic.processor.js';
     DocumentsModule,
     AiModule,
     PdfModule,
+    MailModule,
     QueueModule,
     KnowledgeCoreModule,
     RfqModule,
