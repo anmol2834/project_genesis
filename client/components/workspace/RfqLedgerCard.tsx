@@ -1,12 +1,13 @@
 "use client";
 
 import * as React from "react";
-import { Download, RefreshCw, ChevronLeft, ChevronRight, FileSpreadsheet } from "lucide-react";
+import { Download, RefreshCw, ChevronLeft, ChevronRight, FileSpreadsheet, ClipboardCheck } from "lucide-react";
 import {
   type Audience,
   getRfqExportUrl,
   retryRfqJob,
 } from "@/lib/conversations/api";
+import { createQuoteReview } from "@/lib/commercial/api";
 import { useRfqJob, useRfqLines } from "@/lib/conversations/hooks";
 import { describeApiError } from "@/lib/api/errors";
 
@@ -16,6 +17,7 @@ interface RfqLedgerCardProps {
   rfqJobId: string;
   audience: Audience;
   onInspectEvidence: (evidenceId: string) => void;
+  onReviewCreated?: (reviewId: string) => void;
   onToast: (msg: string) => void;
 }
 
@@ -33,16 +35,34 @@ export function RfqLedgerCard({
   rfqJobId,
   audience,
   onInspectEvidence,
+  onReviewCreated,
   onToast,
 }: RfqLedgerCardProps) {
   const [statusFilter, setStatusFilter] = React.useState("all");
   const [page, setPage] = React.useState(1);
   const [retrying, setRetrying] = React.useState(false);
+  const [creatingReview, setCreatingReview] = React.useState(false);
 
   const jobQuery = useRfqJob(userId, workspaceId, rfqJobId, audience);
   const linesQuery = useRfqLines(userId, workspaceId, rfqJobId, audience, statusFilter, page);
   const job = jobQuery.data;
   const lines = linesQuery.data;
+
+  const handleCreateReview = async () => {
+    setCreatingReview(true);
+    try {
+      const review = await createQuoteReview(workspaceId, {
+        rfqJobId,
+        audience,
+      });
+      onToast(`Opened collaborative quote review (r${review.revision}) with ${review.lines.length} line(s)`);
+      onReviewCreated?.(review.id);
+    } catch (err) {
+      onToast(describeApiError(err, "Could not create quote review from this RFQ"));
+    } finally {
+      setCreatingReview(false);
+    }
+  };
 
   const handleRetry = async () => {
     setRetrying(true);
@@ -76,7 +96,7 @@ export function RfqLedgerCard({
     >
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "8px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-          <FileSpreadsheet size={16} color="#6366f1" aria-hidden="true" />
+          <FileSpreadsheet size={16} color="var(--selected-violet-accent)" aria-hidden="true" />
           <strong>RFQ Batch Ledger</strong>
           {job ? (
             <span
@@ -87,18 +107,46 @@ export function RfqLedgerCard({
                 borderRadius: "999px",
                 background:
                   job.status === "completed"
-                    ? "rgba(16,185,129,0.12)"
+                    ? "var(--quote-approved-bg)"
                     : job.status === "failed"
-                      ? "rgba(239,68,68,0.12)"
-                      : "rgba(99,102,241,0.12)",
-                color: job.status === "completed" ? "#059669" : job.status === "failed" ? "#dc2626" : "#4f46e5",
+                      ? "var(--quote-conflict-bg)"
+                      : "var(--selected-violet-bg)",
+                color:
+                  job.status === "completed"
+                    ? "var(--quote-approved-fg)"
+                    : job.status === "failed"
+                      ? "var(--quote-conflict-fg)"
+                      : "var(--selected-violet-fg)",
               }}
             >
               {job.status} · {job.processedLines}/{job.totalLines} lines
             </span>
           ) : null}
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+          {job && job.totalLines > 0 ? (
+            <button
+              type="button"
+              onClick={() => void handleCreateReview()}
+              disabled={creatingReview}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "4px",
+                padding: "4px 10px",
+                borderRadius: "8px",
+                border: "1px solid var(--selected-violet-border)",
+                background: "var(--selected-violet-bg)",
+                color: "var(--selected-violet-fg)",
+                fontSize: "0.74rem",
+                fontWeight: 600,
+                cursor: creatingReview ? "wait" : "pointer",
+              }}
+            >
+              <ClipboardCheck size={12} aria-hidden="true" />
+              <span>{creatingReview ? "Opening Review…" : "Open Quote Review"}</span>
+            </button>
+          ) : null}
           {job && (job.failedCount > 0 || job.unmatchedCount > 0) ? (
             <button
               type="button"
@@ -147,7 +195,7 @@ export function RfqLedgerCard({
           <span>Verified: <strong>{job.verifiedCount}</strong></span>
           <span>Clarification: <strong>{job.clarificationCount}</strong></span>
           <span>Unmatched: <strong>{job.unmatchedCount}</strong></span>
-          {job.failedCount > 0 ? <span style={{ color: "#dc2626" }}>Failed: <strong>{job.failedCount}</strong></span> : null}
+          {job.failedCount > 0 ? <span style={{ color: "var(--quote-conflict-fg)" }}>Failed: <strong>{job.failedCount}</strong></span> : null}
         </div>
       ) : null}
 
@@ -166,9 +214,9 @@ export function RfqLedgerCard({
               fontSize: "0.72rem",
               fontWeight: 600,
               cursor: "pointer",
-              border: "1px solid var(--border-subtle, #e2e8f0)",
-              background: statusFilter === tab.id ? "#4f46e5" : "transparent",
-              color: statusFilter === tab.id ? "#fff" : "var(--text-secondary)",
+              border: "1px solid var(--border-default)",
+              background: statusFilter === tab.id ? "var(--accent-solid-bg)" : "transparent",
+              color: statusFilter === tab.id ? "var(--accent-solid-fg)" : "var(--text-secondary)",
             }}
           >
             {tab.label}

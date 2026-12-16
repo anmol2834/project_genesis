@@ -137,6 +137,14 @@ export interface KnowledgeUploadLimits {
   storageConfigured: boolean;
 }
 
+export interface KnowledgeReadinessResponse {
+  workspaceId: string;
+  companyInfoCompleted: boolean;
+  productsOrServicesCompleted: boolean;
+  isWorkspaceUnlocked: boolean;
+  missingRequiredCategories: readonly ("company-info" | "products-services")[];
+}
+
 export interface KnowledgeOverviewResponse {
   workspaceId: string;
   workspaceSlug: string;

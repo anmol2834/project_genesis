@@ -49,6 +49,7 @@ import {
   CategoryIconBadge,
   EmptyCategoryIllustration,
 } from "./KnowledgeIllustrations";
+import { WorkspaceRestrictedCard } from "./WorkspaceRestrictedCard";
 import { KnowledgeEvidenceDrawer } from "./KnowledgeEvidenceDrawer";
 import {
   CommercialValueCell,
@@ -141,6 +142,7 @@ export function KnowledgeCategoryDetailView() {
     status,
     page,
     pageSize: 10,
+    enabled: permissions.canManage,
   });
 
   const sourceItems = React.useMemo(
@@ -177,6 +179,7 @@ export function KnowledgeCategoryDetailView() {
     sourceId: activeSourceId,
     pageSize: BATCH_SIZE,
     search: debouncedRecordSearch,
+    enabled: permissions.canManage,
   });
 
   // If the URL ?sourceId=... no longer exists (e.g. just deleted), switch smoothly
@@ -298,6 +301,21 @@ export function KnowledgeCategoryDetailView() {
   const effectiveEvidence = selectedEvidence ?? defaultEvidence;
   const baseKnowledgePath = `/w/${encodeURIComponent(rawSlug)}/knowledge`;
 
+  if (!permissions.canManage) {
+    return (
+      <div className={styles.knowledgeStage}>
+        <div className={styles.knowledgeFrame}>
+          <WorkspaceRestrictedCard
+            title="Knowledge & Catalog is locked"
+            description="Only Owners and Admins can inspect individual sources, catalog rows, or uploaded files."
+            secondaryHref={`/w/${encodeURIComponent(rawSlug)}/settings/security`}
+            secondaryLabel="Security & 2FA"
+          />
+        </div>
+      </div>
+    );
+  }
+
   if (!categoryMeta) {
     return (
       <div className={styles.knowledgeStage}>
@@ -350,7 +368,7 @@ export function KnowledgeCategoryDetailView() {
             </button>
             <Link
               href={baseKnowledgePath}
-              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[var(--border-default)] dark:bg-[var(--surface-tile)] dark:text-[var(--text-primary)] dark:hover:bg-[var(--surface-tile-hover)]"
               aria-label="Back to Knowledge Hub"
             >
               <ArrowLeft className="h-4 w-4" />
@@ -390,7 +408,7 @@ export function KnowledgeCategoryDetailView() {
         <div ref={scrollerRef} className={styles.knowledgeScroller}>
           <div className="mx-auto flex w-full min-w-0 max-w-6xl flex-col gap-5">
           {/* Search & Filters */}
-          <div className="flex flex-col gap-3 rounded-2xl border border-slate-200/80 bg-white/95 p-3.5 shadow-2xs sm:flex-row sm:items-center sm:justify-between dark:border-slate-800 dark:bg-slate-950/80">
+          <div className="flex flex-col gap-3 rounded-2xl border border-slate-200/80 bg-white/95 p-3.5 shadow-2xs sm:flex-row sm:items-center sm:justify-between dark:border-[var(--border-default)] dark:bg-[var(--surface-card)]">
             <label className="relative flex-1">
               <span className="sr-only">Search {displayLabel}</span>
               <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -401,7 +419,7 @@ export function KnowledgeCategoryDetailView() {
                   updateUrlParams({ q: e.target.value || null, page: "1" })
                 }
                 placeholder={`Search ${categoryMeta.shortLabel}…`}
-                className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-slate-50 pr-3 pl-9 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-400 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-slate-50 pr-3 pl-9 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-400 focus:outline-none dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
               />
             </label>
 
@@ -418,7 +436,7 @@ export function KnowledgeCategoryDetailView() {
                   className={`min-h-[34px] rounded-xl border px-3 py-1 text-xs font-medium transition-colors ${
                     status === opt.key
                       ? "border-slate-900 bg-slate-900 text-white dark:border-slate-100 dark:bg-slate-100 dark:text-slate-900"
-                      : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                      : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[var(--border-default)] dark:bg-[var(--surface-tile)] dark:text-[var(--text-secondary)] dark:hover:bg-[var(--surface-tile-hover)]"
                   }`}
                 >
                   {opt.label}
@@ -430,7 +448,7 @@ export function KnowledgeCategoryDetailView() {
           {/* Empty State vs Populated Split View */}
           {!sourcesQuery.isLoading &&
           (sourcesQuery.data?.items.length ?? 0) === 0 ? (
-            <section className="flex flex-col items-center justify-center rounded-2xl border border-slate-200/80 bg-white/95 px-6 py-12 text-center shadow-xs dark:border-slate-800 dark:bg-slate-950/80">
+            <section className="flex flex-col items-center justify-center rounded-2xl border border-slate-200/80 bg-white/95 px-6 py-12 text-center shadow-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-card)]">
               <EmptyCategoryIllustration />
               <h2 className="mt-4 text-base font-semibold text-slate-900 dark:text-slate-100">
                 No entries in {displayLabel} yet
@@ -451,18 +469,18 @@ export function KnowledgeCategoryDetailView() {
               <div className="min-w-0 space-y-4">
                 <section
                   aria-label="Uploaded files and sources"
-                  className="rounded-2xl border border-slate-200/90 bg-white/95 p-3.5 shadow-xs dark:border-slate-800 dark:bg-slate-950/80"
+                  className="rounded-2xl border border-slate-200/90 bg-white/95 p-3.5 shadow-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-card)]"
                 >
                   <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-300">
+                      <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-[var(--text-secondary)]">
                         Files &amp; Sources ({sourcesQuery.data?.total ?? 0})
                       </h2>
                       {sourceItems.length > 1 && (
                         <button
                           type="button"
                           onClick={() => setSourcesExpanded((v) => !v)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-[var(--border-default)] dark:bg-[var(--surface-tile)] dark:text-[var(--text-secondary)] dark:hover:bg-[var(--surface-tile-hover)]"
                         >
                           {sourcesExpanded ? (
                             <>
@@ -523,8 +541,8 @@ export function KnowledgeCategoryDetailView() {
                           key={src.sourceId}
                           className={`rounded-xl border px-3 py-2.5 transition-colors ${
                             isSelected
-                              ? "border-slate-900 bg-slate-50/90 dark:border-slate-300 dark:bg-slate-900/80"
-                              : "border-slate-200 bg-white hover:bg-slate-50/60 dark:border-slate-800 dark:bg-slate-950/60"
+                              ? "border-slate-900 bg-slate-50/90 dark:border-[var(--selected-violet-border)] dark:bg-[var(--surface-tile)]"
+                              : "border-slate-200 bg-white hover:bg-slate-50/60 dark:border-[var(--border-default)] dark:bg-[var(--surface-sheet-muted)] dark:hover:bg-[var(--surface-tile)]"
                           }`}
                         >
                           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
@@ -620,7 +638,7 @@ export function KnowledgeCategoryDetailView() {
                                     onClick={() =>
                                       toggleSourcePin.mutate(src.sourceId, { onError: (error) => showToast(describeApiError(error, "Could not update the pin")) })
                                     }
-                                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-[var(--border-default)] dark:bg-[var(--surface-tile)] dark:text-[var(--text-secondary)]"
                                   >
                                     {src.pinnedByUser ? (
                                       <PinOff className="h-3.5 w-3.5 text-amber-600" />
@@ -660,7 +678,7 @@ export function KnowledgeCategoryDetailView() {
                                         type="button"
                                         aria-label="Delete source"
                                         onClick={() => setConfirmDeleteId(src.sourceId)}
-                                        className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 hover:border-rose-200 hover:text-rose-600 dark:border-slate-700 dark:bg-slate-900"
+                                        className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 hover:border-rose-200 hover:text-rose-600 dark:border-[var(--border-default)] dark:bg-[var(--surface-tile)] dark:text-[var(--text-secondary)]"
                                       >
                                         <Trash2 className="h-3.5 w-3.5" />
                                       </button>
@@ -680,14 +698,14 @@ export function KnowledgeCategoryDetailView() {
                 {selectedSource && (
                     <section
                       aria-label="Listed items"
-                      className="rounded-2xl border border-slate-200/90 bg-white/95 p-4 shadow-xs dark:border-slate-800 dark:bg-slate-950/80"
+                      className="rounded-2xl border border-slate-200/90 bg-white/95 p-4 shadow-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-card)]"
                     >
                       <div className="mb-3 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
                         <div className="flex min-w-0 flex-wrap items-center gap-2">
-                          <h2 className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          <h2 className="truncate text-sm font-semibold text-slate-900 dark:text-[var(--text-primary)]">
                             Items · {selectedSource.displayName}
                           </h2>
-                          <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                          <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-slate-600 dark:border-[var(--border-default)] dark:bg-[var(--surface-tile)] dark:text-[var(--text-secondary)]">
                             Showing {allRecords.length.toLocaleString()} of{" "}
                             {totalRecords.toLocaleString()}
                           </span>
@@ -701,7 +719,7 @@ export function KnowledgeCategoryDetailView() {
                               value={recordSearchInput}
                               onChange={(e) => setRecordSearchInput(e.target.value)}
                               placeholder="Search items, code, details…"
-                              className="min-h-[34px] w-full rounded-xl border border-slate-200 bg-slate-50 pr-7 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-400 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                              className="min-h-[34px] w-full rounded-xl border border-slate-200 bg-slate-50 pr-7 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-400 focus:outline-none dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                             />
                             {recordSearchInput ? (
                               <button
@@ -721,7 +739,7 @@ export function KnowledgeCategoryDetailView() {
                                 `Summarize entries from "${selectedSource.displayName}".`
                               )
                             }
-                            className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                            className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:border-[var(--border-default)] dark:bg-[var(--surface-tile)] dark:text-[var(--text-primary)] dark:hover:bg-[var(--surface-tile-hover)]"
                           >
                             <Sparkles className="h-3.5 w-3.5 text-amber-500" />
                             Ask AI
@@ -730,25 +748,25 @@ export function KnowledgeCategoryDetailView() {
                       </div>
 
                       {sourceDetailQuery.isLoading ? (
-                        <div className="flex items-center justify-center gap-2 rounded-xl border border-slate-200/80 bg-slate-50/50 py-10 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-400">
+                        <div className="flex items-center justify-center gap-2 rounded-xl border border-slate-200/80 bg-slate-50/50 py-10 text-xs text-slate-500 dark:border-[var(--border-default)] dark:bg-[var(--surface-sheet-muted)] dark:text-[var(--text-secondary)]">
                           <Loader2 className="h-4 w-4 animate-spin text-indigo-500" />
                           <span>Loading items…</span>
                         </div>
                       ) : allRecords.length === 0 && debouncedRecordSearch ? (
-                        <div className="rounded-xl border border-dashed border-slate-200 px-4 py-8 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                        <div className="rounded-xl border border-dashed border-slate-200 px-4 py-8 text-center text-xs text-slate-500 dark:border-[var(--border-default)] dark:bg-[var(--surface-sheet-muted)] dark:text-[var(--text-secondary)]">
                           <p>
                             No items matched &ldquo;{debouncedRecordSearch}&rdquo;.
                           </p>
                           <button
                             type="button"
                             onClick={() => setRecordSearchInput("")}
-                            className="mt-2 inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                            className="mt-2 inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-[var(--border-default)] dark:bg-[var(--surface-tile)] dark:text-[var(--text-primary)]"
                           >
                             Clear search
                           </button>
                         </div>
                       ) : allRecords.length === 0 ? (
-                        <div className="flex flex-col items-center gap-2.5 rounded-xl border border-dashed border-slate-200 px-4 py-8 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                        <div className="flex flex-col items-center gap-2.5 rounded-xl border border-dashed border-slate-200 px-4 py-8 text-center text-xs text-slate-500 dark:border-[var(--border-default)] dark:bg-[var(--surface-sheet-muted)] dark:text-[var(--text-secondary)]">
                           {selectedSource.importState === "failed" ? (
                             <>
                               <AlertTriangle className="h-5 w-5 text-rose-500" />
@@ -787,7 +805,7 @@ export function KnowledgeCategoryDetailView() {
                               )}
                             <Link
                               href={`${baseKnowledgePath}/${categoryMeta.slug}/upload`}
-                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-[var(--border-default)] dark:bg-[var(--surface-tile)] dark:text-[var(--text-primary)]"
                             >
                               <Plus className="h-3.5 w-3.5" />
                               Upload File
@@ -796,20 +814,20 @@ export function KnowledgeCategoryDetailView() {
                         </div>
                       ) : (
                         <>
-                          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+                          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-[var(--border-default)]">
                             <table className="w-full border-collapse text-left text-xs">
-                              <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:bg-slate-900 dark:text-slate-400">
+                              <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:bg-[var(--surface-sheet-header)] dark:text-[var(--text-secondary)]">
                                 <tr>
                                   <th className="px-2.5 py-2">Item &amp; Details</th>
                                   <th className="px-2.5 py-2">Rate / Stock / Tax</th>
                                   <th className="px-2.5 py-2 text-right">Source</th>
                                 </tr>
                               </thead>
-                              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                              <tbody className="divide-y divide-slate-200 dark:divide-[var(--border-subtle)]">
                                 {allRecords.map((rec) => (
                                   <tr
                                     key={rec.recordId}
-                                    className={`hover:bg-slate-50/70 dark:hover:bg-slate-900/50 ${
+                                    className={`hover:bg-slate-50/70 dark:hover:bg-[var(--surface-tile)] ${
                                       effectiveEvidence?.evidenceId ===
                                       rec.evidence.evidenceId
                                         ? "bg-amber-50/40 dark:bg-amber-950/20"
@@ -860,7 +878,7 @@ export function KnowledgeCategoryDetailView() {
                                           setSelectedEvidence(rec.evidence);
                                           setMobileEvidenceOpen(true);
                                         }}
-                                        className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                                        className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-[var(--border-default)] dark:bg-[var(--surface-tile)] dark:text-[var(--text-primary)] dark:hover:bg-[var(--surface-tile-hover)]"
                                       >
                                         <Eye className="h-3.5 w-3.5" />
                                         Inspect
@@ -905,7 +923,7 @@ export function KnowledgeCategoryDetailView() {
                               <button
                                 type="button"
                                 onClick={() => void fetchNextPage()}
-                                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-4 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:border-indigo-300 hover:bg-indigo-50/50 hover:text-indigo-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-4 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:border-indigo-300 hover:bg-indigo-50/50 hover:text-indigo-700 dark:border-[var(--border-default)] dark:bg-[var(--surface-tile)] dark:text-[var(--text-primary)] dark:hover:bg-[var(--surface-tile-hover)]"
                               >
                                 Load more (
                                 {(totalRecords - allRecords.length).toLocaleString()}{" "}

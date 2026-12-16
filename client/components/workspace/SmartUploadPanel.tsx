@@ -330,7 +330,7 @@ export function SmartUploadPanel({ canUpload }: { canUpload: boolean }) {
           className={`group flex w-full cursor-pointer flex-col gap-3 rounded-xl border-2 border-dashed px-4 py-3.5 text-left transition-all sm:flex-row sm:items-center sm:justify-between ${
             dragging
               ? "border-indigo-500 bg-indigo-500/[0.07] dark:bg-indigo-500/[0.12]"
-              : "border-border bg-slate-50/75 hover:border-indigo-400/70 hover:bg-indigo-500/[0.03] dark:bg-slate-900/45 dark:hover:border-indigo-500/60"
+              : "border-border bg-slate-50/75 hover:border-indigo-400/70 hover:bg-indigo-500/[0.03] dark:border-[var(--border-default)] dark:bg-[var(--surface-sheet-muted)] dark:hover:border-indigo-400/70"
           }`}
         >
           <div className="flex min-w-0 items-center gap-3">
@@ -383,7 +383,7 @@ export function SmartUploadPanel({ canUpload }: { canUpload: boolean }) {
                 return (
                   <li
                     key={item.id}
-                    className="flex flex-col gap-2 rounded-xl border border-border bg-slate-50/75 p-2.5 sm:flex-row sm:items-center dark:bg-slate-900/50"
+                    className="flex flex-col gap-2 rounded-xl border border-border bg-slate-50/75 p-2.5 sm:flex-row sm:items-center dark:border-[var(--border-default)] dark:bg-[var(--surface-tile)]"
                   >
                     <div className="flex min-w-0 flex-1 items-center gap-2.5">
                       <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border bg-card text-indigo-600 dark:text-indigo-400">

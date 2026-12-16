@@ -21,6 +21,7 @@ export function knowledgeQueryKeys(userId: string, workspaceId: string) {
   const root = ["u", userId, "workspace", workspaceId, "knowledge"] as const;
   return {
     root,
+    readiness: () => [...root, "readiness"] as const,
     overview: () => [...root, "overview"] as const,
     categoryList: (
       categorySlug: KnowledgeCategorySlug,
@@ -39,23 +40,39 @@ export function knowledgeQueryKeys(userId: string, workspaceId: string) {
   };
 }
 
+/** Lightweight setup readiness status allowed for all workspace roles. */
+export function useKnowledgeReadiness(options?: { enabled?: boolean }) {
+  const { provider, scope } = useKnowledgeContext();
+  const keys = knowledgeQueryKeys(scope.userId, scope.workspaceId);
+  return useQuery({
+    queryKey: keys.readiness(),
+    queryFn: () => provider.getReadiness(scope),
+    enabled: options?.enabled ?? true,
+    retry: 3,
+    retryDelay: (attemptIndex) => Math.min(1000 * 2 ** attemptIndex, 5000),
+    staleTime: 30_000,
+  });
+}
+
 /** Effective upload limits from the server, shown before any transfer. */
-export function useUploadLimits() {
+export function useUploadLimits(options?: { enabled?: boolean }) {
   const { provider, scope } = useKnowledgeContext();
   const keys = knowledgeQueryKeys(scope.userId, scope.workspaceId);
   return useQuery({
     queryKey: keys.uploadLimits(),
     queryFn: () => provider.getUploadLimits(scope),
+    enabled: options?.enabled ?? true,
     staleTime: 5 * 60_000,
   });
 }
 
-export function useKnowledgeOverview() {
+export function useKnowledgeOverview(options?: { enabled?: boolean }) {
   const { provider, scope } = useKnowledgeContext();
   const keys = knowledgeQueryKeys(scope.userId, scope.workspaceId);
   return useQuery({
     queryKey: keys.overview(),
     queryFn: () => provider.getOverview(scope),
+    enabled: options?.enabled ?? true,
     retry: 4,
     retryDelay: (attemptIndex) => Math.min(1000 * 2 ** attemptIndex, 5000),
     // Keep retrying automatically if initial verification hit a transient 503/network error,
@@ -67,12 +84,13 @@ export function useKnowledgeOverview() {
   });
 }
 
-export function useAllKnowledgeSources() {
+export function useAllKnowledgeSources(options?: { enabled?: boolean }) {
   const { provider, scope } = useKnowledgeContext();
   const keys = knowledgeQueryKeys(scope.userId, scope.workspaceId);
   return useQuery({
     queryKey: [...keys.root, "all-sources"] as const,
     queryFn: () => provider.listAllSources(scope),
+    enabled: options?.enabled ?? true,
     retry: 3,
     retryDelay: (attemptIndex) => Math.min(1000 * 2 ** attemptIndex, 5000),
   });
@@ -84,6 +102,7 @@ export function useCategorySources(params: {
   status: string;
   page: number;
   pageSize?: number;
+  enabled?: boolean;
 }) {
   const { provider, scope } = useKnowledgeContext();
   const pageSize = params.pageSize ?? 20;
@@ -96,6 +115,7 @@ export function useCategorySources(params: {
       params.page,
       pageSize
     ),
+    enabled: params.enabled ?? true,
     queryFn: () =>
       provider.listCategorySources(scope, {
         categorySlug: params.categorySlug,
@@ -112,6 +132,7 @@ export function useSourceDetail(params: {
   page?: number;
   pageSize?: number;
   search?: string;
+  enabled?: boolean;
 }) {
   const { provider, scope } = useKnowledgeContext();
   const page = params.page ?? 1;
@@ -120,7 +141,7 @@ export function useSourceDetail(params: {
   const keys = knowledgeQueryKeys(scope.userId, scope.workspaceId);
   return useQuery({
     queryKey: keys.sourceDetail(params.sourceId ?? "none", page, pageSize, search),
-    enabled: Boolean(params.sourceId),
+    enabled: Boolean(params.sourceId) && (params.enabled ?? true),
     queryFn: () => {
       if (!params.sourceId) return Promise.resolve(null);
       return provider.getSourceDetail(scope, {
@@ -138,6 +159,7 @@ export function useInfiniteSourceDetail(params: {
   sourceId: string | null;
   pageSize?: number;
   search?: string;
+  enabled?: boolean;
 }) {
   const { provider, scope } = useKnowledgeContext();
   const pageSize = params.pageSize ?? 50;
@@ -145,7 +167,7 @@ export function useInfiniteSourceDetail(params: {
   const keys = knowledgeQueryKeys(scope.userId, scope.workspaceId);
   return useInfiniteQuery({
     queryKey: keys.sourceDetailInfinite(params.sourceId ?? "none", pageSize, search),
-    enabled: Boolean(params.sourceId),
+    enabled: Boolean(params.sourceId) && (params.enabled ?? true),
     initialPageParam: 1,
     queryFn: ({ pageParam }) => {
       if (!params.sourceId) return Promise.resolve(null);
@@ -167,13 +189,13 @@ export function useInfiniteSourceDetail(params: {
   });
 }
 
-export function useImportRun(importId: string) {
+export function useImportRun(importId: string, options?: { enabled?: boolean }) {
   const { provider, scope } = useKnowledgeContext();
   const keys = knowledgeQueryKeys(scope.userId, scope.workspaceId);
   return useQuery({
     queryKey: keys.importRun(importId),
     queryFn: () => provider.getImportRun(scope, importId),
-    enabled: Boolean(importId),
+    enabled: Boolean(importId) && (options?.enabled ?? true),
     // Parsing, auto-publishing, and vector indexing run on the worker: poll rapidly until settled.
     refetchInterval: (query) => {
       const run = query.state.data;

@@ -11,6 +11,12 @@ export interface ConversationThreadItem {
   created_at: string;
   updated_at: string;
   turn_count: number;
+  created_by?: string | null;
+  created_by_name?: string | null;
+  created_by_email?: string | null;
+  created_by_role?: string | null;
+  is_own_thread?: boolean;
+  can_reply?: boolean;
 }
 
 export interface EvidenceRef {
@@ -24,11 +30,95 @@ export interface EvidenceRef {
   visibility: string;
 }
 
+export type TurnTask =
+  | "platform_help"
+  | "company_info"
+  | "support_qa"
+  | "compose_email"
+  | "edit_draft"
+  | "compare_options"
+  | "catalog_browse"
+  | "exact_lookup"
+  | "start_or_resume_quote"
+  | "attachment_summary"
+  | "attachment_rfq"
+  | "pagination"
+  | "clarification"
+  | "acknowledgment";
+
+export type PresentationCatalogMode = "none" | "read_only" | "select_for_quote";
+
+export interface PresentationTableData {
+  caption?: string | null;
+  headers: string[];
+  rows: string[][];
+  entityIds?: Array<string | null>;
+  evidenceIds?: Array<string | null>;
+}
+
+export type PresentationBlock =
+  | {
+      type: "paragraph";
+      markdown: string;
+    }
+  | {
+      type: "bullet_list";
+      title?: string | null;
+      items: string[];
+    }
+  | {
+      type: "ordered_steps";
+      title?: string | null;
+      steps: string[];
+    }
+  | {
+      type: "comparison_table";
+      title?: string | null;
+      headers: string[];
+      rows: string[][];
+      entityIds?: Array<string | null>;
+      evidenceIds?: Array<string | null>;
+    }
+  | {
+      type: "email_draft";
+      recipient: string | null;
+      subject: string;
+      toneLabel?: string | null;
+      language: "en" | "hi" | "hinglish";
+      greeting: string;
+      paragraphs: string[];
+      inlineTable?: PresentationTableData | null;
+      closing: string;
+      signOff: string;
+      copyText: string;
+      referencedEntityIds?: string[];
+    }
+  | {
+      type: "clarification";
+      question: string;
+      options?: string[];
+    }
+  | {
+      type: "catalog_reference";
+      title?: string | null;
+      mode: PresentationCatalogMode;
+      entityIds: string[];
+    };
+
+export interface TurnPresentation {
+  version: 1;
+  task: TurnTask;
+  language: "en" | "hi" | "hinglish";
+  catalogMode: PresentationCatalogMode;
+  blocks: PresentationBlock[];
+}
+
 export interface TurnClaim {
   requirementId: string;
   subjectId: string | null;
   subjectCode: string | null;
   subjectTitle: string | null;
+  entityKind?: string | null;
   field: string;
   typedValue: string;
   unit: string | null;
@@ -64,11 +154,90 @@ export interface TurnAction {
   requiresApproval?: boolean;
 }
 
+export type WorkflowActionKind =
+  | "select_items"
+  | "enter_quantities"
+  | "verify_stock"
+  | "resolve_shortfall"
+  | "provide_quote_details"
+  | "upload_logo"
+  | "review_quote"
+  | "download_draft_pdf"
+  | "recover_legacy_selection";
+
+export interface WorkflowNextAction {
+  id: string;
+  kind: WorkflowActionKind;
+  reason: string;
+  lineIds: string[];
+  allowedChoices: string[];
+  canSkip: boolean;
+  dependencyVersion: string;
+  payload: Record<string, unknown>;
+}
+
+export interface WorkflowInteractionContract {
+  workflowId: string;
+  reviewId: string | null;
+  draftId?: string | null;
+  revision: number;
+  state: "idle" | "needs_selection" | "needs_quantities" | "needs_decision" | "review_ready" | "draft_ready" | "completed";
+  actionState: "proposed" | "committed" | "skipped" | "superseded";
+  nextAction: WorkflowNextAction | null;
+  receipt?: Record<string, unknown> | null;
+}
+
+export interface BrowseCatalogItemView {
+  entityId: string;
+  code: string;
+  title: string;
+  entityKind: string;
+  unitPriceDisplay: string | null;
+  unitPriceNumeric: number | null;
+  currency: string | null;
+  unit: string | null;
+  basis: string | null;
+  evidenceId: string | null;
+  verdict: "supported" | "conditional";
+  brand?: string | null;
+  itemType?: string | null;
+  availability?: string | null;
+  details?: string | null;
+}
+
+export interface SettledActionReceiptView {
+  actionId: string;
+  workflowId: string;
+  reviewId: string | null;
+  kind: WorkflowActionKind;
+  state: "committed" | "skipped" | "superseded";
+  revision: number;
+  summary: string;
+  settledAt: string | null;
+}
+
+export interface LegacyRecoveryPreview {
+  turnId: string;
+  createdAt: string;
+  rawMessage: string;
+  parsedLines: Array<{ sku: string; quantity: string | null; unit: string | null }>;
+  laterSelectionNote: string | null;
+}
+
+export interface ThreadWorkflowResponse {
+  workflow: WorkflowInteractionContract | null;
+  settledReceipts: SettledActionReceiptView[];
+  legacyRecoveryPreview: LegacyRecoveryPreview | null;
+  canWrite?: boolean;
+}
+
 export interface TurnResult {
   revision: number;
   status: "completed" | "partial" | "failed" | "cancelled";
+  task?: TurnTask;
   answerText: string;
   answerLanguage: "en" | "hi" | "hinglish";
+  presentation?: TurnPresentation;
   branchOutcomes: BranchOutcome[];
   supportedClaims: TurnClaim[];
   conditionalClaims: TurnClaim[];
@@ -85,6 +254,8 @@ export interface TurnResult {
   displayedEntityIds: string[];
   rfqJobId: string | null;
   sourceVersions: string[];
+  workflow?: WorkflowInteractionContract | null;
+  browseItems?: BrowseCatalogItemView[];
 }
 
 export interface PersistedTurn {
@@ -116,6 +287,12 @@ export interface ThreadDetailResponse {
   channel: string;
   defaultAudience: Audience;
   activeRevision: number;
+  createdBy?: string | null;
+  createdByName?: string | null;
+  createdByEmail?: string | null;
+  createdByRole?: string | null;
+  isOwnThread?: boolean;
+  canReply?: boolean;
   createdAt: string;
   updatedAt: string;
   turns: PersistedTurn[];

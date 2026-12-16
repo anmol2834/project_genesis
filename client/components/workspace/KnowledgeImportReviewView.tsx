@@ -37,6 +37,7 @@ import { useBusinessType } from "./WorkspaceAccessContext";
 import { KnowledgeEvidenceDrawer } from "./KnowledgeEvidenceDrawer";
 import { KnowledgeIngestionProgress } from "./KnowledgeIngestionProgress";
 import { ImportLifecycleBadge } from "./knowledge-ui";
+import { WorkspaceRestrictedCard } from "./WorkspaceRestrictedCard";
 import styles from "./KnowledgeCenter.module.scss";
 
 /** Notes about decisions the server made on its own (shown, never asked). */
@@ -92,7 +93,7 @@ export function KnowledgeImportReviewView() {
     showToast,
   } = useWorkspaceShell();
   const { permissions } = useKnowledgeContext();
-  const importQuery = useImportRun(importId);
+  const importQuery = useImportRun(importId, { enabled: permissions.canManage });
   // A failed review edit is rolled back by refetching the import (see hooks);
   // say why, e.g. a teammate changed it first (409) or the role lacks access.
   const reportReviewError = React.useCallback(
@@ -160,6 +161,19 @@ export function KnowledgeImportReviewView() {
   );
   const categoryLabel = (slug: string, fallback: string) =>
     slug === "products-services" ? business.catalogLabel : fallback;
+
+  if (!permissions.canManage) {
+    return (
+      <div className={styles.knowledgeStage}>
+        <div className={styles.knowledgeFrame}>
+          <WorkspaceRestrictedCard
+            title="Import review is locked"
+            description="Reviewing spreadsheet mappings and publishing knowledge imports is restricted to Owners and Admins."
+          />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className={styles.knowledgeStage}>

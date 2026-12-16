@@ -3,12 +3,12 @@
 import * as React from "react";
 import Link from "next/link";
 import Image from "next/image";
+import { useRouter } from "next/navigation";
 import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowDown,
   ArrowRight,
   CheckCircle2,
-  ChevronDown,
   Edit2,
   FileSpreadsheet,
   Lock,
@@ -19,7 +19,6 @@ import {
   Plus,
   RefreshCw,
   Send,
-  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Upload,
@@ -30,16 +29,11 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import {
   INITIAL_INTEGRATIONS,
-  INITIAL_QUOTE_LINES,
-  INITIAL_QUOTE_PROJECTS,
   KNOWLEDGE_CATEGORIES,
-  MODEL_OPTIONS,
   REQUIRED_KNOWLEDGE_CATEGORIES,
-  TAX_MODES,
   formatInr,
   type ChatThreadSummary,
   type KnowledgeDocItem,
-  type QuoteLineItem,
   type ScheduleReminderItem,
   type WorkspaceIntegrationItem,
   type WorkspaceMessage,
@@ -51,11 +45,9 @@ import {
   ProductLookupCards,
   ScheduleReminderCard,
 } from "./WorkspaceDomainCards";
-import { ShimmerText } from "../ai-elements/shimmer";
+import { ProxiPilotThinkingLoader } from "./ProxiPilotThinkingLoader";
 import { Reasoning } from "../ai-elements/reasoning";
-import { ChainOfThought } from "../ai-elements/chain-of-thought";
 import { ToolCallCard } from "../ai-elements/tool";
-import { Sources, InlineCitationChip } from "../ai-elements/sources";
 import { Suggestions } from "../ai-elements/suggestion";
 import { Plan } from "../ai-elements/plan";
 import { CheckpointBanner, Confirmation } from "../ai-elements/confirmation";
@@ -65,14 +57,27 @@ import { useBusinessType, useCan, useWorkspaceAccess } from "./WorkspaceAccessCo
 import { BusinessTypePrompt } from "./BusinessTypeCard";
 import { EvidenceInspectorModal } from "./EvidenceInspectorModal";
 import { RfqLedgerCard } from "./RfqLedgerCard";
+import { BrowseCatalogCards, splitReplyAroundCatalogTable } from "./BrowseCatalogCards";
+import { WorkflowActionPanel } from "./WorkflowActionPanel";
+import { MarkdownMessageRenderer } from "./MarkdownMessageRenderer";
+import {
+  emailBlockToDraftView,
+  formatDefaultAttachmentPrompt,
+  persistedTurnToMessages,
+  serializePresentationTableMarkdown,
+  stripEvidenceTags,
+} from "./turn-presentation";
 import {
   type Audience,
-  type PersistedTurn,
+  type LegacyRecoveryPreview,
+  type SettledActionReceiptView,
+  type WorkflowInteractionContract,
   getConversationThread,
   retryConversationTurn,
   submitConversationTurn,
   uploadConversationAttachment,
 } from "@/lib/conversations/api";
+import { getThreadWorkflow } from "@/lib/commercial/api";
 import { conversationQueryKeys } from "@/lib/conversations/hooks";
 import { describeApiError } from "@/lib/api/errors";
 import styles from "./WorkspaceDashboard.module.scss";
@@ -97,202 +102,6 @@ function createInitialMessages(
   ];
 }
 
-function renderInlineBold(text: string): React.ReactNode {
-  const parts = text.split(/(\*\*[^*]+\*\*)/g);
-  return parts.map((part, idx) =>
-    part.startsWith("**") && part.endsWith("**") && part.length > 4 ? (
-      <strong key={idx} style={{ fontWeight: 600 }}>
-        {part.slice(2, -2)}
-      </strong>
-    ) : (
-      <React.Fragment key={idx}>{part}</React.Fragment>
-    )
-  );
-}
-
-function renderFormattedAssistantText(text: string): React.ReactNode {
-  const blocks = text.split(/\n{2,}/);
-  return blocks.map((block, bIdx) => {
-    const lines = block.split("\n").map((l) => l.trimEnd()).filter((l) => l.trim().length > 0);
-    const isList = lines.length > 0 && lines.every((l) => /^([-•*]|\d+\.)\s+/.test(l.trim()));
-    if (isList) {
-      return (
-        <ul
-          key={bIdx}
-          style={{
-            margin: bIdx === 0 ? "0 0 8px" : "6px 0 8px",
-            paddingLeft: "18px",
-            display: "flex",
-            flexDirection: "column",
-            gap: "5px",
-            listStyleType: "disc",
-          }}
-        >
-          {lines.map((line, lIdx) => {
-            const cleaned = line.trim().replace(/^([-•*]|\d+\.)\s+/, "");
-            return <li key={lIdx}>{renderInlineBold(cleaned)}</li>;
-          })}
-        </ul>
-      );
-    }
-    return (
-      <p key={bIdx} style={{ margin: bIdx === 0 ? "0" : "8px 0 0", whiteSpace: "pre-wrap" }}>
-        {lines.map((line, lIdx) => (
-          <React.Fragment key={lIdx}>
-            {lIdx > 0 ? <br /> : null}
-            {renderInlineBold(line)}
-          </React.Fragment>
-        ))}
-      </p>
-    );
-  });
-}
-
-function formatRouteName(route: string): string {
-  switch (route) {
-    case "exact":
-      return "Exact code lookup";
-    case "lexical":
-      return "Catalog keyword search";
-    case "semantic":
-      return "Semantic search";
-    case "capability":
-      return "Application match";
-    case "typed_sql":
-      return "Structured specification check";
-    case "rfq_batch":
-      return "RFQ batch queue";
-    case "no_retrieval":
-      return "Quick acknowledgment";
-    default:
-      return route.replace(/_/g, " ");
-  }
-}
-
-function persistedTurnToMessages(turn: PersistedTurn): WorkspaceMessage[] {
-  const timeStr = new Date(turn.createdAt).toLocaleTimeString("en-IN", {
-    hour: "numeric",
-    minute: "2-digit",
-  });
-  const res = turn.result;
-  const rawAnswer = turn.answerText ?? turn.errorMessage ?? "";
-  const citedInText = new Set<string>(
-    [...rawAnswer.matchAll(/\[ev:([0-9a-f-]{36})\]/gi)].map((m) => m[1].toLowerCase())
-  );
-
-  // Deduplicate citations to ONE clean entry per entity/subject (preferring cited or price evidence)
-  const allClaims = [...(res?.supportedClaims ?? []), ...(res?.conditionalClaims ?? [])];
-  const bySubject = new Map<
-    string,
-    {
-      id: string;
-      label: string;
-      location: string;
-      kind: "pdf" | "xlsx" | "policy" | "sla";
-      excerpt: string;
-      cited: boolean;
-      isPrice: boolean;
-      facts: string[];
-    }
-  >();
-
-  for (const claim of allClaims) {
-    const primaryRef = claim.evidenceRefs?.[0];
-    if (!primaryRef) continue;
-    const subjectKey = claim.subjectId || claim.subjectCode || claim.subjectTitle || primaryRef.evidenceId;
-    const isCited = claim.evidenceRefs.some((r) => citedInText.has(r.evidenceId.toLowerCase()));
-    const isPrice = claim.field === "price" || claim.field === "service_rate";
-    const factSnippet = `${claim.field.replace(/[._]/g, " ")}: ${claim.typedValue}`;
-    const shortLabel =
-      claim.subjectCode && claim.subjectCode.length <= 24 && !claim.subjectCode.includes(" ")
-        ? claim.subjectCode
-        : (claim.subjectTitle || claim.subjectCode || claim.field).slice(0, 34);
-    const fullTitle = claim.subjectTitle && claim.subjectCode && claim.subjectCode !== claim.subjectTitle
-      ? `${claim.subjectTitle} (${claim.subjectCode})`
-      : claim.subjectTitle || claim.subjectCode || claim.field;
-
-    const existing = bySubject.get(subjectKey);
-    if (!existing) {
-      bySubject.set(subjectKey, {
-        id: primaryRef.evidenceId,
-        label: shortLabel,
-        location: isPrice ? claim.typedValue : claim.field.replace(/[._]/g, " "),
-        kind: claim.field.includes("policy") ? "policy" : "xlsx",
-        excerpt: `${fullTitle} · ${factSnippet}`,
-        cited: isCited,
-        isPrice,
-        facts: [factSnippet],
-      });
-    } else {
-      if (!existing.facts.includes(factSnippet) && existing.facts.length < 3) {
-        existing.facts.push(factSnippet);
-      }
-      if ((isCited && !existing.cited) || (isPrice && !existing.isPrice)) {
-        existing.id = primaryRef.evidenceId;
-        existing.cited = existing.cited || isCited;
-        if (isPrice) {
-          existing.isPrice = true;
-          existing.location = claim.typedValue;
-        }
-      }
-      existing.excerpt = `${fullTitle} · ${existing.facts.join(" · ")}`;
-    }
-  }
-
-  const orderedSubjects = [...bySubject.values()].sort((a, b) => Number(b.cited) - Number(a.cited));
-  const citations = orderedSubjects.slice(0, 8).map(({ id, label, location, kind, excerpt }) => ({
-    id,
-    label,
-    location,
-    kind,
-    excerpt,
-  }));
-  const evIds = citations.map((c) => c.id);
-
-  const routeSteps = (res?.branchOutcomes ?? [])
-    .filter((b) => b.status !== "skipped")
-    .map((b, idx) => ({
-      id: `${turn.id}-route-${idx}`,
-      label: `${formatRouteName(b.route)} · ${b.candidates} match${b.candidates === 1 ? "" : "es"} (${b.duration}ms)`,
-      detail: b.safeError ?? (b.candidates > 0 ? "Records verified" : "No direct match"),
-      status: b.status === "error" ? ("pending" as const) : ("complete" as const),
-    }));
-
-  const cleanDisplayText = rawAnswer
-    .replace(/\s*\[ev:[0-9a-f-]{36}\]/gi, "")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-
-  return [
-    {
-      id: `user-${turn.id}`,
-      role: "user",
-      timestamp: timeStr,
-      text: turn.messageText,
-      turnId: turn.id,
-      effectiveAudience: turn.effectiveAudience,
-    },
-    {
-      id: `assistant-${turn.id}`,
-      role: "assistant",
-      timestamp: timeStr,
-      text: cleanDisplayText || (turn.status === "running" ? "Verifying workspace knowledge…" : "No verified answer returned."),
-      streamPhase: turn.status === "running" || turn.status === "queued" ? "thinking" : "done",
-      turnId: turn.id,
-      turnStatus: turn.status,
-      effectiveAudience: turn.effectiveAudience,
-      rfqJobId: res?.rfqJobId ?? null,
-      evidenceIds: evIds,
-      sources: citations,
-      chainOfThought: routeSteps.length > 0 ? routeSteps : undefined,
-      errorMessage: turn.errorMessage,
-      retryable:
-        turn.status === "failed" ||
-        Boolean(res?.gaps.some((g) => g.retryable)),
-    },
-  ];
-}
-
 interface AttachedChatFile {
   localId: string;
   fileName: string;
@@ -302,12 +111,498 @@ interface AttachedChatFile {
   error?: string;
 }
 
-export function WorkspaceClientView() {
+interface ThreadHandoffEntry {
+  workspaceId: string;
+  threadId: string;
+  messages: WorkspaceMessage[];
+  revealingMsgId: string | null;
+  workflow: WorkflowInteractionContract | null;
+  activeThreadMeta: {
+    createdByName: string | null;
+    createdByRole: string | null;
+    isOwnThread: boolean;
+    canReply: boolean;
+  };
+  expiresAt: number;
+}
+
+const pendingThreadHandoffs = new Map<string, ThreadHandoffEntry>();
+
+function getWarmThreadHandoff(
+  workspaceId: string,
+  threadId: string | null | undefined
+): ThreadHandoffEntry | null {
+  if (!threadId) return null;
+  const entry = pendingThreadHandoffs.get(`${workspaceId}:${threadId}`);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    pendingThreadHandoffs.delete(`${workspaceId}:${threadId}`);
+    return null;
+  }
+  return entry;
+}
+
+function saveWarmThreadHandoff(entry: Omit<ThreadHandoffEntry, "expiresAt">): void {
+  const key = `${entry.workspaceId}:${entry.threadId}`;
+  pendingThreadHandoffs.set(key, {
+    ...entry,
+    expiresAt: Date.now() + 10_000,
+  });
+  if (typeof window !== "undefined") {
+    window.setTimeout(() => {
+      const cur = pendingThreadHandoffs.get(key);
+      if (cur && Date.now() >= cur.expiresAt) {
+        pendingThreadHandoffs.delete(key);
+      }
+    }, 10_500);
+  }
+}
+
+interface WorkspaceAssistantTurnProps {
+  msg: WorkspaceMessage;
+  msgIndex: number;
+  isLatestAssistant: boolean;
+  isCurrentlyRevealing: boolean;
+  onRevealComplete: (msgId: string) => void;
+  onLineReveal: () => void;
+  companyName: string;
+  workspaceId: string;
+  activeThreadId: string | null;
+  audience: "buyer" | "internal";
+  isSubmitting: boolean;
+  isReadOnlyThread: boolean;
+  userId: string;
+  selectedReviewId: string | null;
+  onReviewCreated: (reviewId: string) => void;
+  onQuoteStarted: (reviewId: string, wf: WorkflowInteractionContract) => void;
+  onInspectEvidence: (evidenceId: string) => void;
+  onPendingAction: (status: { label: string; sublabel?: string } | null) => void;
+  onToast: (message: string) => void;
+  onCopyClipboard: (plain: string, label: string) => Promise<boolean>;
+  onSubmitPrompt: (prompt: string) => void;
+  onRetryTurn: (turnId: string, msgId: string) => void;
+  onLoadComposerPrompt: (prompt: string, toastMessage: string) => void;
+  onToggleAlarmChannel: React.ComponentProps<typeof ScheduleReminderCard>["onToggleAlarmChannel"];
+  onConfirmationDecision: (msgId: string, decision: "approved" | "rejected") => void;
+  onRestoreCheckpoint: (msgIndex: number) => void;
+  onRegenerateTurn: (msgIndex: number) => void;
+  onSaveCheckpoint: (msgId: string) => void;
+  onFeedback: (msgId: string, vote: "up" | "down") => void;
+}
+
+function WorkspaceAssistantTurn({
+  msg,
+  msgIndex,
+  isLatestAssistant,
+  isCurrentlyRevealing,
+  onRevealComplete,
+  onLineReveal,
+  companyName,
+  workspaceId,
+  activeThreadId,
+  audience,
+  isSubmitting,
+  isReadOnlyThread,
+  userId,
+  selectedReviewId,
+  onReviewCreated,
+  onQuoteStarted,
+  onInspectEvidence,
+  onPendingAction,
+  onToast,
+  onCopyClipboard,
+  onSubmitPrompt,
+  onRetryTurn,
+  onLoadComposerPrompt,
+  onToggleAlarmChannel,
+  onConfirmationDecision,
+  onRestoreCheckpoint,
+  onRegenerateTurn,
+  onSaveCheckpoint,
+  onFeedback,
+}: WorkspaceAssistantTurnProps) {
+  const pres = msg.presentation?.version === 1 ? msg.presentation : null;
+  const firstAnimBlockIdx = pres
+    ? pres.blocks.findIndex(
+        (b) =>
+          b.type === "paragraph" ||
+          b.type === "bullet_list" ||
+          b.type === "ordered_steps" ||
+          b.type === "comparison_table"
+      )
+    : -1;
+  const hasEmailBlockInPres = Boolean(pres?.blocks.some((b) => b.type === "email_draft"));
+  const canRenderUnifiedCatalog = Boolean(
+    !pres &&
+      msg.streamPhase !== "thinking" &&
+      !msg.rfqJobId &&
+      !msg.emailDraft &&
+      msg.browseItems &&
+      msg.browseItems.length > 0
+  );
+  const catalogSplit = canRenderUnifiedCatalog
+    ? splitReplyAroundCatalogTable(msg.text || "", msg.browseItems!)
+    : null;
+  const leadText = catalogSplit ? catalogSplit.beforeText : msg.text;
+  const tailText = catalogSplit?.afterText ?? "";
+  const shouldAnimateTailOnly = Boolean(
+    msg.animateTypewriter && isCurrentlyRevealing && !leadText && tailText
+  );
+
+  return (
+    <motion.div
+      data-latest-assistant={isLatestAssistant ? "true" : undefined}
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.22 }}
+      className={styles.assistantMessageRow}
+    >
+      <div className={styles.assistantHeaderMeta}>
+        <span className={styles.assistantAvatar}>
+          <Image src="/android-chrome-192x192.png" alt="" width={15} height={15} />
+        </span>
+        <span className={styles.assistantRoleName}>proxipilot</span>
+        <span className={styles.messageMetaTime}>· {msg.timestamp}</span>
+      </div>
+
+      {msg.reasoning ? (
+        <Reasoning
+          durationLabel={msg.reasoning.durationLabel}
+          summaryLines={msg.reasoning.steps}
+          isStreaming={msg.streamPhase === "thinking" || msg.streamPhase === "tooling"}
+        />
+      ) : null}
+
+      {msg.streamPhase === "thinking" ? (
+        <ProxiPilotThinkingLoader
+          label={msg.progressLabel || `Searching ${companyName}'s records…`}
+          rotateHints={!msg.progressLabel}
+        />
+      ) : null}
+
+      {pres && msg.streamPhase !== "thinking"
+        ? pres.blocks.map((block, bIdx) => {
+            const shouldAnim = Boolean(
+              msg.animateTypewriter && isCurrentlyRevealing && bIdx === firstAnimBlockIdx
+            );
+            const finishAnim = () => {
+              if (bIdx === firstAnimBlockIdx) {
+                onRevealComplete(msg.id);
+              }
+            };
+            if (block.type === "paragraph") {
+              return (
+                <div key={`${msg.id}-b-${bIdx}`} className={styles.assistantBodyText}>
+                  <MarkdownMessageRenderer
+                    text={stripEvidenceTags(block.markdown)}
+                    animate={shouldAnim}
+                    onLineReveal={onLineReveal}
+                    onRevealComplete={finishAnim}
+                  />
+                </div>
+              );
+            }
+            if (block.type === "bullet_list") {
+              const md = [
+                block.title ? `### ${block.title}` : null,
+                block.items.map((it) => `- ${stripEvidenceTags(it)}`).join("\n"),
+              ]
+                .filter(Boolean)
+                .join("\n\n");
+              return (
+                <div key={`${msg.id}-b-${bIdx}`} className={styles.assistantBodyText}>
+                  <MarkdownMessageRenderer
+                    text={md}
+                    animate={shouldAnim}
+                    onLineReveal={onLineReveal}
+                    onRevealComplete={finishAnim}
+                  />
+                </div>
+              );
+            }
+            if (block.type === "ordered_steps") {
+              const md = [
+                block.title ? `### ${block.title}` : null,
+                block.steps.map((st, sIdx) => `${sIdx + 1}. ${stripEvidenceTags(st)}`).join("\n"),
+              ]
+                .filter(Boolean)
+                .join("\n\n");
+              return (
+                <div key={`${msg.id}-b-${bIdx}`} className={styles.assistantBodyText}>
+                  <MarkdownMessageRenderer
+                    text={md}
+                    animate={shouldAnim}
+                    onLineReveal={onLineReveal}
+                    onRevealComplete={finishAnim}
+                  />
+                </div>
+              );
+            }
+            if (block.type === "comparison_table") {
+              const tblMd = serializePresentationTableMarkdown(block.headers, block.rows);
+              const md = block.title ? `### ${block.title}\n\n${tblMd}` : tblMd;
+              return (
+                <div key={`${msg.id}-b-${bIdx}`} className={styles.assistantBodyText}>
+                  <MarkdownMessageRenderer
+                    text={md}
+                    animate={shouldAnim}
+                    onLineReveal={onLineReveal}
+                    onRevealComplete={finishAnim}
+                  />
+                </div>
+              );
+            }
+            if (block.type === "email_draft") {
+              const draftView = msg.emailDraft ?? emailBlockToDraftView(`${msg.id}-em-${bIdx}`, block);
+              return (
+                <FormattedEmailCard
+                  key={`${msg.id}-b-${bIdx}-${draftView.subject}-${draftView.copyText?.length ?? 0}`}
+                  draft={draftView}
+                  onCopyEmail={(plain) =>
+                    onCopyClipboard(plain, "Copied formatted email draft")
+                  }
+                />
+              );
+            }
+            if (block.type === "clarification") {
+              return (
+                <div
+                  key={`${msg.id}-b-${bIdx}`}
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-sheet-muted)] px-3.5 py-2.5 text-xs text-[var(--text-primary)]"
+                >
+                  <p className="m-0 font-medium">{stripEvidenceTags(block.question)}</p>
+                  {block.options && block.options.length > 0 && !isReadOnlyThread ? (
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {block.options.map((opt) => (
+                        <button
+                          key={opt}
+                          type="button"
+                          onClick={() => onSubmitPrompt(opt)}
+                          className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:border-indigo-400"
+                        >
+                          {opt}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            }
+            if (block.type === "catalog_reference") {
+              const allowIds = new Set(block.entityIds);
+              const blockItems = (msg.browseItems ?? []).filter((it) => allowIds.has(it.entityId));
+              if (msg.rfqJobId || blockItems.length === 0) return null;
+              if (isCurrentlyRevealing && firstAnimBlockIdx !== -1 && bIdx > firstAnimBlockIdx) {
+                return null;
+              }
+              return (
+                <BrowseCatalogCards
+                  key={`${msg.id}-b-${bIdx}`}
+                  workspaceId={workspaceId}
+                  threadId={msg.threadId ?? activeThreadId}
+                  audience={msg.effectiveAudience ?? audience}
+                  items={blockItems}
+                  readOnly={block.mode === "read_only"}
+                  disabled={isSubmitting || isReadOnlyThread}
+                  onQuoteStarted={(review, wf) => onQuoteStarted(review.id, wf)}
+                  onInspectEvidence={onInspectEvidence}
+                  onPendingAction={onPendingAction}
+                  onToast={onToast}
+                />
+              );
+            }
+            return null;
+          })
+        : null}
+
+      {!pres && leadText ? (
+        <div className={styles.assistantBodyText}>
+          <MarkdownMessageRenderer
+            text={leadText}
+            animate={Boolean(msg.animateTypewriter) && isCurrentlyRevealing}
+            onLineReveal={onLineReveal}
+            onRevealComplete={() => onRevealComplete(msg.id)}
+          />
+        </div>
+      ) : null}
+
+      {!pres && canRenderUnifiedCatalog && (!isCurrentlyRevealing || !leadText) ? (
+        <BrowseCatalogCards
+          workspaceId={workspaceId}
+          threadId={msg.threadId ?? activeThreadId}
+          audience={msg.effectiveAudience ?? audience}
+          items={msg.browseItems!}
+          extraHeaders={catalogSplit?.extraHeaders}
+          extraCellsByEntityId={catalogSplit?.extraCellsByEntityId}
+          disabled={isSubmitting || isReadOnlyThread}
+          onQuoteStarted={(review, wf) => onQuoteStarted(review.id, wf)}
+          onInspectEvidence={onInspectEvidence}
+          onPendingAction={onPendingAction}
+          onToast={onToast}
+        />
+      ) : null}
+
+      {!pres && tailText && (!isCurrentlyRevealing || shouldAnimateTailOnly || !leadText) ? (
+        <div className={styles.assistantBodyText}>
+          <MarkdownMessageRenderer
+            text={tailText}
+            animate={shouldAnimateTailOnly}
+            onLineReveal={shouldAnimateTailOnly ? onLineReveal : undefined}
+            onRevealComplete={() => {
+              if (shouldAnimateTailOnly) {
+                onRevealComplete(msg.id);
+              }
+            }}
+          />
+        </div>
+      ) : null}
+
+      {msg.rfqJobId ? (
+        <RfqLedgerCard
+          userId={userId}
+          workspaceId={workspaceId}
+          rfqJobId={msg.rfqJobId}
+          audience={msg.effectiveAudience ?? audience}
+          onInspectEvidence={onInspectEvidence}
+          onReviewCreated={onReviewCreated}
+          onToast={onToast}
+        />
+      ) : null}
+
+      {!isReadOnlyThread && msg.retryable && msg.turnId && msg.streamPhase === "done" ? (
+        <div style={{ marginTop: "6px" }}>
+          <button
+            type="button"
+            onClick={() => onRetryTurn(msg.turnId!, msg.id)}
+            className={styles.composerToolBtn}
+          >
+            <RefreshCw size={12} aria-hidden="true" />
+            <span>Retry unresolved items</span>
+          </button>
+        </div>
+      ) : null}
+
+      {msg.toolCalls && msg.toolCalls.length > 0
+        ? msg.toolCalls.map((toolCall) => <ToolCallCard key={toolCall.id} tool={toolCall} />)
+        : null}
+
+      {msg.plan ? (
+        <Plan title={msg.plan.title} subtitle={msg.plan.subtitle} items={msg.plan.items} />
+      ) : null}
+
+      {msg.fileTree ? (
+        <FileTree
+          folderName={msg.fileTree.folderName}
+          files={msg.fileTree.files}
+          onSelectFile={(fileName) => onSubmitPrompt(`Check latest approved clauses in ${fileName}`)}
+        />
+      ) : null}
+
+      {msg.codeArtifact ? (
+        <CodeBlock title={msg.codeArtifact.title} code={msg.codeArtifact.code} />
+      ) : null}
+
+      {msg.hasQuoteCard && selectedReviewId ? (
+        <WorkspaceQuoteCard
+          userId={userId}
+          workspaceId={workspaceId}
+          reviewId={selectedReviewId}
+          audience={msg.effectiveAudience ?? audience}
+          onInspectEvidence={onInspectEvidence}
+          onToast={onToast}
+        />
+      ) : null}
+
+      {msg.productMatches && msg.productMatches.length > 0 ? (
+        <ProductLookupCards
+          matches={msg.productMatches}
+          onCreateDraftFromProduct={(prod) =>
+            onLoadComposerPrompt(
+              `Prepare an internal quote review for ${prod.sku} (${prod.productName}) — ask me for the exact quantity and terms before generating any draft.`,
+              "Loaded quote review prompt — enter exact quantity before sending"
+            )
+          }
+          onDraftProductEmail={(prod) =>
+            onSubmitPrompt(
+              `Draft a formatted email sharing specs, HSN ${prod.hsnCode}, and price ${formatInr(prod.unitPriceInr)} for ${prod.productName}`
+            )
+          }
+        />
+      ) : null}
+
+      {msg.emailDraft && !hasEmailBlockInPres ? (
+        <FormattedEmailCard
+          key={`${msg.id}-legacy-${msg.emailDraft.subject}`}
+          draft={msg.emailDraft}
+          onCopyEmail={(plain) => onCopyClipboard(plain, "Copied formatted email draft")}
+        />
+      ) : null}
+
+      {msg.scheduleItem ? (
+        <ScheduleReminderCard
+          schedule={msg.scheduleItem}
+          onToggleAlarmChannel={onToggleAlarmChannel}
+        />
+      ) : null}
+
+      {msg.confirmation ? (
+        <Confirmation
+          title={msg.confirmation.title}
+          description={msg.confirmation.description}
+          status={msg.confirmation.status}
+          onApprove={() => onConfirmationDecision(msg.id, "approved")}
+          onReject={() => onConfirmationDecision(msg.id, "rejected")}
+        />
+      ) : null}
+
+      {msg.hasCheckpoint ? (
+        <CheckpointBanner
+          label={msg.timestamp}
+          onRestore={() => onRestoreCheckpoint(msgIndex)}
+        />
+      ) : null}
+
+      {!msg.streamPhase || msg.streamPhase === "done" ? (
+        <MessageActions
+          onCopy={() => {
+            void onCopyClipboard(
+              msg.emailDraft?.copyText ?? msg.text,
+              "Copied response to clipboard"
+            );
+          }}
+          onRegenerate={() => onRegenerateTurn(msgIndex)}
+          onSaveCheckpoint={() => onSaveCheckpoint(msg.id)}
+          feedback={msg.feedback}
+          onFeedback={(vote) => onFeedback(msg.id, vote)}
+        />
+      ) : null}
+
+      {(!msg.streamPhase || msg.streamPhase === "done") &&
+      !isCurrentlyRevealing &&
+      !isReadOnlyThread &&
+      isLatestAssistant &&
+      msg.suggestions &&
+      msg.suggestions.length > 0 ? (
+        <Suggestions items={msg.suggestions} onSelect={onSubmitPrompt} />
+      ) : null}
+    </motion.div>
+  );
+}
+
+export function WorkspaceClientView({
+  routeThreadId = null,
+}: {
+  routeThreadId?: string | null;
+}) {
+  const router = useRouter();
   const {
+    baseRoute,
     knowledgeRoute,
+    rfqsRoute,
     workspaceId,
     companyName,
     sidebarCollapsed,
+    setSidebarCollapsed,
     setMobileSidebarOpen,
     setMobileInspectorOpen,
     activeView,
@@ -322,16 +617,14 @@ export function WorkspaceClientView() {
     schedules,
     setSchedules,
     setChatThreads,
-    requireApprovalFirst,
-    taxModeIndex,
-    setTaxModeIndex,
     setUpgradeModalOpen,
     showToast,
     registerChatHandlers,
   } = useWorkspaceShell();
   const access = useWorkspaceAccess();
   const userId = access.user.id;
-  const canReadInternal = useCan("knowledge.read_internal");
+  const canManageKnowledge = useCan("knowledge.manage");
+  const canReadBilling = useCan("billing.read");
   const queryClient = useQueryClient();
   const { profile: business } = useBusinessType();
   const requiredLabel = (slug: string) =>
@@ -341,24 +634,53 @@ export function WorkspaceClientView() {
       ? business.catalogDescription
       : KNOWLEDGE_CATEGORIES.find((c) => c.slug === slug)?.description ?? "";
 
-  // Header & Subviews
-  const [modelIndex, setModelIndex] = React.useState(0);
-  const [modelMenuOpen, setModelMenuOpen] = React.useState(false);
+  // Header & Subviews (buyer-safe retrieval default enforced server-side)
   const [librarySearch, setLibrarySearch] = React.useState("");
-  const [audience, setAudience] = React.useState<Audience>("buyer");
-  const [activeThreadId, setActiveThreadId] = React.useState<string | null>(null);
+  const audience: Audience = "buyer";
+  const [initialHandoff] = React.useState<ThreadHandoffEntry | null>(() =>
+    getWarmThreadHandoff(workspaceId, routeThreadId)
+  );
+  const [activeThreadId, setActiveThreadId] = React.useState<string | null>(
+    () => routeThreadId ?? null
+  );
+  const [activeThreadMeta, setActiveThreadMeta] = React.useState<{
+    createdByName: string | null;
+    createdByRole: string | null;
+    isOwnThread: boolean;
+    canReply: boolean;
+  } | null>(() => initialHandoff?.activeThreadMeta ?? null);
+  const [threadLoadState, setThreadLoadState] = React.useState<{
+    status: "ready" | "loading" | "error";
+    message?: string;
+  }>(() => (routeThreadId && !initialHandoff ? { status: "loading" } : { status: "ready" }));
+  const isReadOnlyThread = Boolean(
+    activeThreadId && activeThreadMeta && !activeThreadMeta.canReply
+  );
   const [inspectEvidenceId, setInspectEvidenceId] = React.useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = React.useState(false);
 
-  // Interactive Conversation & Quote Card State
+  // Interactive Conversation & Active Collaborative Review State
   const [messages, setMessages] = React.useState<WorkspaceMessage[]>(() =>
-    createInitialMessages(companyName, business)
+    initialHandoff ? initialHandoff.messages : createInitialMessages(companyName, business)
   );
-  const [quoteLines, setQuoteLines] = React.useState<QuoteLineItem[]>(() => [
-    ...INITIAL_QUOTE_LINES,
-  ]);
-  const [quoteApproved, setQuoteApproved] = React.useState(false);
+  const messagesRef = React.useRef<WorkspaceMessage[]>(messages);
+  React.useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+  const [selectedReviewId, setSelectedReviewId] = React.useState<string | null>(
+    () => initialHandoff?.workflow?.reviewId ?? null
+  );
+  const [threadWorkflow, setThreadWorkflow] = React.useState<WorkflowInteractionContract | null>(
+    () => initialHandoff?.workflow ?? null
+  );
+  const [settledReceipts, setSettledReceipts] = React.useState<readonly SettledActionReceiptView[]>([]);
+  const [legacyRecoveryPreview, setLegacyRecoveryPreview] = React.useState<LegacyRecoveryPreview | null>(null);
   const [stickToBottom, setStickToBottom] = React.useState(true);
+  const [revealingMsgId, setRevealingMsgId] = React.useState<string | null>(
+    () => initialHandoff?.revealingMsgId ?? null
+  );
+  const stickToBottomRef = React.useRef(true);
+  const streamScrollRafRef = React.useRef<number | null>(null);
 
   const [integrations, setIntegrations] = React.useState<
     WorkspaceIntegrationItem[]
@@ -374,59 +696,108 @@ export function WorkspaceClientView() {
   const scrollViewportRef = React.useRef<HTMLDivElement | null>(null);
   const threadEndRef = React.useRef<HTMLDivElement | null>(null);
 
-  const currentModel = MODEL_OPTIONS[modelIndex % MODEL_OPTIONS.length];
-  const currentTax = TAX_MODES[taxModeIndex % TAX_MODES.length];
-  const currentApproval = requireApprovalFirst
-    ? "Draft First · Gate > ₹30,000"
-    : "Direct Draft Mode";
-  const currentCitation = "Page + Excel Row Proof";
-
-  // Persist & restore the active thread across browser reloads via sessionStorage keyed by workspace
-  const storageKey = `proxipilot.activeThread.${workspaceId}`;
-  const loadPersistedThread = React.useCallback(
+  const refreshThreadWorkflow = React.useCallback(
     async (threadId: string, aud: Audience) => {
       try {
-        const detail = await getConversationThread(workspaceId, threadId, aud);
-        setActiveThreadId(detail.id);
-        if (detail.turns.length > 0) {
-          setMessages(detail.turns.flatMap(persistedTurnToMessages));
-        } else {
-          setMessages(createInitialMessages(companyName, business));
+        const wf = await getThreadWorkflow(workspaceId, threadId, aud);
+        setThreadWorkflow(wf.workflow);
+        setSettledReceipts(wf.settledReceipts ?? []);
+        setLegacyRecoveryPreview(wf.legacyRecoveryPreview ?? null);
+        if (typeof wf.canWrite === "boolean") {
+          setActiveThreadMeta((prev) =>
+            prev
+              ? { ...prev, canReply: wf.canWrite!, isOwnThread: wf.canWrite! }
+              : {
+                  createdByName: null,
+                  createdByRole: null,
+                  isOwnThread: wf.canWrite!,
+                  canReply: wf.canWrite!,
+                }
+          );
+        }
+        if (wf.workflow?.reviewId) {
+          setSelectedReviewId(wf.workflow.reviewId);
         }
       } catch {
-        // Thread may have been deleted or belong to internal scope after role change
-        setActiveThreadId(null);
+        // Non-fatal if workflow endpoint unavailable or thread has no workflow yet
       }
     },
-    [business, companyName, workspaceId]
+    [workspaceId]
   );
 
+  // Hydrate canonical /w/[slug]/c/[threadId] route cleanly without falling back to unrelated threads
   React.useEffect(() => {
-    if (typeof window === "undefined") return;
-    const saved = window.sessionStorage.getItem(storageKey);
-    if (!saved) return;
+    if (!routeThreadId) return;
     let cancelled = false;
-    getConversationThread(workspaceId, saved, audience)
-      .then((detail) => {
+    if (initialHandoff) {
+      getThreadWorkflow(workspaceId, routeThreadId, audience)
+        .then((wf) => {
+          if (cancelled) return;
+          setThreadWorkflow(wf.workflow);
+          setSettledReceipts(wf.settledReceipts ?? []);
+          setLegacyRecoveryPreview(wf.legacyRecoveryPreview ?? null);
+          if (wf.workflow?.reviewId) {
+            setSelectedReviewId(wf.workflow.reviewId);
+          }
+        })
+        .catch(() => {
+          // Non-fatal if workflow endpoint unavailable or thread has no workflow yet
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+    Promise.all([
+      getConversationThread(workspaceId, routeThreadId, audience),
+      getThreadWorkflow(workspaceId, routeThreadId, audience).catch(() => null),
+    ])
+      .then(([detail, wf]) => {
         if (cancelled) return;
         setActiveThreadId(detail.id);
+        setActiveView("chat");
+        const canReply = wf?.canWrite ?? detail.canReply ?? true;
+        setActiveThreadMeta({
+          createdByName: detail.createdByName ?? null,
+          createdByRole: detail.createdByRole ?? null,
+          isOwnThread: detail.isOwnThread ?? canReply,
+          canReply,
+        });
         if (detail.turns.length > 0) {
           setMessages(detail.turns.flatMap(persistedTurnToMessages));
         }
+        setThreadWorkflow(wf?.workflow ?? null);
+        setSettledReceipts(wf?.settledReceipts ?? []);
+        setLegacyRecoveryPreview(wf?.legacyRecoveryPreview ?? null);
+        if (wf?.workflow?.reviewId) {
+          setSelectedReviewId(wf.workflow.reviewId);
+        }
+        setThreadLoadState({ status: "ready" });
       })
-      .catch(() => {
-        if (!cancelled) setActiveThreadId(null);
+      .catch((err) => {
+        if (!cancelled) {
+          setActiveThreadId(null);
+          setActiveThreadMeta(null);
+          setThreadWorkflow(null);
+          setSettledReceipts([]);
+          setLegacyRecoveryPreview(null);
+          setThreadLoadState({
+            status: "error",
+            message: describeApiError(
+              err,
+              "This conversation could not be found or you do not have access to it."
+            ),
+          });
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [storageKey, audience, workspaceId]);
+  }, [audience, initialHandoff, routeThreadId, setActiveView, workspaceId]);
 
   // Keyboard shortcut Escape for local popovers
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        setModelMenuOpen(false);
         setAttachMenuOpen(false);
         setInspectEvidenceId(null);
       }
@@ -444,22 +815,95 @@ export function WorkspaceClientView() {
     });
   }, []);
 
+  const copyClipboardSafely = React.useCallback(
+    async (plain: string, label: string): Promise<boolean> => {
+      if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+        showToast("Clipboard access unavailable in this browser");
+        return false;
+      }
+      try {
+        await navigator.clipboard.writeText(plain);
+        showToast(label);
+        return true;
+      } catch {
+        showToast("Could not copy to clipboard");
+        return false;
+      }
+    },
+    [showToast]
+  );
+
+  // Step-transition loader shown below the workflow panel whenever the user
+  // clicks Continue / selects a template / confirms the quotation PDF.
+  const [workflowPending, setWorkflowPending] = React.useState<{ label: string; sublabel?: string } | null>(null);
+  const workflowLoaderRef = React.useRef<HTMLDivElement | null>(null);
+  const handleWorkflowPendingAction = React.useCallback(
+    (status: { label: string; sublabel?: string } | null) => {
+      setWorkflowPending(status);
+      if (status) {
+        stickToBottomRef.current = true;
+        // Two frames: one to mount the loader, one to scroll once its layout is known
+        window.requestAnimationFrame(() =>
+          window.requestAnimationFrame(() => {
+            const node = workflowLoaderRef.current;
+            if (node) node.scrollIntoView({ behavior: "smooth", block: "end" });
+            else scrollToBottom(true);
+          })
+        );
+      }
+    },
+    [scrollToBottom]
+  );
+
+  /**
+   * 20-FPS-safe rAF-throttled auto-scroll while lines reveal.
+   * Uses instant scrollTop updates inside rAF (never stacking overlapping smooth animations)
+   * and yields immediately if the user manually scrolls up.
+   */
+  const followTypewriterScroll = React.useCallback(() => {
+    if (!stickToBottomRef.current) return;
+    if (streamScrollRafRef.current !== null) return;
+    streamScrollRafRef.current = window.requestAnimationFrame(() => {
+      streamScrollRafRef.current = null;
+      const el = scrollViewportRef.current;
+      if (!el || !stickToBottomRef.current) return;
+      el.scrollTop = el.scrollHeight;
+    });
+  }, []);
+
+  React.useEffect(() => {
+    return () => {
+      if (streamScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(streamScrollRafRef.current);
+      }
+    };
+  }, []);
+
   const handleViewportScroll = () => {
     const el = scrollViewportRef.current;
     if (!el) return;
     const distanceFromBottom =
       el.scrollHeight - el.scrollTop - el.clientHeight;
-    setStickToBottom(distanceFromBottom < 96);
+    const nearBottom = distanceFromBottom < 96;
+    stickToBottomRef.current = nearBottom;
+    setStickToBottom(nearBottom);
   };
 
   const submitPrompt = React.useCallback(
     async (promptValue: string) => {
       if (!isWorkspaceUnlocked) {
         showToast(
-          `Add Company Info & ${business.catalogLabel} first to unlock chat`
+          canManageKnowledge
+            ? `Add Company Info & ${business.catalogLabel} first to unlock chat`
+            : `Ask your workspace Owner or Admin to upload Company Info & ${business.catalogLabel} first`
         );
         return;
       }
+      if (isReadOnlyThread) {
+        showToast("Read-only view: start a New Chat to send your own messages");
+        return;
+      }
+      if (threadLoadState.status !== "ready") return;
       if (isSubmitting) return;
 
       const pendingUploads = attachedFiles.filter((f) => f.status === "uploading");
@@ -472,7 +916,7 @@ export function WorkspaceClientView() {
       if (!trimmed && readyAttachments.length === 0) return;
 
       const effectivePrompt =
-        trimmed || `Process attached RFQ: ${readyAttachments.map((a) => a.fileName).join(", ")}`;
+        trimmed || formatDefaultAttachmentPrompt(readyAttachments.map((a) => a.fileName));
       const now = Date.now();
       const timeStr = new Date(now).toLocaleTimeString("en-IN", {
         hour: "numeric",
@@ -481,9 +925,10 @@ export function WorkspaceClientView() {
 
       const optimisticUserId = `pending-user-${now}`;
       const optimisticAssistantId = `pending-assistant-${now}`;
-      const effectiveAud: Audience = canReadInternal ? audience : "buyer";
+      const effectiveAud: Audience = audience;
 
       setActiveView("chat");
+      stickToBottomRef.current = true;
       setStickToBottom(true);
       setIsSubmitting(true);
       setMessages((prev) => [
@@ -504,15 +949,16 @@ export function WorkspaceClientView() {
           progressLabel:
             readyAttachments.length > 0
               ? "Parsing attached RFQ and verifying catalog…"
-              : "Checking published company knowledge & prices…",
+              : undefined,
           effectiveAudience: effectiveAud,
         },
       ]);
       setComposerText("");
       setAttachedFiles([]);
       setAttachMenuOpen(false);
-      window.requestAnimationFrame(() => scrollToBottom(true));
+      window.requestAnimationFrame(() => window.requestAnimationFrame(() => scrollToBottom(true)));
 
+      const isCreatingThread = !activeThreadId;
       try {
         const persisted = await submitConversationTurn(workspaceId, {
           threadId: activeThreadId ?? undefined,
@@ -522,17 +968,81 @@ export function WorkspaceClientView() {
         });
 
         setActiveThreadId(persisted.threadId);
-        if (typeof window !== "undefined") {
-          window.sessionStorage.setItem(storageKey, persisted.threadId);
-        }
+        const ownerMeta = {
+          createdByName: null,
+          createdByRole: null,
+          isOwnThread: true,
+          canReply: true,
+        };
+        setActiveThreadMeta(ownerMeta);
 
-        const renderedPair = persistedTurnToMessages(persisted);
-        setMessages((prev) => {
-          const withoutPending = prev.filter(
+        const renderedPair = persistedTurnToMessages(persisted).map((m) =>
+          m.role === "assistant" ? { ...m, animateTypewriter: true } : m
+        );
+        const arrivedAssistant = renderedPair.find((m) => m.role === "assistant");
+        let nextRevealingId: string | null = null;
+        if (arrivedAssistant) {
+          if (arrivedAssistant.presentation?.version === 1) {
+            const hasAnimBlock = arrivedAssistant.presentation.blocks.some(
+              (b) =>
+                b.type === "paragraph" ||
+                b.type === "bullet_list" ||
+                b.type === "ordered_steps" ||
+                b.type === "comparison_table"
+            );
+            if (hasAnimBlock) {
+              nextRevealingId = arrivedAssistant.id;
+              setRevealingMsgId(arrivedAssistant.id);
+            }
+          } else {
+            const split = arrivedAssistant.browseItems?.length
+              ? splitReplyAroundCatalogTable(arrivedAssistant.text || "", arrivedAssistant.browseItems)
+              : null;
+            const hasRevealText = split ? Boolean(split.beforeText || split.afterText) : Boolean(arrivedAssistant.text);
+            if (hasRevealText) {
+              nextRevealingId = arrivedAssistant.id;
+              setRevealingMsgId(arrivedAssistant.id);
+            }
+          }
+        }
+        const nextMessages = [
+          ...messagesRef.current.filter(
             (m) => m.id !== optimisticUserId && m.id !== optimisticAssistantId
-          );
-          return [...withoutPending, ...renderedPair];
-        });
+          ),
+          ...renderedPair,
+        ];
+        setMessages(nextMessages);
+
+        if (isCreatingThread) {
+          saveWarmThreadHandoff({
+            workspaceId,
+            threadId: persisted.threadId,
+            messages: nextMessages,
+            revealingMsgId: nextRevealingId,
+            workflow: persisted.result?.workflow ?? null,
+            activeThreadMeta: ownerMeta,
+          });
+          router.replace(`${baseRoute}/c/${encodeURIComponent(persisted.threadId)}`);
+        } else {
+          window.requestAnimationFrame(() => {
+            const latestNode = scrollViewportRef.current?.querySelector<HTMLElement>(
+              '[data-latest-assistant="true"]'
+            );
+            if (latestNode) {
+              latestNode.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            } else {
+              scrollToBottom(true);
+            }
+          });
+          if (persisted.result?.workflow !== undefined) {
+            setThreadWorkflow(persisted.result.workflow ?? null);
+            if (persisted.result.workflow?.reviewId) {
+              setSelectedReviewId(persisted.result.workflow.reviewId);
+            }
+            setLegacyRecoveryPreview(null);
+          }
+          void refreshThreadWorkflow(persisted.threadId, effectiveAud);
+        }
 
         setChatThreads((prev) => [
           {
@@ -541,7 +1051,7 @@ export function WorkspaceClientView() {
               effectivePrompt.length > 36
                 ? `${effectivePrompt.slice(0, 36)}…`
                 : effectivePrompt,
-            preview: `${effectiveAud === "internal" ? "Internal" : "Buyer-safe"} · ${persisted.status}`,
+            preview: persisted.status,
             timestamp: timeStr,
           },
           ...prev.filter((t) => t.id !== persisted.threadId).slice(0, 15),
@@ -574,16 +1084,20 @@ export function WorkspaceClientView() {
       activeThreadId,
       attachedFiles,
       audience,
+      baseRoute,
       business.catalogLabel,
-      canReadInternal,
+      canManageKnowledge,
+      isReadOnlyThread,
       isSubmitting,
       isWorkspaceUnlocked,
       queryClient,
+      refreshThreadWorkflow,
+      router,
       scrollToBottom,
       setActiveView,
       setChatThreads,
       showToast,
-      storageKey,
+      threadLoadState.status,
       userId,
       workspaceId,
     ]
@@ -591,7 +1105,11 @@ export function WorkspaceClientView() {
 
   const handleRetryTurn = React.useCallback(
     async (turnId: string, msgId: string) => {
-      const effectiveAud: Audience = canReadInternal ? audience : "buyer";
+      if (isReadOnlyThread) {
+        showToast("Read-only view: start a New Chat to retry messages");
+        return;
+      }
+      const effectiveAud: Audience = audience;
       setMessages((prev) =>
         prev.map((m) =>
           m.id === msgId
@@ -601,10 +1119,30 @@ export function WorkspaceClientView() {
       );
       try {
         const updated = await retryConversationTurn(workspaceId, turnId, effectiveAud);
-        const [, assistantView] = persistedTurnToMessages(updated);
+        const [, rawAssistantView] = persistedTurnToMessages(updated);
+        const assistantView = { ...rawAssistantView, animateTypewriter: true };
+        if (assistantView.presentation?.version === 1) {
+          const hasAnimBlock = assistantView.presentation.blocks.some(
+            (b) =>
+              b.type === "paragraph" ||
+              b.type === "bullet_list" ||
+              b.type === "ordered_steps" ||
+              b.type === "comparison_table"
+          );
+          if (hasAnimBlock) setRevealingMsgId(assistantView.id);
+        } else {
+          const split = assistantView.browseItems?.length
+            ? splitReplyAroundCatalogTable(assistantView.text || "", assistantView.browseItems)
+            : null;
+          const hasRevealText = split ? Boolean(split.beforeText || split.afterText) : Boolean(assistantView.text);
+          if (hasRevealText) {
+            setRevealingMsgId(assistantView.id);
+          }
+        }
         setMessages((prev) =>
           prev.map((m) => (m.id === msgId ? assistantView : m))
         );
+        window.requestAnimationFrame(() => scrollToBottom(true));
         showToast("Updated turn with retried results");
       } catch (err) {
         const msg = describeApiError(err, "Retry failed");
@@ -616,33 +1154,34 @@ export function WorkspaceClientView() {
         showToast(msg);
       }
     },
-    [audience, canReadInternal, showToast, workspaceId]
+    [audience, isReadOnlyThread, scrollToBottom, showToast, workspaceId]
   );
 
   const handleNewChat = React.useCallback(() => {
-    setActiveThreadId(null);
-    if (typeof window !== "undefined") {
-      window.sessionStorage.removeItem(storageKey);
+    setMobileSidebarOpen(false);
+    if (routeThreadId) {
+      router.push(baseRoute);
+      return;
     }
+    setActiveThreadId(null);
+    setActiveThreadMeta(null);
+    setThreadWorkflow(null);
+    setSettledReceipts([]);
+    setLegacyRecoveryPreview(null);
+    setSelectedReviewId(null);
+    setThreadLoadState({ status: "ready" });
     setActiveView("chat");
     setStickToBottom(true);
     setMessages(createInitialMessages(companyName, business));
-    setMobileSidebarOpen(false);
     showToast("Started clean session");
-  }, [business, companyName, setActiveView, setMobileSidebarOpen, showToast, storageKey]);
+  }, [baseRoute, business, companyName, routeThreadId, router, setActiveView, setMobileSidebarOpen, showToast]);
 
   const handleSelectThread = React.useCallback(
     (thread: ChatThreadSummary) => {
-      setActiveView("chat");
-      setStickToBottom(true);
       setMobileSidebarOpen(false);
-      if (typeof window !== "undefined") {
-        window.sessionStorage.setItem(storageKey, thread.id);
-      }
-      void loadPersistedThread(thread.id, canReadInternal ? audience : "buyer");
-      showToast(`Loaded thread: ${thread.title}`);
+      router.push(`${baseRoute}/c/${encodeURIComponent(thread.id)}`);
     },
-    [audience, canReadInternal, loadPersistedThread, setActiveView, setMobileSidebarOpen, showToast, storageKey]
+    [baseRoute, router, setMobileSidebarOpen]
   );
 
   React.useEffect(() => {
@@ -663,37 +1202,6 @@ export function WorkspaceClientView() {
     setActiveView,
     submitPrompt,
   ]);
-
-  const handleUpdateQty = (lineId: string, delta: number) => {
-    setQuoteLines((prev) =>
-      prev.map((line) =>
-        line.id === lineId
-          ? { ...line, qty: Math.max(1, line.qty + delta) }
-          : line
-      )
-    );
-    setQuoteApproved(false);
-  };
-
-  const handleExportPdf = () => {
-    showToast(
-      quoteApproved
-        ? `Generated Final Quote PDF for ${companyName}`
-        : `Previewed Draft Quote for ${companyName}`
-    );
-  };
-
-  const handleRouteApproval = () => {
-    setQuoteApproved((prev) => {
-      const next = !prev;
-      showToast(
-        next
-          ? "Quotation approved & signed off cleanly"
-          : "Reopened > ₹30k approval gate check"
-      );
-      return next;
-    });
-  };
 
   const handlePinMessage = (msgId: string) => {
     setMessages((prev) =>
@@ -737,13 +1245,12 @@ export function WorkspaceClientView() {
           : m
       )
     );
-    if (decision === "approved") {
-      setQuoteApproved(true);
-      showToast("Approved > ₹30,000 gate & unlocked quote issuance");
-    } else {
-      setQuoteApproved(false);
-      showToast("Held quote draft for internal review");
-    }
+    router.push(`${rfqsRoute}?tab=reviews`);
+    showToast(
+      decision === "approved"
+        ? "Open Quote Reviews to complete server-verified draft confirmation."
+        : "Held quote review for further edits."
+    );
   };
 
   const handleRegenerateTurn = (msgIndex: number) => {
@@ -889,65 +1396,14 @@ export function WorkspaceClientView() {
               {sidebarCollapsed ? (
                 <button
                   type="button"
-                  onClick={() => setMobileSidebarOpen(true)}
+                  onClick={() => setSidebarCollapsed(false)}
                   className={styles.desktopReopenBtn}
-                  aria-label="Open sidebar drawer"
+                  aria-label="Expand workspace sidebar"
+                  title="Show sidebar"
                 >
                   <PanelLeft size={16} aria-hidden="true" />
                 </button>
               ) : null}
-
-              <div className={styles.modelSelectorWrap}>
-                <button
-                  type="button"
-                  onClick={() => setModelMenuOpen((prev) => !prev)}
-                  aria-expanded={modelMenuOpen}
-                  className={styles.modelTriggerBtn}
-                >
-                  <span className={styles.brandOrbIcon}>
-                    <Image
-                      src="/android-chrome-192x192.png"
-                      alt=""
-                      width={18}
-                      height={18}
-                    />
-                  </span>
-                  <span>{currentModel.label}</span>
-                  <ChevronDown size={14} aria-hidden="true" />
-                </button>
-
-                <AnimatePresence>
-                  {modelMenuOpen ? (
-                    <motion.div
-                      initial={{ opacity: 0, y: -6, scale: 0.97 }}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      exit={{ opacity: 0, y: -6, scale: 0.97 }}
-                      transition={{ duration: 0.16 }}
-                      className={styles.modelDropdownPopover}
-                    >
-                      {MODEL_OPTIONS.map((opt, idx) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => {
-                            setModelIndex(idx);
-                            setModelMenuOpen(false);
-                            showToast(`Switched engine to ${opt.label}`);
-                          }}
-                          className={`${styles.modelOptionBtn} ${
-                            idx === modelIndex ? styles.modelOptionActive : ""
-                          }`}
-                        >
-                          <span>{opt.label}</span>
-                          <span className={styles.regionCodePill}>
-                            {opt.badge}
-                          </span>
-                        </button>
-                      ))}
-                    </motion.div>
-                  ) : null}
-                </AnimatePresence>
-              </div>
 
               <span className={styles.workspaceIdentityPill}>
                 <span className={styles.liveGreenDot} aria-hidden="true" />
@@ -956,47 +1412,32 @@ export function WorkspaceClientView() {
             </div>
 
             <div className={styles.headerRightGroup}>
-              {canReadInternal ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next: Audience = audience === "buyer" ? "internal" : "buyer";
-                    setAudience(next);
-                    showToast(
-                      next === "internal"
-                        ? "Switched to Internal view (authorized)"
-                        : "Switched to Buyer-safe view"
-                    );
-                  }}
-                  className={styles.composerToolBtn}
-                  title="Switch retrieval visibility scope"
-                >
-                  <ShieldCheck size={13} aria-hidden="true" />
-                  <span>{audience === "internal" ? "Internal" : "Buyer-safe"}</span>
-                </button>
+              {canManageKnowledge ? (
+                <ContextMeterPill
+                  docCount={knowledgeDocs.length}
+                  usedTokensLabel="Live RAG"
+                  className="hidden sm:inline-flex"
+                />
               ) : null}
 
-              <ContextMeterPill
-                docCount={knowledgeDocs.length}
-                usedTokensLabel="Live RAG"
-                className="hidden sm:inline-flex"
-              />
-
-              <motion.button
-                type="button"
-                whileTap={{ scale: 0.96 }}
-                onClick={() => setUpgradeModalOpen(true)}
-                className={styles.upgradeActionBtn}
-              >
-                <Zap size={14} aria-hidden="true" />
-                <span>
-                  Upgrade
-                  <span className={styles.upgradeWorkspaceExtra}>
-                    {" "}
-                    workspace
+              {canReadBilling ? (
+                <motion.button
+                  type="button"
+                  whileHover={{ y: -1 }}
+                  whileTap={{ scale: 0.96 }}
+                  onClick={() => setUpgradeModalOpen(true)}
+                  className={styles.upgradeActionBtn}
+                >
+                  <Zap size={14} fill="currentColor" aria-hidden="true" />
+                  <span>
+                    Upgrade
+                    <span className={styles.upgradeWorkspaceExtra}>
+                      {" "}
+                      workspace
+                    </span>
                   </span>
-                </span>
-              </motion.button>
+                </motion.button>
+              ) : null}
 
               <button
                 type="button"
@@ -1132,7 +1573,7 @@ export function WorkspaceClientView() {
                       </div>
                     </div>
 
-                    <BusinessTypePrompt />
+                    {canManageKnowledge ? <BusinessTypePrompt /> : null}
 
                     <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
                       {REQUIRED_KNOWLEDGE_CATEGORIES.map((reqSlug, idx) => {
@@ -1141,23 +1582,8 @@ export function WorkspaceClientView() {
                         )!;
                         const isMissing =
                           missingRequiredCategories.includes(reqSlug);
-                        return (
-                          <Link
-                            key={reqSlug}
-                            href={`${knowledgeRoute}/${reqSlug}/upload`}
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: "10px",
-                              padding: "11px 14px",
-                              borderRadius: "12px",
-                              border: "1px solid var(--border-subtle)",
-                              background: "var(--surface-sheet-muted)",
-                              textDecoration: "none",
-                              color: "var(--text-primary)",
-                            }}
-                          >
+                        const rowBody = (
+                          <>
                             <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
                               {isMissing ? (
                                 <span
@@ -1196,9 +1622,46 @@ export function WorkspaceClientView() {
                                 whiteSpace: "nowrap",
                               }}
                             >
-                              {isMissing ? "Set up →" : "Completed ✓"}
+                              {isMissing ? (canManageKnowledge ? "Set up →" : "Pending") : "Completed ✓"}
                             </span>
+                          </>
+                        );
+                        return canManageKnowledge ? (
+                          <Link
+                            key={reqSlug}
+                            href={`${knowledgeRoute}/${reqSlug}/upload`}
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: "10px",
+                              padding: "11px 14px",
+                              borderRadius: "12px",
+                              border: "1px solid var(--border-subtle)",
+                              background: "var(--surface-sheet-muted)",
+                              textDecoration: "none",
+                              color: "var(--text-primary)",
+                            }}
+                          >
+                            {rowBody}
                           </Link>
+                        ) : (
+                          <div
+                            key={reqSlug}
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: "10px",
+                              padding: "11px 14px",
+                              borderRadius: "12px",
+                              border: "1px solid var(--border-subtle)",
+                              background: "var(--surface-sheet-muted)",
+                              color: "var(--text-primary)",
+                            }}
+                          >
+                            {rowBody}
+                          </div>
                         );
                       })}
                     </div>
@@ -1209,19 +1672,85 @@ export function WorkspaceClientView() {
                           missingRequiredCategories.length}
                         /{REQUIRED_KNOWLEDGE_CATEGORIES.length} required categories completed
                       </span>
-                      <Link
-                        href={`${knowledgeRoute}/${missingRequiredCategories[0] ?? "company-info"}/upload`}
-                        className={styles.sendActionBtn}
-                        style={{ textDecoration: "none" }}
-                      >
-                        <Upload size={14} aria-hidden="true" />
-                        <span>
-                          Upload{" "}
-                          {requiredLabel(missingRequiredCategories[0] ?? "company-info")}
+                      {canManageKnowledge ? (
+                        <Link
+                          href={`${knowledgeRoute}/${missingRequiredCategories[0] ?? "company-info"}/upload`}
+                          className={styles.sendActionBtn}
+                          style={{ textDecoration: "none" }}
+                        >
+                          <Upload size={14} aria-hidden="true" />
+                          <span>
+                            Upload{" "}
+                            {requiredLabel(missingRequiredCategories[0] ?? "company-info")}
+                          </span>
+                          <ArrowRight size={14} aria-hidden="true" />
+                        </Link>
+                      ) : (
+                        <span className={styles.messageMetaTime}>
+                          Contact your workspace Owner or Admin to complete initial setup.
                         </span>
-                        <ArrowRight size={14} aria-hidden="true" />
-                      </Link>
+                      )}
                     </div>
+                  </motion.section>
+                ) : activeView === "chat" && routeThreadId && threadLoadState.status === "loading" ? (
+                  <motion.section
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    aria-label="Loading conversation thread"
+                    aria-busy="true"
+                    className="mx-auto flex w-full max-w-[700px] flex-col gap-5 px-2 py-6"
+                  >
+                    <div className="inline-flex w-fit items-center gap-2.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3.5 py-1.5 shadow-[var(--shadow-xs)]">
+                      <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-500" />
+                      <span className="text-xs font-medium text-[var(--text-secondary)]">
+                        Loading thread conversation…
+                      </span>
+                    </div>
+                    <div className="flex flex-col gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)]/85 p-5 shadow-[var(--shadow-xs)]">
+                      <div className="h-3.5 w-[78%] animate-pulse rounded-md bg-[var(--surface-sheet-muted)]" />
+                      <div className="h-3.5 w-[90%] animate-pulse rounded-md bg-[var(--surface-sheet-muted)]" />
+                      <div className="h-3.5 w-[60%] animate-pulse rounded-md bg-[var(--surface-sheet-muted)]" />
+                    </div>
+                  </motion.section>
+                ) : activeView === "chat" && routeThreadId && threadLoadState.status === "error" ? (
+                  <motion.section
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    aria-label="Conversation unavailable"
+                    className="mx-auto flex w-full max-w-[560px] flex-col items-center gap-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)] px-6 py-10 text-center shadow-[var(--shadow-sm)]"
+                    style={{ marginTop: "32px" }}
+                  >
+                    <div
+                      style={{
+                        width: "44px",
+                        height: "44px",
+                        borderRadius: "12px",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        background: "var(--selected-violet-bg)",
+                        color: "var(--selected-violet-accent)",
+                        border: "1px solid var(--selected-violet-border)",
+                      }}
+                    >
+                      <Lock size={20} aria-hidden="true" />
+                    </div>
+                    <div>
+                      <h2 style={{ margin: 0, fontSize: "1rem", fontWeight: 700, color: "var(--text-primary)" }}>
+                        Conversation unavailable
+                      </h2>
+                      <p style={{ margin: "6px 0 0", fontSize: "0.82rem", color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                        {threadLoadState.message ?? "This thread does not exist or belongs to another team member."}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => router.push(baseRoute)}
+                      className={styles.sendActionBtn}
+                    >
+                      <Plus size={14} aria-hidden="true" />
+                      <span>Start New Chat</span>
+                    </button>
                   </motion.section>
                 ) : activeView === "chat" ? (
                   <>
@@ -1274,263 +1803,98 @@ export function WorkspaceClientView() {
                           </div>
                         </motion.div>
                       ) : (
-                        <motion.div
+                        <WorkspaceAssistantTurn
                           key={msg.id}
-                          initial={{ opacity: 0, y: 12 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          transition={{ duration: 0.3 }}
-                          className={styles.assistantMessageRow}
-                        >
-                          <div className={styles.assistantHeaderMeta}>
-                            <span className={styles.assistantAvatar}>
-                              <Image
-                                src="/android-chrome-192x192.png"
-                                alt=""
-                                width={15}
-                                height={15}
-                              />
-                            </span>
-                            <span className={styles.assistantRoleName}>
-                              proxipilot
-                            </span>
-                            <span className={styles.messageMetaTime}>
-                              · {msg.timestamp}
-                            </span>
-                          </div>
-
-                          {msg.reasoning ? (
-                            <Reasoning
-                              durationLabel={msg.reasoning.durationLabel}
-                              summaryLines={msg.reasoning.steps}
-                              isStreaming={
-                                msg.streamPhase === "thinking" ||
-                                msg.streamPhase === "tooling"
-                              }
-                            />
-                          ) : null}
-
-                          {msg.streamPhase === "thinking" ? (
-                            <ShimmerText className="py-1">
-                              {msg.progressLabel || `Verifying ${companyName} published records…`}
-                            </ShimmerText>
-                          ) : null}
-
-                          {msg.text ? (
-                            <div className={styles.assistantBodyText}>
-                              {renderFormattedAssistantText(msg.text)}
-                              {msg.streamPhase !== "text" &&
-                              msg.sources &&
-                              msg.sources.length > 0 ? (
-                                <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                                  {msg.sources.slice(0, 6).map((src, sIdx) => (
-                                    <InlineCitationChip
-                                      key={src.id}
-                                      index={sIdx + 1}
-                                      source={src}
-                                      onSelect={(chosen) => setInspectEvidenceId(chosen.id)}
-                                    />
-                                  ))}
-                                </div>
-                              ) : null}
-                            </div>
-                          ) : null}
-
-                          {msg.rfqJobId ? (
-                            <RfqLedgerCard
-                              userId={userId}
-                              workspaceId={workspaceId}
-                              rfqJobId={msg.rfqJobId}
-                              audience={msg.effectiveAudience ?? audience}
-                              onInspectEvidence={(eid) => setInspectEvidenceId(eid)}
-                              onToast={showToast}
-                            />
-                          ) : null}
-
-                          {msg.retryable && msg.turnId && msg.streamPhase === "done" ? (
-                            <div style={{ marginTop: "6px" }}>
-                              <button
-                                type="button"
-                                onClick={() => void handleRetryTurn(msg.turnId!, msg.id)}
-                                className={styles.composerToolBtn}
-                              >
-                                <RefreshCw size={12} aria-hidden="true" />
-                                <span>Retry unresolved items</span>
-                              </button>
-                            </div>
-                          ) : null}
-
-                          {msg.chainOfThought &&
-                          msg.chainOfThought.length > 0 ? (
-                            <ChainOfThought
-                              title="Verification details"
-                              steps={msg.chainOfThought}
-                              defaultOpen={false}
-                            />
-                          ) : null}
-
-                          {msg.toolCalls && msg.toolCalls.length > 0
-                            ? msg.toolCalls.map((toolCall) => (
-                                <ToolCallCard key={toolCall.id} tool={toolCall} />
-                              ))
-                            : null}
-
-                          {msg.plan ? (
-                            <Plan
-                              title={msg.plan.title}
-                              subtitle={msg.plan.subtitle}
-                              items={msg.plan.items}
-                            />
-                          ) : null}
-
-                          {msg.fileTree ? (
-                            <FileTree
-                              folderName={msg.fileTree.folderName}
-                              files={msg.fileTree.files}
-                              onSelectFile={(fileName) =>
-                                submitPrompt(
-                                  `Check latest approved clauses in ${fileName}`
-                                )
-                              }
-                            />
-                          ) : null}
-
-                          {msg.codeArtifact ? (
-                            <CodeBlock
-                              title={msg.codeArtifact.title}
-                              code={msg.codeArtifact.code}
-                            />
-                          ) : null}
-
-                          {msg.hasQuoteCard ? (
-                            <WorkspaceQuoteCard
-                              lines={quoteLines}
-                              taxRate={currentTax.rate}
-                              taxLabel={currentTax.label}
-                              citationMode={currentCitation}
-                              approvalRule={currentApproval}
-                              isApproved={quoteApproved}
-                              onUpdateQty={handleUpdateQty}
-                              onExportPdf={handleExportPdf}
-                              onRouteApproval={handleRouteApproval}
-                            />
-                          ) : null}
-
-                          {msg.productMatches &&
-                          msg.productMatches.length > 0 ? (
-                            <ProductLookupCards
-                              matches={msg.productMatches}
-                              onCreateDraftFromProduct={(prod) =>
-                                submitPrompt(
-                                  `Create a verified draft quote for 5 units of ${prod.sku} (${prod.productName}) for human approval first`
-                                )
-                              }
-                              onDraftProductEmail={(prod) =>
-                                submitPrompt(
-                                  `Draft a formatted email sharing specs, HSN ${prod.hsnCode}, and price ${formatInr(prod.unitPriceInr)} for ${prod.productName}`
-                                )
-                              }
-                            />
-                          ) : null}
-
-                          {msg.emailDraft ? (
-                            <FormattedEmailCard
-                              draft={msg.emailDraft}
-                              onCopyEmail={(plain) => {
-                                if (
-                                  typeof navigator !== "undefined" &&
-                                  navigator.clipboard
-                                ) {
-                                  navigator.clipboard
-                                    .writeText(plain)
-                                    .catch(() => {});
-                                }
-                                showToast("Copied formatted email draft");
-                              }}
-                              onSendViaIntegration={(draft) =>
-                                showToast(
-                                  `Queued email "${draft.subject.slice(0, 32)}…" via Gmail integration`
-                                )
-                              }
-                            />
-                          ) : null}
-
-                          {msg.scheduleItem ? (
-                            <ScheduleReminderCard
-                              schedule={msg.scheduleItem}
-                              onToggleAlarmChannel={handleToggleAlarmChannel}
-                            />
-                          ) : null}
-
-                          {msg.confirmation ? (
-                            <Confirmation
-                              title={msg.confirmation.title}
-                              description={msg.confirmation.description}
-                              status={msg.confirmation.status}
-                              onApprove={() =>
-                                handleConfirmationDecision(msg.id, "approved")
-                              }
-                              onReject={() =>
-                                handleConfirmationDecision(msg.id, "rejected")
-                              }
-                            />
-                          ) : null}
-
-                          {(!msg.streamPhase || msg.streamPhase === "done") &&
-                          msg.sources &&
-                          msg.sources.length > 0 ? (
-                            <Sources
-                              sources={msg.sources}
-                              onInspectSource={(src) => setInspectEvidenceId(src.id)}
-                            />
-                          ) : null}
-
-                          {msg.hasCheckpoint ? (
-                            <CheckpointBanner
-                              label={msg.timestamp}
-                              onRestore={() => handleRestoreCheckpoint(msgIndex)}
-                            />
-                          ) : null}
-
-                          {!msg.streamPhase || msg.streamPhase === "done" ? (
-                            <MessageActions
-                              onCopy={() => {
-                                if (
-                                  typeof navigator !== "undefined" &&
-                                  navigator.clipboard
-                                ) {
-                                  navigator.clipboard
-                                    .writeText(msg.text)
-                                    .catch(() => {});
-                                }
-                                showToast("Copied response to clipboard");
-                              }}
-                              onRegenerate={() =>
-                                handleRegenerateTurn(msgIndex)
-                              }
-                              onSaveCheckpoint={() =>
-                                handleSaveCheckpoint(msg.id)
-                              }
-                              feedback={msg.feedback}
-                              onFeedback={(vote) =>
-                                handleFeedback(msg.id, vote)
-                              }
-                            />
-                          ) : null}
-
-                          {(!msg.streamPhase || msg.streamPhase === "done") &&
-                          msgIndex === messages.length - 1 &&
-                          msg.suggestions &&
-                          msg.suggestions.length > 0 ? (
-                            <Suggestions
-                              items={msg.suggestions}
-                              onSelect={(suggestionText) =>
-                                submitPrompt(suggestionText)
-                              }
-                            />
-                          ) : null}
-                        </motion.div>
+                          msg={msg}
+                          msgIndex={msgIndex}
+                          isLatestAssistant={msgIndex === messages.length - 1}
+                          isCurrentlyRevealing={revealingMsgId === msg.id}
+                          onRevealComplete={(id) => {
+                            setRevealingMsgId((cur) => (cur === id ? null : cur));
+                            followTypewriterScroll();
+                          }}
+                          onLineReveal={followTypewriterScroll}
+                          companyName={companyName}
+                          workspaceId={workspaceId}
+                          activeThreadId={activeThreadId}
+                          audience={audience}
+                          isSubmitting={isSubmitting}
+                          isReadOnlyThread={isReadOnlyThread}
+                          userId={userId}
+                          selectedReviewId={selectedReviewId}
+                          onReviewCreated={(reviewId) => {
+                            setSelectedReviewId(reviewId);
+                            router.push(`${rfqsRoute}?tab=reviews&reviewId=${encodeURIComponent(reviewId)}`);
+                          }}
+                          onQuoteStarted={(reviewId, wf) => {
+                            setSelectedReviewId(reviewId);
+                            setThreadWorkflow(wf);
+                            setLegacyRecoveryPreview(null);
+                            window.requestAnimationFrame(() =>
+                              window.requestAnimationFrame(() => scrollToBottom(true))
+                            );
+                          }}
+                          onInspectEvidence={(eid) => setInspectEvidenceId(eid)}
+                          onPendingAction={handleWorkflowPendingAction}
+                          onToast={showToast}
+                          onCopyClipboard={copyClipboardSafely}
+                          onSubmitPrompt={submitPrompt}
+                          onRetryTurn={(turnId, id) => void handleRetryTurn(turnId, id)}
+                          onLoadComposerPrompt={(prompt, toastMsg) => {
+                            setComposerText(prompt);
+                            showToast(toastMsg);
+                          }}
+                          onToggleAlarmChannel={handleToggleAlarmChannel}
+                          onConfirmationDecision={(id, decision) =>
+                            handleConfirmationDecision(id, decision)
+                          }
+                          onRestoreCheckpoint={(idx) => handleRestoreCheckpoint(idx)}
+                          onRegenerateTurn={(idx) => handleRegenerateTurn(idx)}
+                          onSaveCheckpoint={(id) => handleSaveCheckpoint(id)}
+                          onFeedback={(id, vote) => handleFeedback(id, vote)}
+                        />
                       )
                     )}
+
+                    {/* Backend-driven Active Workflow Panel (only mounts active nextAction, settled receipts, or read-only legacy recovery) */}
+                    {activeThreadId &&
+                    (threadWorkflow ||
+                      settledReceipts.length > 0 ||
+                      legacyRecoveryPreview) ? (
+                      <WorkflowActionPanel
+                        userId={userId}
+                        workspaceId={workspaceId}
+                        threadId={activeThreadId}
+                        audience={audience}
+                        readOnly={isReadOnlyThread}
+                        workflow={threadWorkflow}
+                        settledReceipts={settledReceipts}
+                        legacyRecoveryPreview={legacyRecoveryPreview}
+                        onWorkflowUpdated={(next, review) => {
+                          setThreadWorkflow(next);
+                          if (review?.id) setSelectedReviewId(review.id);
+                          setLegacyRecoveryPreview(null);
+                          void refreshThreadWorkflow(activeThreadId, audience);
+                        }}
+                        onDismissLegacyRecovery={() => setLegacyRecoveryPreview(null)}
+                        onInspectEvidence={(eid) => setInspectEvidenceId(eid)}
+                        onPendingAction={handleWorkflowPendingAction}
+                        onToast={showToast}
+                      />
+                    ) : null}
+
+                    {workflowPending ? (
+                      <div
+                        ref={workflowLoaderRef}
+                        className="mt-3 w-full min-w-0 max-w-full"
+                        data-testid="workflow-step-loader"
+                      >
+                        <ProxiPilotThinkingLoader
+                          label={workflowPending.label}
+                          sublabel={workflowPending.sublabel}
+                        />
+                      </div>
+                    ) : null}
                   </>
               ) : activeView === "library" ? (
                 <motion.section
@@ -1630,69 +1994,31 @@ export function WorkspaceClientView() {
                   </div>
                 </motion.section>
               ) : activeView === "projects" ? (
-                <motion.section
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  aria-label="RFQ and Draft Quotes"
-                  style={{ display: "flex", flexDirection: "column", gap: "14px" }}
+                <div
+                  style={{
+                    padding: "24px",
+                    borderRadius: "16px",
+                    border: "1px solid var(--border-subtle)",
+                    background: "var(--surface-card)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "12px",
+                    flexWrap: "wrap",
+                  }}
                 >
-                  <div className={styles.subViewHeaderRow}>
-                    <div>
-                      <h2 className={styles.subViewTitle} style={{ fontSize: "1.05rem" }}>
-                        RFQ Intake → Drafts → Final Quotes
-                      </h2>
-                      <p className={styles.subViewMeta}>
-                        Every uploaded RFQ creates a priced Draft for human approval before final Quotation PDF issue
-                      </p>
+                  <div>
+                    <strong style={{ color: "var(--text-primary)" }}>
+                      RFQ &amp; Draft Quotes Vault moved to its dedicated workspace
+                    </strong>
+                    <div style={{ fontSize: "0.8rem", color: "var(--text-secondary)", marginTop: "3px" }}>
+                      Search RFQs, linked chat threads, GSTINs, keywords, quote reviews, and PDFs cleanly.
                     </div>
-                    <button
-                      type="button"
-                      onClick={handleNewChat}
-                      className={styles.composerToolBtn}
-                    >
-                      <Plus size={14} aria-hidden="true" />
-                      <span>Back to Chat</span>
-                    </button>
                   </div>
-
-                  <div className={styles.panelViewGrid}>
-                    {INITIAL_QUOTE_PROJECTS.map((proj) => (
-                      <div key={proj.id} className={styles.subViewCard}>
-                        <div className={styles.subViewHeaderRow}>
-                          <span className={styles.quoteIdBadge}>
-                            {proj.quoteNumber}
-                          </span>
-                          <span
-                            className={
-                              proj.status === "Final Issued"
-                                ? styles.statusPillApproved
-                                : styles.statusPillPending
-                            }
-                          >
-                            {proj.status}
-                          </span>
-                        </div>
-                        <span className={styles.subViewTitle}>{proj.clientName}</span>
-                        <div className={styles.subViewHeaderRow}>
-                          <strong style={{ fontSize: "0.95rem" }}>
-                            {formatInr(proj.valueInr)}
-                          </strong>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              submitPrompt(
-                                `Open and review draft ${proj.quoteNumber} for ${proj.clientName} prior to final approval`
-                              )
-                            }
-                            className={styles.sourceProofTrigger}
-                          >
-                            Review Draft
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </motion.section>
+                  <Link href={rfqsRoute} className={styles.sendActionBtn}>
+                    Open RFQ &amp; Draft Quotes
+                  </Link>
+                </div>
               ) : activeView === "schedules" ? (
                 <motion.section
                   initial={{ opacity: 0, y: 8 }}
@@ -1724,98 +2050,28 @@ export function WorkspaceClientView() {
                   </div>
 
                   <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-                    {schedules.map((sch) => (
-                      <ScheduleReminderCard
-                        key={sch.id}
-                        schedule={sch}
-                        onToggleAlarmChannel={handleToggleAlarmChannel}
-                      />
-                    ))}
-                  </div>
-                </motion.section>
-              ) : activeView === "tax" ? (
-                <motion.section
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  aria-label="Tax and GST Rules"
-                  style={{ display: "flex", flexDirection: "column", gap: "14px" }}
-                >
-                  <div className={styles.subViewHeaderRow}>
-                    <div>
-                      <h2
-                        className={styles.subViewTitle}
-                        style={{ fontSize: "1.05rem" }}
+                    {schedules.length === 0 ? (
+                      <div
+                        style={{
+                          padding: "28px 16px",
+                          borderRadius: "14px",
+                          border: "1px dashed var(--border-subtle)",
+                          textAlign: "center",
+                          fontSize: "0.8rem",
+                          color: "var(--text-tertiary)",
+                        }}
                       >
-                        Tax &amp; GST Configuration
-                      </h2>
-                      <p className={styles.subViewMeta}>
-                        Select which government tax rate applies by default across quote drafts and PDF totals
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setActiveView("chat")}
-                      className={styles.composerToolBtn}
-                    >
-                      <span>Back to Chat</span>
-                    </button>
-                  </div>
-
-                  <div className={styles.panelViewGrid}>
-                    {TAX_MODES.map((mode, idx) => {
-                      const isActive = taxModeIndex === idx;
-                      return (
-                        <button
-                          key={mode.id}
-                          type="button"
-                          onClick={() => {
-                            setTaxModeIndex(idx);
-                            showToast(`Default tax set to ${mode.label}`);
-                          }}
-                          className={styles.subViewCard}
-                          style={{
-                            textAlign: "left",
-                            cursor: "pointer",
-                            borderColor: isActive
-                              ? "var(--selected-violet-border)"
-                              : undefined,
-                            background: isActive
-                              ? "var(--selected-violet-bg)"
-                              : undefined,
-                          }}
-                        >
-                          <div className={styles.subViewHeaderRow}>
-                            <span className={styles.subViewTitle}>
-                              {mode.label}
-                            </span>
-                            <span
-                              className={
-                                isActive
-                                  ? styles.statusPillApproved
-                                  : styles.statusPillPending
-                              }
-                            >
-                              {isActive ? "Active" : `${Math.round(mode.rate * 100)}%`}
-                            </span>
-                          </div>
-                          <p className={styles.subViewMeta}>{mode.sub}</p>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        submitPrompt(
-                          "Verify GST HSN codes and margin breakup across active quote drafts."
-                        )
-                      }
-                      className={styles.sendActionBtn}
-                    >
-                      <span>Audit GST &amp; Margin with AI</span>
-                    </button>
+                        No scheduled shipments, buyer calls, or follow-up reminders yet.
+                      </div>
+                    ) : (
+                      schedules.map((sch) => (
+                        <ScheduleReminderCard
+                          key={sch.id}
+                          schedule={sch}
+                          onToggleAlarmChannel={handleToggleAlarmChannel}
+                        />
+                      ))
+                    )}
                   </div>
                 </motion.section>
               ) : (
@@ -1910,6 +2166,36 @@ export function WorkspaceClientView() {
 
           {/* Bottom Floating Composer Card */}
           <div className={styles.composerCard}>
+            {isReadOnlyThread ? (
+              <div
+                data-testid="readonly-thread-composer-banner"
+                className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200/80 bg-indigo-50/75 px-3 py-2 text-xs text-indigo-950 dark:border-indigo-500/30 dark:bg-indigo-950/35 dark:text-indigo-200"
+              >
+                <span className="inline-flex items-center gap-2 font-medium">
+                  <Lock size={13} aria-hidden="true" />
+                  <span>
+                    Read-only audit view ·{" "}
+                    <strong>
+                      {activeThreadMeta?.createdByName ?? "Teammate"}
+                    </strong>
+                    {activeThreadMeta?.createdByRole
+                      ? ` (${activeThreadMeta.createdByRole})`
+                      : ""}{" "}
+                    started this conversation. You cannot send replies here.
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleNewChat}
+                  className={styles.sendActionBtn}
+                  style={{ padding: "5px 11px", fontSize: "0.72rem" }}
+                >
+                  <Plus size={12} aria-hidden="true" />
+                  <span>New Chat</span>
+                </button>
+              </div>
+            ) : null}
+
             <input
               ref={fileInputRef}
               type="file"
@@ -1964,7 +2250,7 @@ export function WorkspaceClientView() {
               />
               <textarea
                 rows={2}
-                disabled={!isWorkspaceUnlocked || isVerifyingWorkspace}
+                disabled={!isWorkspaceUnlocked || isVerifyingWorkspace || isReadOnlyThread || threadLoadState.status !== "ready"}
                 value={composerText}
                 onChange={(e) => setComposerText(e.target.value)}
                 onKeyDown={(e) => {
@@ -1974,11 +2260,13 @@ export function WorkspaceClientView() {
                   }
                 }}
                 placeholder={
-                  isVerifyingWorkspace
-                    ? "Verifying your workspace & knowledge base..."
-                    : isWorkspaceUnlocked
-                      ? "Ask anything about your company, search lakhs of products in Excel, draft emails, upload an RFQ, or schedule alarms..."
-                      : `Add Company Info and ${business.catalogLabel} in Knowledge & Catalog to unlock chat...`
+                  isReadOnlyThread
+                    ? `Read-only audit view of ${activeThreadMeta?.createdByName ?? "teammate"}'s thread. Click New Chat to start your own conversation...`
+                    : isVerifyingWorkspace
+                      ? "Verifying your workspace & knowledge base..."
+                      : isWorkspaceUnlocked
+                        ? "Ask anything about your company, search lakhs of products in Excel, draft emails, upload an RFQ, or schedule alarms..."
+                        : `Add Company Info and ${business.catalogLabel} in Knowledge & Catalog to unlock chat...`
                 }
                 aria-label="Ask proxipilot anything"
                 className={styles.composerTextarea}
@@ -1989,11 +2277,13 @@ export function WorkspaceClientView() {
               <div className={styles.composerLeftActions}>
                 <motion.button
                   type="button"
+                  disabled={!isWorkspaceUnlocked || isVerifyingWorkspace || isReadOnlyThread || threadLoadState.status !== "ready"}
                   whileTap={{ scale: 0.96 }}
                   onClick={() => setAttachMenuOpen((prev) => !prev)}
                   className={`${styles.composerToolBtn} ${
                     attachMenuOpen ? styles.composerToolBtnActive : ""
                   }`}
+                  style={!isWorkspaceUnlocked || isVerifyingWorkspace || isReadOnlyThread || threadLoadState.status !== "ready" ? { opacity: 0.5, cursor: "not-allowed" } : undefined}
                 >
                   <Paperclip size={13} aria-hidden="true" />
                   <span>Attach</span>
@@ -2014,7 +2304,7 @@ export function WorkspaceClientView() {
                         className={styles.attachOptionBtn}
                       >
                         <Upload size={14} aria-hidden="true" />
-                        <span>Upload RFQ (XLSX, CSV, PDF, DOCX)</span>
+                        <span>Upload File / RFQ (XLSX, CSV, PDF, DOCX)</span>
                       </button>
                     </motion.div>
                   ) : null}
@@ -2053,11 +2343,11 @@ export function WorkspaceClientView() {
 
               <motion.button
                 type="button"
-                disabled={!isWorkspaceUnlocked || isSubmitting}
+                disabled={!isWorkspaceUnlocked || isSubmitting || isReadOnlyThread || threadLoadState.status !== "ready"}
                 whileTap={{ scale: 0.96 }}
                 onClick={() => void submitPrompt(composerText)}
                 className={styles.sendActionBtn}
-                style={!isWorkspaceUnlocked || isSubmitting ? { opacity: 0.5, cursor: "not-allowed" } : undefined}
+                style={!isWorkspaceUnlocked || isSubmitting || isReadOnlyThread || threadLoadState.status !== "ready" ? { opacity: 0.5, cursor: "not-allowed" } : undefined}
               >
                 <Send size={13} aria-hidden="true" />
                 <span>{isSubmitting ? "Verifying…" : "Send"}</span>
@@ -2068,7 +2358,7 @@ export function WorkspaceClientView() {
           <EvidenceInspectorModal
             workspaceId={workspaceId}
             evidenceId={inspectEvidenceId}
-            audience={canReadInternal ? audience : "buyer"}
+            audience={audience}
             onClose={() => setInspectEvidenceId(null)}
           />
         </main>

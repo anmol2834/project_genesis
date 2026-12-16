@@ -52,7 +52,7 @@
   justify-content: center;
   cursor: pointer;
 
-  @include m.down("md") {
+  @include m.down("lg") {
     display: inline-flex;
   }
 }
@@ -69,7 +69,7 @@
   justify-content: center;
   cursor: pointer;
 
-  @include m.down("md") {
+  @include m.down("lg") {
     display: none;
   }
 }
@@ -150,7 +150,7 @@
   height: 36px;
   border-radius: 9px;
   border: 1px solid var(--border-default);
-  background: var(--surface-card);
+  background: var(--surface-input);
   color: var(--text-primary);
   padding: 0 12px 0 34px;
   font-size: 0.79rem;
@@ -162,7 +162,7 @@
   }
 
   &:focus {
-    border-color: #1b4342;
+    border-color: var(--ring);
   }
 }
 
@@ -173,6 +173,12 @@
   border: none;
   background: #1b4342;
   color: #ffffff;
+
+  :global([data-theme="dark"]) &,
+  :global(.dark) & {
+    background: var(--accent-solid-bg);
+    color: var(--accent-solid-fg);
+  }
   font-size: 0.78rem;
   font-weight: 600;
   display: inline-flex;
@@ -283,8 +289,8 @@
   width: 40px;
   height: 40px;
   border-radius: 10px;
-  border: 1px solid var(--border-subtle);
-  background: var(--surface-sheet);
+  border: 1px solid var(--border-default);
+  background: var(--surface-tile);
   display: inline-flex;
   align-items: center;
   justify-content: center;

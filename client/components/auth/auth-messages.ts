@@ -27,14 +27,22 @@ export const AUTH_ERROR_MESSAGES: Record<string, string> = {
 };
 
 export const INVITATION_ERROR_MESSAGES: Record<string, string> = {
-  invitation_invalid: "This invitation link isn't valid. Ask the sender for a new one.",
-  invitation_expired: "This invitation has expired. Ask the sender to invite you again.",
+  invitation_invalid: "This invitation link isn't valid. Ask the workspace administrator to resend it.",
+  invitation_expired: "This invitation has expired. Ask the workspace administrator to resend it.",
   invitation_revoked: "This invitation was revoked by the workspace.",
   invitation_used: "This invitation has already been used.",
   invitation_email_mismatch:
-    "This invitation was sent to a different email address. Sign in with that address to accept it.",
+    "This invitation belongs to a different email address. Sign in with the invited email to accept it.",
   email_unverified: "Verify your email address with the sign-in provider, then try again.",
   already_member: "You're already a member of this workspace.",
+  otp_required: "Confirm the 6-digit verification code sent to your email address before joining.",
+  otp_invalid: "That verification code or email does not match this invitation.",
+  otp_expired: "Your 6-digit verification code expired. Request a new code.",
+  otp_locked: "Too many incorrect attempts. Request a fresh verification code.",
+  resend_cooldown: "Please wait a few seconds before requesting another email.",
+  mail_delivery_failed: "We couldn't deliver the verification email right now. Please try again shortly.",
+  mail_unavailable: "Verification email delivery is unavailable right now.",
+  invitation_unavailable: "We couldn't check this invitation right now. Please try again in a moment.",
 };
 
 /** Same-origin path guard for client-side redirects (mirrors the API rule). */

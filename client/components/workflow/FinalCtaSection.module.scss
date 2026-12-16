@@ -46,21 +46,17 @@
   background:
     radial-gradient(
       circle 380px at 14% 16%,
-      rgba(134, 87, 255, 0.18) 0%,
-      rgba(134, 87, 255, 0) 72%
+      var(--surface-accent-tint-1) 0%,
+      transparent 72%
     ),
     radial-gradient(
       circle 420px at 88% 82%,
-      rgba(242, 108, 59, 0.18) 0%,
-      rgba(244, 63, 114, 0.08) 46%,
-      rgba(242, 108, 59, 0) 76%
+      var(--surface-accent-tint-2) 0%,
+      transparent 76%
     ),
     var(--surface-hero-gradient);
   border: 1px solid var(--border-orbital-active);
-  box-shadow:
-    0 28px 64px -18px rgba(118, 58, 248, 0.18),
-    0 12px 32px -12px rgba(242, 108, 59, 0.14),
-    var(--shadow-lg);
+  box-shadow: var(--shadow-lg);
 
   // Luminous top gradient edge shimmer
   &::before {
@@ -167,7 +163,7 @@
   padding: 0 22px 0 18px;
   border-radius: 999px;
   background: var(--gradient-cta-primary);
-  color: #ffffff;
+  color: var(--cta-primary-fg);
   border: 0;
   font-size: 0.94rem;
   font-weight: 600;
@@ -180,7 +176,7 @@
 
   &:hover {
     background: var(--gradient-cta-primary-hover);
-    color: #ffffff;
+    color: var(--cta-primary-fg);
     box-shadow: var(--shadow-cta-hover);
     transform: translateY(-1px);
   }
@@ -206,7 +202,8 @@
   width: 24px;
   height: 24px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.22);
+  background: rgba(128, 128, 128, 0.16);
+  color: inherit;
 }
 
 .secondaryCtaBtn {
@@ -221,7 +218,7 @@
   box-shadow: var(--shadow-xs);
 
   &:hover {
-    background: var(--surface-card);
+    background: var(--surface-tile-hover);
     border-color: var(--border-strong);
   }
 

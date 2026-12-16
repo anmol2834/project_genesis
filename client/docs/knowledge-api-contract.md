@@ -20,8 +20,7 @@ endpoints; the authoritative, current contract and runbook are in
 | `index-status` | `operations.fetchIndexStatus` → `useIndexStatus` | Knowledge center → **Knowledge Status** (uploaded / published / search-ready counts, indexing progress, jobs needing attention) |
 | `jobs/:jobId/replay` | `operations.replayJob` → `useReplayJob` | Knowledge Status → **Retry** (owner/admin) |
 | `reindex` | `operations.reconcileIndex` → `useReconcileIndex` | Knowledge Status → **Check index** (report) and **Repair index** (owner/admin, confirmed) |
-| `retrieval/search`, `retrieval/price`, `retrieval/availability` | `operations.*` → `useRetrievalCheck` | Knowledge center → **Check an Answer** (buyer view by default; team view for owner/admin) |
-| `retrieval/services-by-rate`, `variants`, `continuous-airborne` | not surfaced yet | used by the assistant and the integration tests |
+| `retrieval/search`, `retrieval/price`, `retrieval/availability`, `retrieval/services-by-rate`, `variants`, `continuous-airborne` | not called from Knowledge Center UI | used by the workspace assistant, RFQ pipelines, and backend integration tests |
 
 Workspace endpoints used alongside knowledge: `members` (Team modal: role change, remove, leave, transfer ownership via `components/workspace/TeamMemberList.tsx`) and `audit-events` (Diagnostics → **Activity Log**, owner/admin).
 

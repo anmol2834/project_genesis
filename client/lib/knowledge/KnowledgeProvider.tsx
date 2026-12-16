@@ -8,6 +8,7 @@ import { createKnowledgeApiAdapter } from "./api-adapter";
 
 export interface KnowledgePermissions {
   canView: boolean;
+  canManage: boolean;
   canEditDrafts: boolean;
   canPublishAndApprove: boolean;
   canViewInternalOnly: boolean;
@@ -82,6 +83,7 @@ export function KnowledgeProvider({
     const caps = access.capabilities as readonly string[];
     return {
       canView: caps.includes("knowledge.read"),
+      canManage: caps.includes("knowledge.manage"),
       canEditDrafts: caps.includes("knowledge.import"),
       canPublishAndApprove: caps.includes("knowledge.publish"),
       canViewInternalOnly: caps.includes("knowledge.publish"),

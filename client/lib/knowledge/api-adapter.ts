@@ -16,6 +16,7 @@ import type {
   ImportRunDetail,
   KnowledgeCategoryRecord,
   KnowledgeOverviewResponse,
+  KnowledgeReadinessResponse,
   KnowledgeSourceSummary,
   KnowledgeUploadLimits,
   SourceDetailResponse,
@@ -132,6 +133,10 @@ export function createKnowledgeApiAdapter(): KnowledgeDataProvider {
   };
 
   return {
+    getReadiness(scope) {
+      return apiRequest<KnowledgeReadinessResponse>(`${base(scope)}/readiness`);
+    },
+
     getOverview(scope) {
       return apiRequest<KnowledgeOverviewResponse>(`${base(scope)}/overview`);
     },

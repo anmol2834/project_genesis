@@ -5,12 +5,12 @@ import { useTheme } from "next-themes";
 import { AnimatePresence, motion } from "motion/react";
 import {
   AlarmClock,
-  BookOpen,
   Calendar,
   ChevronDown,
   HelpCircle,
   Mail,
   Moon,
+  Settings,
   Sun,
   UserPlus,
   X,
@@ -46,20 +46,158 @@ interface WorkspaceInspectorProps {
   /** Server-derived: whether this user may invite teammates here. */
   canInvite: boolean;
   memberCount: number;
-  requireApprovalFirst: boolean;
-  alertsEnabled: boolean;
+  membersLoading?: boolean;
   schedules: readonly ScheduleReminderItem[];
-  onToggleRequireApproval: () => void;
-  onToggleAlerts: () => void;
+  schedulesLoading?: boolean;
+  activeSection?: "members" | "settings" | null;
   onViewAllReminders: () => void;
   onSelectReminder: (schedule: ScheduleReminderItem) => void;
-  onOpenWalkthrough: () => void;
-  onTriggerFaqPrompt: () => void;
   onOpenAddMember: () => void;
+  onOpenSettings: () => void;
+  onOpenHelp: () => void;
   onSignOut: () => void | Promise<void>;
   onCloseDrawer?: () => void;
   isDrawer?: boolean;
   drawerOpen?: boolean;
+}
+
+function EmptyRemindersIllustration() {
+  const uid = React.useId().replace(/:/g, "");
+  const haloId = `rem-halo-${uid}`;
+  const gradId = `rem-grad-${uid}`;
+  const bellId = `rem-bell-${uid}`;
+
+  return (
+    <svg
+      viewBox="0 0 180 124"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      aria-hidden="true"
+      className={styles.emptyRemindersSvg}
+    >
+      <defs>
+        <radialGradient id={haloId} cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stopColor="#818cf8" stopOpacity="0.28" />
+          <stop offset="65%" stopColor="#a855f7" stopOpacity="0.1" />
+          <stop offset="100%" stopColor="#ec4899" stopOpacity="0" />
+        </radialGradient>
+        <linearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#7c45fa" />
+          <stop offset="100%" stopColor="#ec6f66" />
+        </linearGradient>
+        <linearGradient id={bellId} x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#6366f1" />
+          <stop offset="100%" stopColor="#a855f7" />
+        </linearGradient>
+      </defs>
+
+      <ellipse cx="90" cy="64" rx="74" ry="50" fill={`url(#${haloId})`} />
+
+      {/* Subtle orbital paths */}
+      <path
+        d="M28 74 C38 38, 66 22, 92 22"
+        stroke="#8b5cf6"
+        strokeWidth="1.2"
+        strokeDasharray="3 4"
+        strokeOpacity="0.45"
+      />
+      <path
+        d="M150 48 C154 78, 134 102, 102 106"
+        stroke="#ec6f66"
+        strokeWidth="1.2"
+        strokeDasharray="3 4"
+        strokeOpacity="0.45"
+      />
+
+      {/* Back stacked mini calendar sheet */}
+      <rect
+        x="46"
+        y="26"
+        width="84"
+        height="72"
+        rx="14"
+        transform="rotate(-6 46 26)"
+        fill="var(--surface-sheet-muted)"
+        stroke="var(--border-default)"
+        strokeWidth="1"
+      />
+
+      {/* Front elevated schedule card */}
+      <rect
+        x="48"
+        y="30"
+        width="88"
+        height="74"
+        rx="15"
+        fill="var(--surface-card)"
+        stroke={`url(#${gradId})`}
+        strokeWidth="1.4"
+      />
+
+      {/* Calendar header bar + binder pins */}
+      <path
+        d="M48 45 C48 36.7 54.7 30 63 30 H121 C129.3 30 136 36.7 136 45 V49 H48 V45 Z"
+        fill="var(--surface-sheet-muted)"
+      />
+      <rect x="68" y="24" width="6" height="12" rx="3" fill={`url(#${bellId})`} />
+      <rect x="110" y="24" width="6" height="12" rx="3" fill={`url(#${bellId})`} />
+      <rect x="62" y="38" width="44" height="5" rx="2.5" fill="#8b5cf6" fillOpacity="0.35" />
+
+      {/* Quiet checkmark badge inside calendar */}
+      <circle cx="92" cy="72" r="14" fill="var(--surface-sheet-muted)" stroke="var(--border-subtle)" />
+      <path
+        d="M86 72 L90.2 76.2 L98.5 67.8"
+        stroke="#10b981"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+
+      {/* Floating alarm badge on corner */}
+      <circle cx="132" cy="36" r="14" fill="var(--surface-card)" stroke="var(--border-default)" strokeWidth="1" />
+      <circle cx="132" cy="36" r="10.5" fill={`url(#${bellId})`} />
+      <path
+        d="M132 30.8 C129.9 30.8 128.4 32.4 128.4 34.4 V36.8 L127.3 38.2 H136.7 L135.6 36.8 V34.4 C135.6 32.4 134.1 30.8 132 30.8 Z"
+        fill="#ffffff"
+      />
+      <circle cx="132" cy="40" r="1.2" fill="#ffffff" />
+
+      {/* Accent dots */}
+      <circle cx="34" cy="44" r="2.5" fill="#a855f7" fillOpacity="0.65" />
+      <circle cx="148" cy="88" r="2.2" fill="#10b981" fillOpacity="0.7" />
+      <circle cx="38" cy="92" r="1.8" fill="#f97316" fillOpacity="0.65" />
+    </svg>
+  );
+}
+
+function WireframeRemindersLoader() {
+  return (
+    <div
+      className={styles.wireframeStack}
+      aria-busy="true"
+      aria-label="Loading upcoming reminders"
+      data-testid="reminders-wireframe-loader"
+    >
+      {[0, 1, 2].map((idx) => (
+        <div
+          key={idx}
+          className={styles.skeletonCard}
+          style={{ opacity: idx === 0 ? 1 : idx === 1 ? 0.78 : 0.52 }}
+        >
+          <div className={styles.skeletonCardTop}>
+            <span className={styles.skeletonBar} style={{ width: idx === 1 ? "74px" : "62px", height: "12px" }} />
+            <span className={styles.skeletonIconDots}>
+              <span className={styles.skeletonDot} />
+              <span className={styles.skeletonDot} />
+              <span className={styles.skeletonDot} />
+            </span>
+          </div>
+          <span className={styles.skeletonBar} style={{ width: idx === 0 ? "88%" : idx === 1 ? "76%" : "68%", height: "11px" }} />
+          <span className={styles.skeletonBar} style={{ width: idx === 0 ? "52%" : "44%", height: "9px" }} />
+        </div>
+      ))}
+    </div>
+  );
 }
 
 export function WorkspaceInspector({
@@ -70,16 +208,15 @@ export function WorkspaceInspector({
   role,
   canInvite,
   memberCount,
-  requireApprovalFirst,
-  alertsEnabled,
+  membersLoading = false,
   schedules,
-  onToggleRequireApproval,
-  onToggleAlerts,
+  schedulesLoading = false,
+  activeSection = null,
   onViewAllReminders,
   onSelectReminder,
-  onOpenWalkthrough,
-  onTriggerFaqPrompt,
   onOpenAddMember,
+  onOpenSettings,
+  onOpenHelp,
   onSignOut,
   onCloseDrawer,
   isDrawer = false,
@@ -97,7 +234,7 @@ export function WorkspaceInspector({
   return (
     <aside
       className={asideClassName}
-      aria-label="Workspace settings and upcoming reminders"
+      aria-label="Workspace profile and upcoming reminders"
       aria-hidden={isDrawer && !drawerOpen ? true : undefined}
       style={
         isDrawer
@@ -224,74 +361,18 @@ export function WorkspaceInspector({
           ) : null}
         </div>
 
-        {/* Normal & Important Workspace Settings */}
-        <div
-          className={styles.inspectorControlGroup}
-          style={{ flexShrink: 0 }}
-        >
-          <span className={styles.inspectorLabel}>Quick Settings</span>
-
-          <button
-            type="button"
-            role="switch"
-            aria-checked={requireApprovalFirst}
-            onClick={onToggleRequireApproval}
-            className={styles.settingRowBtn}
-          >
-            <span className={styles.settingMetaCol}>
-              <span className={styles.settingTitle}>Human approval first</span>
-              <span className={styles.settingSub}>
-                Review drafts before Quote PDF
-              </span>
-            </span>
-            <span
-              className={`${styles.switchTrack} ${
-                requireApprovalFirst ? styles.switchTrackActive : ""
-              }`}
-            >
-              <span
-                className={`${styles.switchThumb} ${
-                  requireApprovalFirst ? styles.switchThumbActive : ""
-                }`}
-              />
-            </span>
-          </button>
-
-          <button
-            type="button"
-            role="switch"
-            aria-checked={alertsEnabled}
-            onClick={onToggleAlerts}
-            className={styles.settingRowBtn}
-          >
-            <span className={styles.settingMetaCol}>
-              <span className={styles.settingTitle}>Calendar &amp; alarms</span>
-              <span className={styles.settingSub}>
-                Sync Google Calendar, Clock &amp; Email
-              </span>
-            </span>
-            <span
-              className={`${styles.switchTrack} ${
-                alertsEnabled ? styles.switchTrackActive : ""
-              }`}
-            >
-              <span
-                className={`${styles.switchThumb} ${
-                  alertsEnabled ? styles.switchThumbActive : ""
-                }`}
-              />
-            </span>
-          </button>
-        </div>
-
-        {/* Bounded Upcoming Reminders (Safely scrolls 10+ simultaneous items) */}
+        {/* Bounded Upcoming Reminders (Wireframe skeleton while loading, cool illustration when empty) */}
         <div className={styles.upcomingRemindersBox}>
           <div className={styles.upcomingHeaderRow}>
             <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
               <span className={styles.inspectorLabel}>Upcoming Reminders</span>
-              <span className={styles.upcomingCountPill}>
-                {schedules.length}
-              </span>
+              {schedulesLoading ? (
+                <span className={styles.skeletonCountPill} aria-hidden="true" />
+              ) : schedules.length > 0 ? (
+                <span className={styles.upcomingCountPill}>
+                  {schedules.length}
+                </span>
+              ) : null}
             </div>
             <button
               type="button"
@@ -303,26 +384,51 @@ export function WorkspaceInspector({
           </div>
 
           <div className={styles.upcomingRemindersScrollBox}>
-            {schedules.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => onSelectReminder(item)}
-                className={styles.reminderMiniItem}
+            {schedulesLoading ? (
+              <WireframeRemindersLoader />
+            ) : schedules.length === 0 ? (
+              <div
+                className={styles.emptyRemindersState}
+                data-testid="reminders-empty-state"
               >
-                <div className={styles.reminderMiniTop}>
-                  <span className={styles.reminderTimeChip}>
-                    {item.dateTimeLabel}
-                  </span>
-                  <span className={styles.reminderMiniIcons} aria-hidden="true">
-                    {item.alarms.googleCalendar ? <Calendar size={10} /> : null}
-                    {item.alarms.clockAlarm ? <AlarmClock size={10} /> : null}
-                    {item.alarms.emailReminder ? <Mail size={10} /> : null}
-                  </span>
+                <EmptyRemindersIllustration />
+                <div className={styles.emptyRemindersCopy}>
+                  <p className={styles.emptyRemindersTitle}>All caught up</p>
+                  <p className={styles.emptyRemindersSub}>
+                    No upcoming meetings, dispatches, or follow-ups scheduled yet.
+                  </p>
                 </div>
-                <span className={styles.reminderMiniTitle}>{item.title}</span>
-              </button>
-            ))}
+                <button
+                  type="button"
+                  onClick={onViewAllReminders}
+                  className={styles.emptyScheduleBtn}
+                >
+                  <Calendar size={12} aria-hidden="true" />
+                  <span>Open Schedule</span>
+                </button>
+              </div>
+            ) : (
+              schedules.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => onSelectReminder(item)}
+                  className={styles.reminderMiniItem}
+                >
+                  <div className={styles.reminderMiniTop}>
+                    <span className={styles.reminderTimeChip}>
+                      {item.dateTimeLabel}
+                    </span>
+                    <span className={styles.reminderMiniIcons} aria-hidden="true">
+                      {item.alarms.googleCalendar ? <Calendar size={10} /> : null}
+                      {item.alarms.clockAlarm ? <AlarmClock size={10} /> : null}
+                      {item.alarms.emailReminder ? <Mail size={10} /> : null}
+                    </span>
+                  </div>
+                  <span className={styles.reminderMiniTitle}>{item.title}</span>
+                </button>
+              ))
+            )}
           </div>
         </div>
       </div>
@@ -337,38 +443,46 @@ export function WorkspaceInspector({
         <button
           type="button"
           onClick={onOpenAddMember}
-          className={styles.navActionRow}
+          className={`${styles.navActionRow} ${
+            activeSection === "members" ? styles.navActionRowActive : ""
+          }`}
         >
           <UserPlus size={15} aria-hidden="true" />
-          <span>{canInvite ? "Add Member" : "Team"}</span>
-          <span
-            style={{
-              marginLeft: "auto",
-              fontSize: "0.68rem",
-              fontFamily: "var(--font-mono)",
-              color: "var(--text-tertiary)",
-            }}
-          >
-            {memberCount}
-          </span>
+          <span>{canInvite ? "Add Member" : "Members"}</span>
+          {membersLoading ? (
+            <span className={styles.skeletonMiniCount} aria-hidden="true" />
+          ) : (
+            <span
+              style={{
+                marginLeft: "auto",
+                fontSize: "0.68rem",
+                fontFamily: "var(--font-mono)",
+                color: "var(--text-tertiary)",
+              }}
+            >
+              {memberCount}
+            </span>
+          )}
         </button>
 
         <button
           type="button"
-          onClick={onOpenWalkthrough}
-          className={styles.navActionRow}
+          onClick={onOpenSettings}
+          className={`${styles.navActionRow} ${
+            activeSection === "settings" ? styles.navActionRowActive : ""
+          }`}
         >
-          <BookOpen size={15} aria-hidden="true" />
-          <span>Walkthrough</span>
+          <Settings size={15} aria-hidden="true" />
+          <span>Settings</span>
         </button>
 
         <button
           type="button"
-          onClick={onTriggerFaqPrompt}
+          onClick={onOpenHelp}
           className={styles.navActionRow}
         >
           <HelpCircle size={15} aria-hidden="true" />
-          <span>Workspace FAQ</span>
+          <span>Help</span>
         </button>
 
         <button

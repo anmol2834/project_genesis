@@ -7,6 +7,7 @@ export type WorkspaceRole = "owner" | "admin" | "member";
 export type WorkspaceCapability =
   | "workspace.read"
   | "workspace.update"
+  | "workspace.delete"
   | "members.read"
   | "members.manage"
   | "invitations.read"
@@ -17,8 +18,19 @@ export type WorkspaceCapability =
   | "diagnostics.run"
   | "knowledge.read"
   | "knowledge.read_internal"
+  | "knowledge.manage"
   | "knowledge.import"
-  | "knowledge.publish";
+  | "knowledge.publish"
+  | "stock.verify"
+  | "quotes.review"
+  | "quotes.generate_draft"
+  | "quotes.approve"
+  | "tax.manage"
+  | "integrations.manage"
+  | "usage.read"
+  | "billing.read"
+  | "billing.manage"
+  | "conversations.view_all";
 
 export interface SessionUser {
   id: string;
@@ -90,6 +102,10 @@ export interface InvitationView {
   status: InvitationStatus;
   createdAt: string;
   expiresAt: string;
+  acceptedAt: string | null;
+  revokedAt: string | null;
+  lastSentAt: string;
+  deliveryChannel: "email" | "dev_log";
 }
 
 export interface PendingInvitation {
@@ -101,10 +117,17 @@ export interface PendingInvitation {
 
 export interface InvitationPreview {
   status: InvitationStatus;
-  role: "admin" | "member";
-  emailHint: string;
   expiresAt: string;
+  role: "admin" | "member" | null;
+  invitedEmail: string | null;
+  verifiedEmail: string | null;
   workspace: { name: string; slug: string } | null;
+  callerSession: {
+    signedIn: boolean;
+    email: string | null;
+    emailVerified: boolean;
+    matchesInvitedEmail: boolean;
+  };
 }
 
 export interface AuditEventView {
@@ -441,6 +464,60 @@ export function resetPassword(body: { email: string; code: string; password: str
   return postPassword<{ status: "password_reset" }>("reset", body);
 }
 
+export type MfaStartResponse =
+  | {
+      status: "enabled" | "already_enabled";
+      mfaEnabled: true;
+      methods: string[];
+      preferredMethod: string | null;
+    }
+  | {
+      status: "disabled" | "already_disabled";
+      mfaEnabled: false;
+      methods: string[];
+    }
+  | {
+      status: "totp_setup";
+      mfaEnabled: false;
+      secretCode: string;
+      otpauthUri: string;
+    }
+  | {
+      status: "challenge_required";
+      mfaEnabled: true;
+      method: MfaChallenge;
+      delivery: string | null;
+    }
+  | {
+      status: "hosted_required";
+      mfaEnabled: true;
+    };
+
+export type MfaConfirmResponse =
+  | {
+      status: "enabled";
+      mfaEnabled: true;
+      methods: string[];
+      preferredMethod: string | null;
+    }
+  | {
+      status: "disabled";
+      mfaEnabled: false;
+      methods: string[];
+      preferredMethod: null;
+    };
+
+export function startMfaAction(body: {
+  password: string;
+  intent: "check" | "enable" | "disable";
+}): Promise<MfaStartResponse> {
+  return postPassword<MfaStartResponse>("mfa/start", body);
+}
+
+export function confirmMfaAction(body: { code: string }): Promise<MfaConfirmResponse> {
+  return postPassword<MfaConfirmResponse>("mfa/confirm", body);
+}
+
 export function fetchMyWorkspaces(): Promise<{
   workspaces: WorkspaceSummary[];
   lastWorkspaceId: string | null;
@@ -502,6 +579,27 @@ export function transferOwnership(workspaceId: string, userId: string): Promise<
   });
 }
 
+export interface DeleteWorkspaceResponse {
+  deleted: true;
+  workspaceId: string;
+  slug: string;
+  name: string;
+  storageCleanup: {
+    deletedCount: number;
+    failedKeys: string[];
+  };
+}
+
+export function deleteWorkspaceOrganization(
+  workspaceId: string,
+  confirm: string,
+): Promise<DeleteWorkspaceResponse> {
+  return requestJson<DeleteWorkspaceResponse>(ws(workspaceId), {
+    method: "DELETE",
+    body: JSON.stringify({ confirm }),
+  });
+}
+
 /** The latest 100 audit events of this workspace (`audit.read`: owners and admins). */
 export function fetchAuditEvents(workspaceId: string): Promise<AuditEventView[]> {
   return requestJson(`${ws(workspaceId)}/audit-events`, { method: "GET" });
@@ -514,10 +612,19 @@ export function fetchWorkspaceInvitations(workspaceId: string): Promise<Invitati
 export function createInvitation(
   workspaceId: string,
   body: { email: string; role: "admin" | "member" },
-): Promise<{ invitation: InvitationView; delivery: "link"; inviteUrl: string }> {
+): Promise<{ invitation: InvitationView; delivery: "email" | "dev_log" }> {
   return requestJson(`${ws(workspaceId)}/invitations`, {
     method: "POST",
     body: JSON.stringify(body),
+  });
+}
+
+export function resendInvitation(
+  workspaceId: string,
+  invitationId: string,
+): Promise<{ invitation: InvitationView; delivery: "email" | "dev_log" }> {
+  return requestJson(`${ws(workspaceId)}/invitations/${encodeURIComponent(invitationId)}/resend`, {
+    method: "POST",
   });
 }
 
@@ -534,7 +641,9 @@ export function previewInvitation(token: string): Promise<InvitationPreview> {
   });
 }
 
-export function acceptInvitation(body: { token: string } | { invitationId: string }): Promise<{
+export function acceptInvitation(
+  body: { token: string } | { invitationId: string },
+): Promise<{
   workspace: { id: string; slug: string; name: string };
   role: WorkspaceRole;
   alreadyAccepted: boolean;

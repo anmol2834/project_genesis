@@ -162,7 +162,7 @@
   padding: 2px 7px;
   border-radius: 999px;
   background: var(--gradient-cta-primary);
-  color: #ffffff;
+  color: var(--cta-primary-fg);
   font-family: t.$font-mono;
   font-size: 0.68rem;
   font-weight: 700;
@@ -204,14 +204,13 @@
   background:
     radial-gradient(
       circle 260px at 16% 14%,
-      rgba(134, 87, 255, 0.14) 0%,
-      rgba(134, 87, 255, 0) 70%
+      var(--surface-accent-tint-1) 0%,
+      transparent 70%
     ),
     radial-gradient(
       circle 300px at 86% 84%,
-      rgba(242, 108, 59, 0.15) 0%,
-      rgba(244, 63, 114, 0.07) 45%,
-      rgba(242, 108, 59, 0) 74%
+      var(--surface-accent-tint-2) 0%,
+      transparent 74%
     ),
     var(--surface-hero-gradient);
   border: 1px solid var(--border-default);
@@ -256,8 +255,8 @@
 
 // Nested Clean White Upper Plan Card Inside Gradient Tray
 .tierInnerWhiteCard {
-  background: var(--surface-card);
-  border: 1px solid var(--border-subtle);
+  background: var(--surface-tile);
+  border: 1px solid var(--border-default);
   border-radius: 16px;
   padding: 24px 22px 22px;
   display: flex;
@@ -383,24 +382,24 @@
 
 .planCtaFeatured {
   background: var(--gradient-cta-primary);
-  color: #ffffff;
+  color: var(--cta-primary-fg);
   border: 0;
   box-shadow: var(--shadow-cta);
 
   &:hover {
     background: var(--gradient-cta-primary-hover);
-    color: #ffffff;
+    color: var(--cta-primary-fg);
     box-shadow: var(--shadow-cta-hover);
   }
 }
 
 .planCtaOutline {
-  background: var(--surface-card);
+  background: var(--surface-tile);
   border: 1px solid var(--border-default);
   color: var(--text-primary);
 
   &:hover {
-    background: var(--surface-sheet-muted);
+    background: var(--surface-tile-hover);
     border-color: var(--border-strong);
   }
 }

@@ -108,6 +108,8 @@ export function LoginClientView() {
   const authUnavailable = config.isError || (config.data && !config.data.oidcEnabled);
   const rememberDays = Math.round((config.data?.rememberMe.absoluteSeconds ?? 2_592_000) / 86_400);
   const trimmedEmail = email.trim().toLowerCase();
+  const blockCrossAccountAutofill =
+    switching || Boolean(searchParams.get("email")) || returnTo.startsWith("/invite");
 
   const redirectToProvider = (provider?: "google") => {
     if (authUnavailable) {
@@ -292,6 +294,7 @@ export function LoginClientView() {
             id="login-email"
             value={email}
             placeholder={passwordMode ? "Work email" : "Work email (optional)"}
+            preventAutofill={blockCrossAccountAutofill}
             onChange={(value) => {
               setEmail(value);
               setNotice(null);
@@ -301,6 +304,7 @@ export function LoginClientView() {
             <PasswordField
               id="login-password"
               value={password}
+              preventAutofill={blockCrossAccountAutofill}
               onChange={(value) => {
                 setPassword(value);
                 setNotice(null);

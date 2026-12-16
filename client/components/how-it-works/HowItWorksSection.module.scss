@@ -161,14 +161,13 @@
   background:
     radial-gradient(
       circle 360px at 14% 18%,
-      rgba(134, 87, 255, 0.14) 0%,
-      rgba(134, 87, 255, 0) 70%
+      var(--surface-accent-tint-1) 0%,
+      transparent 70%
     ),
     radial-gradient(
       circle 420px at 88% 72%,
-      rgba(242, 108, 59, 0.15) 0%,
-      rgba(244, 63, 114, 0.07) 45%,
-      rgba(242, 108, 59, 0) 72%
+      var(--surface-accent-tint-2) 0%,
+      transparent 72%
     ),
     var(--surface-hero-gradient);
   color: var(--text-primary);
@@ -791,7 +790,7 @@
   height: 38px;
   border-radius: 10px;
   background: var(--gradient-cta-primary);
-  color: #ffffff;
+  color: var(--cta-primary-fg);
   font-family: t.$font-mono;
   font-size: 0.68rem;
   font-weight: 700;
@@ -1035,6 +1034,6 @@
 
 .sendPromptBtnActive {
   background: var(--gradient-cta-primary);
-  color: #ffffff;
+  color: var(--cta-primary-fg);
   box-shadow: var(--shadow-cta);
 }

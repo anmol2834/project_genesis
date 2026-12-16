@@ -49,6 +49,7 @@ import { useBusinessType } from "./WorkspaceAccessContext";
 import { catalogTemplate, downloadTextFile } from "@/lib/knowledge/smart-routing";
 import { CategoryIconBadge } from "./KnowledgeIllustrations";
 import { KnowledgeIngestionProgress } from "./KnowledgeIngestionProgress";
+import { WorkspaceRestrictedCard } from "./WorkspaceRestrictedCard";
 import {
   BusinessHoursPicker,
   DEFAULT_BUSINESS_HOURS,
@@ -88,7 +89,7 @@ export function KnowledgeCategoryUploadView() {
     submitServiceOrProduct,
     submitCategoryManualRecord,
   } = useKnowledgeMutations();
-  const uploadLimits = useUploadLimits();
+  const uploadLimits = useUploadLimits({ enabled: permissions.canManage });
 
   const baseKnowledgePath = `/w/${encodeURIComponent(rawSlug)}/knowledge`;
 
@@ -136,6 +137,7 @@ export function KnowledgeCategoryUploadView() {
   const [legalName, setLegalName] = React.useState(companyName);
   const [industryType, setIndustryType] = React.useState("");
   const [websiteUrl, setWebsiteUrl] = React.useState("");
+  const [taxId, setTaxId] = React.useState("");
   const [registeredAddress, setRegisteredAddress] = React.useState("");
   const [salesEmail, setSalesEmail] = React.useState("");
   const [primaryPhone, setPrimaryPhone] = React.useState("");
@@ -353,6 +355,7 @@ export function KnowledgeCategoryUploadView() {
         legalName: legalName.trim(),
         industryType,
         websiteUrl: websiteUrl.trim(),
+        ...(taxId.trim() ? { taxId: taxId.trim() } : {}),
         registeredAddress: registeredAddress.trim(),
         salesEmail: salesEmail.trim(),
         primaryPhone: primaryPhone.trim(),
@@ -489,6 +492,19 @@ export function KnowledgeCategoryUploadView() {
     (companyCompletedCount / companyRequiredChecks.length) * 100
   );
 
+  if (!permissions.canManage) {
+    return (
+      <div className={styles.knowledgeStage}>
+        <div className={styles.knowledgeFrame}>
+          <WorkspaceRestrictedCard
+            title="Knowledge upload is locked"
+            description="Uploading files and editing company knowledge entries is restricted to Owners and Admins."
+          />
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className={styles.knowledgeStage}>
       <div className={styles.knowledgeFrame}>
@@ -514,7 +530,7 @@ export function KnowledgeCategoryUploadView() {
             </button>
             <Link
               href={`${baseKnowledgePath}/${categoryMeta.slug}`}
-              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[var(--border-default)] dark:bg-[var(--surface-tile)] dark:text-[var(--text-primary)]"
               aria-label={`Back to ${categoryLabel}`}
             >
               <ArrowLeft className="h-4 w-4" />
@@ -552,7 +568,7 @@ export function KnowledgeCategoryUploadView() {
             <div
               role="tablist"
               aria-label="Entry mode"
-              className="inline-flex flex-wrap gap-1.5 self-start rounded-2xl border border-slate-200/90 bg-white/90 p-1.5 shadow-2xs dark:border-slate-800 dark:bg-slate-950/90"
+              className="inline-flex flex-wrap gap-1.5 self-start rounded-2xl border border-slate-200/90 bg-white/90 p-1.5 shadow-2xs dark:border-[var(--border-default)] dark:bg-[var(--surface-sheet-muted)]"
             >
               {categoryMeta.slug === "products-services" ? (
                 <>
@@ -667,7 +683,7 @@ export function KnowledgeCategoryUploadView() {
           )}
 
           {activeTab === "upload" && !categoryMeta.manualOnly && !activeIngestion && (
-            <section className="space-y-4 rounded-2xl border border-slate-200/90 bg-white/95 p-5 shadow-xs dark:border-slate-800 dark:bg-slate-950/85">
+            <section className="space-y-4 rounded-2xl border border-slate-200/90 bg-white/95 p-5 shadow-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-card)]">
               <div className="grid gap-3 sm:grid-cols-2">
                 <label className="space-y-1 text-xs">
                   <span className="font-medium text-slate-700 dark:text-slate-300">
@@ -678,7 +694,7 @@ export function KnowledgeCategoryUploadView() {
                     value={fileTagInput}
                     onChange={(e) => setFileTagInput(e.target.value)}
                     placeholder="e.g. Q4, Price List, Domestic"
-                    className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                   />
                 </label>
 
@@ -732,7 +748,7 @@ export function KnowledgeCategoryUploadView() {
                   setDropActive(false);
                   handleSelectFile(e.dataTransfer.files);
                 }}
-                className={`flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-4 py-10 text-center transition-colors hover:border-slate-500 dark:bg-slate-900/50 ${
+                className={`flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-4 py-10 text-center transition-colors hover:border-slate-500 dark:bg-[var(--surface-sheet-muted)] ${
                   dropActive
                     ? "border-violet-400 bg-violet-50/70 dark:border-violet-500"
                     : "border-slate-300 bg-slate-50/70 dark:border-slate-700"
@@ -799,7 +815,7 @@ export function KnowledgeCategoryUploadView() {
             categoryMeta.slug === "products-services" && (
               <form
                 onSubmit={safely(handleSaveServiceOffering)}
-                className="space-y-4 rounded-2xl border border-slate-200/90 bg-white/95 p-5 shadow-xs dark:border-slate-800 dark:bg-slate-950/85"
+                className="space-y-4 rounded-2xl border border-slate-200/90 bg-white/95 p-5 shadow-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-card)]"
               >
                 <div className="border-b border-slate-100 pb-3 dark:border-slate-800">
                   <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -818,7 +834,7 @@ export function KnowledgeCategoryUploadView() {
                       required
                       value={srvCode}
                       onChange={(e) => setSrvCode(e.target.value)}
-                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 font-mono text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                     />
                   </label>
                   <label className="space-y-1 text-xs sm:col-span-2">
@@ -829,7 +845,7 @@ export function KnowledgeCategoryUploadView() {
                       value={srvName}
                       onChange={(e) => setSrvName(e.target.value)}
                       placeholder="e.g. Onsite Preventive Inspection & Calibration"
-                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                     />
                   </label>
                 </div>
@@ -843,7 +859,7 @@ export function KnowledgeCategoryUploadView() {
                       value={srvScope}
                       onChange={(e) => setSrvScope(e.target.value)}
                       placeholder="Deliverables, checks, and sign-off included in this service…"
-                      className="w-full rounded-xl border border-slate-200 bg-slate-50 p-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      className="w-full rounded-xl border border-slate-200 bg-slate-50 p-2.5 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                     />
                   </label>
                   <label className="space-y-1 text-xs">
@@ -853,7 +869,7 @@ export function KnowledgeCategoryUploadView() {
                       value={srvExclusions}
                       onChange={(e) => setSrvExclusions(e.target.value)}
                       placeholder="Out-of-scope parts, travel beyond zone, etc."
-                      className="w-full rounded-xl border border-slate-200 bg-slate-50 p-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      className="w-full rounded-xl border border-slate-200 bg-slate-50 p-2.5 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                     />
                   </label>
                 </div>
@@ -912,7 +928,7 @@ export function KnowledgeCategoryUploadView() {
                       value={srvRateMode === "zero" ? "0" : srvRateAmount}
                       onChange={(e) => setSrvRateAmount(e.target.value)}
                       placeholder="0.00"
-                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs disabled:opacity-50 dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                     />
                   </label>
 
@@ -925,7 +941,7 @@ export function KnowledgeCategoryUploadView() {
                       required
                       value={srvDurationHours}
                       onChange={(e) => setSrvDurationHours(e.target.value)}
-                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                     />
                   </label>
                 </div>
@@ -939,7 +955,7 @@ export function KnowledgeCategoryUploadView() {
                       value={srvArea}
                       onChange={(e) => setSrvArea(e.target.value)}
                       placeholder="e.g. Pune, Mumbai, Chakan"
-                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                     />
                   </label>
                   <label className="space-y-1 text-xs">
@@ -949,7 +965,7 @@ export function KnowledgeCategoryUploadView() {
                       value={srvSkill}
                       onChange={(e) => setSrvSkill(e.target.value)}
                       placeholder="e.g. Certified Technician"
-                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                     />
                   </label>
                   <label className="space-y-1 text-xs">
@@ -960,7 +976,7 @@ export function KnowledgeCategoryUploadView() {
                         min="1"
                         value={srvSlots}
                         onChange={(e) => setSrvSlots(e.target.value)}
-                        className="min-h-[40px] w-16 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                        className="min-h-[40px] w-16 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                       />
                       <Select
                         value={srvVisibility}
@@ -1000,7 +1016,7 @@ export function KnowledgeCategoryUploadView() {
             categoryMeta.slug === "products-services" && (
               <form
                 onSubmit={safely(handleSaveProductVariant)}
-                className="space-y-4 rounded-2xl border border-slate-200/90 bg-white/95 p-5 shadow-xs dark:border-slate-800 dark:bg-slate-950/85"
+                className="space-y-4 rounded-2xl border border-slate-200/90 bg-white/95 p-5 shadow-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-card)]"
               >
                 <div className="grid gap-3 sm:grid-cols-4">
                   <label className="space-y-1 text-xs">
@@ -1011,7 +1027,7 @@ export function KnowledgeCategoryUploadView() {
                       value={prodSku}
                       onChange={(e) => setProdSku(e.target.value)}
                       placeholder="SKU-101"
-                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 font-mono text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                     />
                   </label>
                   <label className="space-y-1 text-xs sm:col-span-2">
@@ -1021,7 +1037,7 @@ export function KnowledgeCategoryUploadView() {
                       required
                       value={prodName}
                       onChange={(e) => setProdName(e.target.value)}
-                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                     />
                   </label>
                   <label className="space-y-1 text-xs">
@@ -1031,13 +1047,13 @@ export function KnowledgeCategoryUploadView() {
                         type="text"
                         value={prodVariant}
                         onChange={(e) => setProdVariant(e.target.value)}
-                        className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                        className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                       />
                       <input
                         type="text"
                         value={prodUnit}
                         onChange={(e) => setProdUnit(e.target.value)}
-                        className="min-h-[40px] w-16 rounded-xl border border-slate-200 bg-slate-50 px-2 text-xs dark:border-slate-700 dark:bg-slate-900"
+                        className="min-h-[40px] w-16 rounded-xl border border-slate-200 bg-slate-50 px-2 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                       />
                     </div>
                   </label>
@@ -1070,7 +1086,7 @@ export function KnowledgeCategoryUploadView() {
                       disabled={prodPriceMode !== "numeric"}
                       value={prodPriceMode === "zero" ? "0" : prodPriceRaw}
                       onChange={(e) => setProdPriceRaw(e.target.value)}
-                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs disabled:opacity-50 dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                     />
                   </label>
                   <label className="space-y-1 text-xs">
@@ -1099,7 +1115,7 @@ export function KnowledgeCategoryUploadView() {
                       disabled={prodStockMode !== "numeric"}
                       value={prodStockMode === "zero" ? "0" : prodStockRaw}
                       onChange={(e) => setProdStockRaw(e.target.value)}
-                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs disabled:opacity-50 dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                     />
                   </label>
                 </div>
@@ -1112,7 +1128,7 @@ export function KnowledgeCategoryUploadView() {
                       value={prodSpecs}
                       onChange={(e) => setProdSpecs(e.target.value)}
                       placeholder="Size, material, pressure rating, lead time…"
-                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                     />
                   </label>
                   <label className="space-y-1 text-xs">
@@ -1208,7 +1224,7 @@ export function KnowledgeCategoryUploadView() {
                   {/* Modular Bento Body */}
                   <div className="space-y-3.5 p-3.5 sm:p-4">
                     {/* Section 1: Brand Identity & Industry */}
-                    <section className="rounded-xl border border-border/80 bg-slate-50/75 p-3 sm:p-3.5 dark:bg-slate-900/45">
+                    <section className="rounded-xl border border-border/80 bg-slate-50/75 p-3 sm:p-3.5 dark:border-[var(--border-default)] dark:bg-[var(--surface-sheet-muted)]">
                       <div className="mb-3 flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
                           <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
@@ -1319,11 +1335,31 @@ export function KnowledgeCategoryUploadView() {
                             />
                           </div>
                         </label>
+
+                        <label className="block space-y-1.5 text-xs md:col-span-4">
+                          <span className="flex items-center justify-between gap-1 font-medium text-foreground">
+                            <span>Tax ID / GSTIN</span>
+                            <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                              Optional
+                            </span>
+                          </span>
+                          <div className="flex h-10 items-center gap-2 rounded-[10px] border border-border bg-card px-3 transition-all focus-within:border-indigo-500 focus-within:ring-[3px] focus-within:ring-indigo-500/15">
+                            <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                            <input
+                              type="text"
+                              value={taxId}
+                              onChange={(e) => setTaxId(e.target.value)}
+                              placeholder="e.g. 27AAECA4291K1Z8 / VAT / EIN"
+                              maxLength={48}
+                              className="w-full min-w-0 border-0 bg-transparent font-mono text-xs font-medium text-foreground shadow-none outline-none ring-0 placeholder:font-sans placeholder:font-normal placeholder:text-muted-foreground/70 focus:ring-0 focus:outline-none focus-visible:outline-none"
+                            />
+                          </div>
+                        </label>
                       </div>
                     </section>
 
                     {/* Section 2: Sales Contact, Territory & Schedule */}
-                    <section className="rounded-xl border border-border/80 bg-slate-50/75 p-3 sm:p-3.5 dark:bg-slate-900/45">
+                    <section className="rounded-xl border border-border/80 bg-slate-50/75 p-3 sm:p-3.5 dark:border-[var(--border-default)] dark:bg-[var(--surface-sheet-muted)]">
                       <div className="mb-3 flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
                           <MapPin className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
@@ -1525,7 +1561,7 @@ export function KnowledgeCategoryUploadView() {
                     </section>
 
                     {/* Section 3: Capabilities & AI Narrative */}
-                    <section className="rounded-xl border border-border/80 bg-slate-50/75 p-3 sm:p-3.5 dark:bg-slate-900/45">
+                    <section className="rounded-xl border border-border/80 bg-slate-50/75 p-3 sm:p-3.5 dark:border-[var(--border-default)] dark:bg-[var(--surface-sheet-muted)]">
                       <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
                           <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
@@ -1575,7 +1611,7 @@ export function KnowledgeCategoryUploadView() {
             categoryMeta.slug !== "products-services" && (
               <form
                 onSubmit={safely(handleSaveGenericManualRecord)}
-                className="space-y-4 rounded-2xl border border-slate-200/90 bg-white/95 p-5 shadow-xs dark:border-slate-800 dark:bg-slate-950/85"
+                className="space-y-4 rounded-2xl border border-slate-200/90 bg-white/95 p-5 shadow-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-card)]"
               >
                 <div className="grid gap-3 sm:grid-cols-2">
                   <label className="space-y-1 text-xs">
@@ -1586,7 +1622,7 @@ export function KnowledgeCategoryUploadView() {
                       value={recordTitle}
                       onChange={(e) => setRecordTitle(e.target.value)}
                       placeholder={`Enter ${categoryMeta.shortLabel} title…`}
-                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                     />
                   </label>
                   <label className="space-y-1 text-xs">
@@ -1610,14 +1646,14 @@ export function KnowledgeCategoryUploadView() {
                 </div>
 
                 {categoryMeta.slug === "coupons-offers" && (
-                  <div className="grid gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs sm:grid-cols-3 dark:border-slate-800 dark:bg-slate-900/50">
+                  <div className="grid gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs sm:grid-cols-3 dark:border-[var(--border-default)] dark:bg-[var(--surface-sheet-muted)]">
                     <label className="space-y-1">
                       <span className="font-medium">Promo Code</span>
                       <input
                         type="text"
                         value={couponCode}
                         onChange={(e) => setCouponCode(e.target.value)}
-                        className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                        className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-white px-3 font-mono text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                       />
                     </label>
                     <label className="space-y-1">
@@ -1626,7 +1662,7 @@ export function KnowledgeCategoryUploadView() {
                         type="text"
                         value={couponDiscount}
                         onChange={(e) => setCouponDiscount(e.target.value)}
-                        className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+                        className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                       />
                     </label>
                     <label className="space-y-1">
@@ -1635,14 +1671,14 @@ export function KnowledgeCategoryUploadView() {
                         type="text"
                         value={couponStackable}
                         onChange={(e) => setCouponStackable(e.target.value)}
-                        className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+                        className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                       />
                     </label>
                   </div>
                 )}
 
                 {categoryMeta.slug === "faqs-playbooks" && (
-                  <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs dark:border-slate-800 dark:bg-slate-900/50">
+                  <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-sheet-muted)]">
                     <label className="block space-y-1">
                       <span className="font-medium">Customer Question *</span>
                       <input
@@ -1650,7 +1686,7 @@ export function KnowledgeCategoryUploadView() {
                         required
                         value={faqQuestion}
                         onChange={(e) => setFaqQuestion(e.target.value)}
-                        className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+                        className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                       />
                     </label>
                     <label className="block space-y-1">
@@ -1660,7 +1696,7 @@ export function KnowledgeCategoryUploadView() {
                         required
                         value={faqAnswer}
                         onChange={(e) => setFaqAnswer(e.target.value)}
-                        className="w-full rounded-xl border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                        className="w-full rounded-xl border border-slate-200 bg-white p-2.5 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                       />
                     </label>
                     <div className="grid gap-3 sm:grid-cols-2">
@@ -1670,7 +1706,7 @@ export function KnowledgeCategoryUploadView() {
                           type="text"
                           value={faqAliases}
                           onChange={(e) => setFaqAliases(e.target.value)}
-                          className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+                          className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                         />
                       </label>
                       <label className="space-y-1">
@@ -1679,7 +1715,7 @@ export function KnowledgeCategoryUploadView() {
                           type="text"
                           value={faqPolicyRef}
                           onChange={(e) => setFaqPolicyRef(e.target.value)}
-                          className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+                          className="min-h-[38px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                         />
                       </label>
                     </div>
@@ -1687,7 +1723,7 @@ export function KnowledgeCategoryUploadView() {
                 )}
 
                 {categoryMeta.slug === "brand-collateral" && (
-                  <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs dark:border-slate-800 dark:bg-slate-900/50">
+                  <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-sheet-muted)]">
                     <label className="block space-y-1">
                       <span className="font-medium">
                         Template Copy (Use {"{{placeholder}}"} variables)
@@ -1696,7 +1732,7 @@ export function KnowledgeCategoryUploadView() {
                         rows={3}
                         value={templateBody}
                         onChange={(e) => setTemplateBody(e.target.value)}
-                        className="w-full rounded-xl border border-slate-200 bg-white p-2.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                        className="w-full rounded-xl border border-slate-200 bg-white p-2.5 font-mono text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                       />
                     </label>
                     {detectedPlaceholders.length > 0 && (
@@ -1724,7 +1760,7 @@ export function KnowledgeCategoryUploadView() {
                       type="date"
                       value={effectiveFrom}
                       onChange={(e) => setEffectiveFrom(e.target.value)}
-                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                     />
                   </label>
                   <label className="space-y-1 text-xs">
@@ -1733,7 +1769,7 @@ export function KnowledgeCategoryUploadView() {
                       type="date"
                       value={effectiveTo}
                       onChange={(e) => setEffectiveTo(e.target.value)}
-                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                     />
                   </label>
                 </div>
@@ -1746,7 +1782,7 @@ export function KnowledgeCategoryUploadView() {
                     value={recordSummary}
                     onChange={(e) => setRecordSummary(e.target.value)}
                     placeholder="Key terms, eligibility rules, or summary…"
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-input)] dark:text-[var(--text-primary)]"
                   />
                 </label>
 
@@ -1782,7 +1818,7 @@ export function KnowledgeCategoryUploadView() {
         </div>
 
         {activeTab === "manual" && categoryMeta.slug === "company-info" && (
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border/85 bg-card/95 px-4 py-3 backdrop-blur-sm dark:bg-slate-950/90">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border/85 bg-card/95 px-4 py-3 backdrop-blur-sm dark:border-[var(--border-default)] dark:bg-[var(--surface-card)]">
             <div className="flex min-w-0 items-center gap-2.5">
               <div className="h-1.5 w-20 overflow-hidden rounded-full bg-border">
                 <div

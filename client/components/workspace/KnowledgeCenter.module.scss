@@ -199,17 +199,18 @@
   padding: 8px 14px;
   border-radius: 11px;
   border: none;
-  background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 52%, #ec4899 100%);
-  color: #ffffff;
+  background: var(--gradient-cta-primary);
+  color: var(--cta-primary-fg);
   font-size: 0.8rem;
   font-weight: 600;
   cursor: pointer;
-  box-shadow: 0 6px 18px rgba(99, 102, 241, 0.25);
+  box-shadow: var(--shadow-cta);
   transition: transform 0.16s t.$ease-spring, box-shadow 0.18s ease;
 
   &:hover {
     transform: translateY(-1px);
-    box-shadow: 0 8px 22px rgba(99, 102, 241, 0.34);
+    background: var(--gradient-cta-primary-hover);
+    box-shadow: var(--shadow-cta-hover);
   }
 
   &:active {
@@ -232,8 +233,8 @@
   border-radius: 20px;
   border: 1px solid var(--border-subtle);
   background:
-    radial-gradient(circle at 92% 16%, rgba(139, 92, 246, 0.13), transparent 45%),
-    radial-gradient(circle at 8% 92%, rgba(236, 72, 153, 0.09), transparent 42%),
+    radial-gradient(circle at 92% 16%, var(--surface-accent-tint-1), transparent 45%),
+    radial-gradient(circle at 8% 92%, var(--surface-accent-tint-2), transparent 42%),
     var(--surface-sheet-muted);
   padding: 20px 22px;
   display: grid;
@@ -407,11 +408,11 @@
 }
 
 .categoryCardNextStep {
-  border-color: rgba(99, 102, 241, 0.55);
+  border-color: var(--selected-violet-border);
   background: linear-gradient(
     145deg,
-    rgba(99, 102, 241, 0.08) 0%,
-    rgba(139, 92, 246, 0.04) 100%
+    var(--selected-violet-bg) 0%,
+    var(--price-teal-bg) 100%
   );
 }
 
@@ -423,7 +424,7 @@
   justify-content: space-between;
   font-size: 0.72rem;
   font-weight: 600;
-  color: #6366f1;
+  color: var(--selected-violet-accent);
 }
 
 .backRouteLink {
@@ -453,18 +454,19 @@
   padding: 8px 14px;
   border-radius: 11px;
   border: none;
-  background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 52%, #ec4899 100%);
-  color: #ffffff;
+  background: var(--gradient-cta-primary);
+  color: var(--cta-primary-fg);
   font-size: 0.8rem;
   font-weight: 600;
   text-decoration: none;
   cursor: pointer;
-  box-shadow: 0 6px 18px rgba(99, 102, 241, 0.25);
+  box-shadow: var(--shadow-cta);
   transition: transform 0.16s t.$ease-spring, box-shadow 0.18s ease;
 
   &:hover {
     transform: translateY(-1px);
-    box-shadow: 0 8px 22px rgba(99, 102, 241, 0.34);
+    background: var(--gradient-cta-primary-hover);
+    box-shadow: var(--shadow-cta-hover);
   }
 }
 
@@ -486,20 +488,16 @@
   gap: 5px;
   padding: 3px 9px;
   border-radius: 9999px;
-  background: rgba(99, 102, 241, 0.12);
-  color: #6366f1;
+  background: var(--selected-violet-bg);
+  color: var(--selected-violet-fg);
   font-size: 0.7rem;
   font-weight: 700;
 }
 
 .categoryCardActive {
-  border-color: #6366f1;
-  background: linear-gradient(
-    140deg,
-    rgba(99, 102, 241, 0.09) 0%,
-    rgba(236, 72, 153, 0.05) 100%
-  );
-  box-shadow: 0 4px 14px rgba(99, 102, 241, 0.12);
+  border-color: var(--selected-violet-accent);
+  background: var(--selected-violet-bg);
+  box-shadow: var(--shadow-sm);
 }
 
 .categoryTopLine {

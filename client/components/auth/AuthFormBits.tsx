@@ -55,22 +55,27 @@ export function StatusNotice({ notice }: { notice: Notice }) {
 
 export function PasswordField({
   id,
+  name,
   value,
   onChange,
   placeholder = "Password",
   autoComplete = "current-password",
   showStrength = false,
   minLength = 8,
+  preventAutofill = false,
 }: {
   id: string;
+  name?: string;
   value: string;
   onChange: (value: string) => void;
   placeholder?: string;
-  autoComplete?: "current-password" | "new-password";
+  autoComplete?: "current-password" | "new-password" | "off";
   showStrength?: boolean;
   minLength?: number;
+  preventAutofill?: boolean;
 }) {
   const [visible, setVisible] = React.useState(false);
+  const [unlocked, setUnlocked] = React.useState(!preventAutofill);
   const strength = evaluatePasswordStrength(value);
   const toneClass = {
     weak: styles.strengthWeak,
@@ -87,8 +92,14 @@ export function PasswordField({
         </label>
         <input
           id={id}
+          name={name ?? (preventAutofill ? `pp-isolated-${id}` : undefined)}
           type={visible ? "text" : "password"}
-          autoComplete={autoComplete}
+          autoComplete={preventAutofill ? "new-password" : autoComplete}
+          readOnly={!unlocked}
+          onFocus={() => setUnlocked(true)}
+          onMouseDown={() => setUnlocked(true)}
+          data-lpignore={preventAutofill ? "true" : undefined}
+          data-1p-ignore={preventAutofill ? "true" : undefined}
           placeholder={placeholder}
           value={value}
           onChange={(e) => onChange(e.target.value)}
@@ -160,16 +171,20 @@ export function CodeField({
 
 export function EmailField({
   id,
+  name,
   value,
   onChange,
   placeholder = "Work email",
   readOnly = false,
+  preventAutofill = false,
 }: {
   id: string;
+  name?: string;
   value: string;
   onChange?: (value: string) => void;
   placeholder?: string;
   readOnly?: boolean;
+  preventAutofill?: boolean;
 }) {
   return (
     <div className={styles.inputGroup}>
@@ -178,8 +193,11 @@ export function EmailField({
       </label>
       <input
         id={id}
+        name={name ?? (preventAutofill ? `pp-isolated-${id}` : undefined)}
         type="email"
-        autoComplete="email"
+        autoComplete={preventAutofill ? "off" : "email"}
+        data-lpignore={preventAutofill ? "true" : undefined}
+        data-1p-ignore={preventAutofill ? "true" : undefined}
         placeholder={placeholder}
         value={value}
         readOnly={readOnly}

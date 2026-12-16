@@ -527,7 +527,7 @@ export interface paths {
         };
         get: operations["RfqController_list_v1"];
         put?: never;
-        post?: never;
+        post: operations["RfqController_create_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -550,6 +550,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/workspaces/{workspaceId}/rfqs/{rfqJobId}/attachments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["RfqController_attachments_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/workspaces/{workspaceId}/rfqs/{rfqJobId}/lines": {
         parameters: {
             query?: never;
@@ -564,6 +580,22 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/rfqs/{rfqJobId}/lines/{lineId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["RfqController_patchLine_v1"];
         trace?: never;
     };
     "/api/v1/workspaces/{workspaceId}/rfqs/{rfqJobId}/cancel": {
@@ -608,6 +640,326 @@ export interface paths {
         get: operations["RfqController_exportCsv_v1"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/pricing/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["PricingController_resolvePrice_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/pricing/stock/{entityId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["PricingController_getStock_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/pricing/stock/bulk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["PricingController_getStockBulk_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/pricing/stock/decisions/batch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["PricingController_recordStockDecisionsBatch_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/pricing/stock/decisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["PricingController_recordStockDecision_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/pricing/tax-settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["PricingController_getTaxSettings_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["PricingController_updateTaxSettings_v1"];
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/quotations/templates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["QuotationsController_listTemplates_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/quotations/brand/logo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["QuotationsController_getSellerLogo_v1"];
+        put?: never;
+        post: operations["QuotationsController_uploadSellerLogo_v1"];
+        delete: operations["QuotationsController_removeSellerLogo_v1"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/quotations/reviews": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["QuotationsController_listReviews_v1"];
+        put?: never;
+        post: operations["QuotationsController_createReview_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/quotations/reviews/{reviewId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["QuotationsController_getReview_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["QuotationsController_patchReview_v1"];
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/quotations/reviews/{reviewId}/prepare-confirmation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["QuotationsController_prepareConfirmation_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/quotations/reviews/{reviewId}/confirm-draft": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["QuotationsController_confirmDraft_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/quotations/drafts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["QuotationsController_listDrafts_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/quotations/drafts/{draftId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["QuotationsController_getDraft_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/quotations/reviews/{reviewId}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["QuotationsController_previewReview_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/quotations/drafts/{draftId}/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["QuotationsController_getDraftPdfStatus_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/quotations/drafts/{draftId}/retry-pdf": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["QuotationsController_retryDraftPdf_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/quotations/drafts/{draftId}/pdf": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["QuotationsController_exportDraftPdf_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/approvals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["ApprovalsController_list_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/approvals/{approvalId}/decision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["ApprovalsController_decide_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -800,6 +1152,118 @@ export interface paths {
         get: operations["ConversationsController_evidence_v1"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/conversations/results/{sessionId}/next": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["ConversationsController_nextResultPage_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/conversations/results/{sessionId}/pages/{pageNumber}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["ConversationsController_getResultPage_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/conversations/results/{sessionId}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["ConversationsController_rejectResults_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/conversations/threads/{threadId}/decisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["ConversationsController_listDecisions_v1"];
+        put?: never;
+        post: operations["ConversationsController_recordDecision_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/conversations/threads/{threadId}/workflow": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["ConversationsController_getThreadWorkflow_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/conversations/threads/{threadId}/workflow/start-quote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["ConversationsController_startQuoteFromSelection_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/conversations/threads/{threadId}/workflow/actions/{actionId}/commit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["ConversationsController_commitWorkflowAction_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2236,7 +2700,61 @@ export interface operations {
             };
         };
     };
+    RfqController_create_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    attachmentIds: string[];
+                    /** Format: uuid */
+                    threadId?: string | null;
+                    /** Format: uuid */
+                    turnId?: string | null;
+                    /**
+                     * @default buyer
+                     * @enum {string}
+                     */
+                    audience?: "buyer" | "internal";
+                    idempotencyKey?: string;
+                };
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     RfqController_get_v1: {
+        parameters: {
+            query?: {
+                audience?: "buyer" | "internal";
+            };
+            header?: never;
+            path: {
+                rfqJobId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    RfqController_attachments_v1: {
         parameters: {
             query?: {
                 audience?: "buyer" | "internal";
@@ -2272,6 +2790,41 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    RfqController_patchLine_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                rfqJobId: string;
+                lineId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * @default buyer
+                     * @enum {string}
+                     */
+                    audience?: "buyer" | "internal";
+                    quantity?: string | null;
+                    /** Format: uuid */
+                    selectedEntityId?: string | null;
+                    exclude?: boolean;
+                    note?: string | null;
+                };
+            };
+        };
         responses: {
             200: {
                 headers: {
@@ -2331,6 +2884,693 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    PricingController_resolvePrice_v1: {
+        parameters: {
+            query: {
+                entityId: string;
+                quantity: string;
+                buyerScope: string;
+                currency: string;
+                basis: string;
+                projection: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    PricingController_getStock_v1: {
+        parameters: {
+            query: {
+                location: string;
+                basis: string;
+                requestedQuantity: string;
+                projection: string;
+            };
+            header?: never;
+            path: {
+                entityId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    PricingController_getStockBulk_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    PricingController_recordStockDecisionsBatch_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    PricingController_recordStockDecision_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    PricingController_getTaxSettings_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    PricingController_updateTaxSettings_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_listTemplates_v1: {
+        parameters: {
+            query?: {
+                audience?: "buyer" | "internal";
+                reviewId?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_getSellerLogo_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_uploadSellerLogo_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_removeSellerLogo_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_listReviews_v1: {
+        parameters: {
+            query?: {
+                audience?: "buyer" | "internal";
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_createReview_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Format: uuid */
+                    threadId?: string | null;
+                    /** Format: uuid */
+                    rfqJobId?: string | null;
+                    buyerName?: string | null;
+                    buyerScope?: string | null;
+                    buyerDetails?: {
+                        contactName?: string | null;
+                        email?: string | null;
+                        phone?: string | null;
+                        address?: string | null;
+                        cityStateZip?: string | null;
+                        country?: string | null;
+                        taxId?: string | null;
+                        referenceNumber?: string | null;
+                        projectTitle?: string | null;
+                        shipToName?: string | null;
+                        shipToAddress?: string | null;
+                        signatoryName?: string | null;
+                        signatoryTitle?: string | null;
+                    };
+                    /**
+                     * @default buyer
+                     * @enum {string}
+                     */
+                    audience?: "buyer" | "internal";
+                    currency?: string | null;
+                    /** @enum {string} */
+                    templateId?: "01-executive-letter" | "02-precision-ledger" | "03-product-spotlight" | "04-technical-schedule" | "05-service-scope" | "06-milestone-proposal" | "07-recurring-plans" | "08-maintenance-coverage" | "09-supply-install" | "10-rfq-compliance" | "11-multiple-sites" | "12-quantity-tiers" | "13-comparison-brief" | "14-time-materials" | "15-rental-schedule" | "16-dispatch-plan" | "17-tax-breakdown" | "18-international-offer" | "19-studio-proposal" | "20-tender-dossier";
+                    locale?: string;
+                    terms?: {
+                        validityDays?: number;
+                        paymentTerms?: string;
+                        deliveryTerms?: string;
+                        warrantyTerms?: string;
+                        notes?: string;
+                    };
+                    lines?: {
+                        /** Format: uuid */
+                        id?: string;
+                        requirementText: string;
+                        /** Format: uuid */
+                        rfqLineId?: string | null;
+                        /** Format: uuid */
+                        entityId?: string | null;
+                        itemCode?: string | null;
+                        itemTitle?: string | null;
+                        /**
+                         * @default product_variant
+                         * @enum {string}
+                         */
+                        itemKind?: "product_variant" | "service_offering" | "custom_item";
+                        requestedQuantity?: string | null;
+                        quotedQuantity?: string | null;
+                        unit?: string | null;
+                        billingBasis?: string | null;
+                        /** @default default */
+                        location?: string;
+                        siteName?: string | null;
+                        /** @default 0 */
+                        discountPct?: number;
+                        /** @default false */
+                        excluded?: boolean;
+                        /** @default false */
+                        excludedAcknowledged?: boolean;
+                        /** @enum {string|null} */
+                        shortfallResolution?: "partial" | "alternative" | "other_location" | "lead_time" | "defer" | null;
+                        overrideReason?: string | null;
+                    }[];
+                };
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_getReview_v1: {
+        parameters: {
+            query?: {
+                audience?: "buyer" | "internal";
+            };
+            header?: never;
+            path: {
+                reviewId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_patchReview_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                reviewId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    expectedRevision: number;
+                    /**
+                     * @default buyer
+                     * @enum {string}
+                     */
+                    audience?: "buyer" | "internal";
+                    buyerName?: string | null;
+                    buyerScope?: string | null;
+                    buyerDetails?: {
+                        contactName?: string | null;
+                        email?: string | null;
+                        phone?: string | null;
+                        address?: string | null;
+                        cityStateZip?: string | null;
+                        country?: string | null;
+                        taxId?: string | null;
+                        referenceNumber?: string | null;
+                        projectTitle?: string | null;
+                        shipToName?: string | null;
+                        shipToAddress?: string | null;
+                        signatoryName?: string | null;
+                        signatoryTitle?: string | null;
+                    };
+                    currency?: string | null;
+                    /** @enum {string} */
+                    templateId?: "01-executive-letter" | "02-precision-ledger" | "03-product-spotlight" | "04-technical-schedule" | "05-service-scope" | "06-milestone-proposal" | "07-recurring-plans" | "08-maintenance-coverage" | "09-supply-install" | "10-rfq-compliance" | "11-multiple-sites" | "12-quantity-tiers" | "13-comparison-brief" | "14-time-materials" | "15-rental-schedule" | "16-dispatch-plan" | "17-tax-breakdown" | "18-international-offer" | "19-studio-proposal" | "20-tender-dossier";
+                    sellerLogoSkipped?: boolean;
+                    /** Format: uuid */
+                    sellerLogoAssetId?: string | null;
+                    locale?: string;
+                    cancel?: boolean;
+                    terms?: {
+                        validityDays?: number;
+                        paymentTerms?: string;
+                        deliveryTerms?: string;
+                        warrantyTerms?: string;
+                        notes?: string;
+                    };
+                    lineUpdates?: {
+                        /** Format: uuid */
+                        lineId: string;
+                        /** Format: uuid */
+                        entityId?: string | null;
+                        quotedQuantity?: string | null;
+                        unit?: string | null;
+                        location?: string;
+                        siteName?: string | null;
+                        discountPct?: number;
+                        excluded?: boolean;
+                        excludedAcknowledged?: boolean;
+                        /** @enum {string|null} */
+                        shortfallResolution?: "partial" | "alternative" | "other_location" | "lead_time" | "defer" | null;
+                        overrideReason?: string | null;
+                    }[];
+                    addLines?: {
+                        /** Format: uuid */
+                        id?: string;
+                        requirementText: string;
+                        /** Format: uuid */
+                        rfqLineId?: string | null;
+                        /** Format: uuid */
+                        entityId?: string | null;
+                        itemCode?: string | null;
+                        itemTitle?: string | null;
+                        /**
+                         * @default product_variant
+                         * @enum {string}
+                         */
+                        itemKind?: "product_variant" | "service_offering" | "custom_item";
+                        requestedQuantity?: string | null;
+                        quotedQuantity?: string | null;
+                        unit?: string | null;
+                        billingBasis?: string | null;
+                        /** @default default */
+                        location?: string;
+                        siteName?: string | null;
+                        /** @default 0 */
+                        discountPct?: number;
+                        /** @default false */
+                        excluded?: boolean;
+                        /** @default false */
+                        excludedAcknowledged?: boolean;
+                        /** @enum {string|null} */
+                        shortfallResolution?: "partial" | "alternative" | "other_location" | "lead_time" | "defer" | null;
+                        overrideReason?: string | null;
+                    }[];
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_prepareConfirmation_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                reviewId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    expectedRevision: number;
+                    /**
+                     * @default buyer
+                     * @enum {string}
+                     */
+                    audience?: "buyer" | "internal";
+                    /** @default false */
+                    acknowledgeUnresolvedExclusions?: boolean;
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_confirmDraft_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                reviewId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Format: uuid */
+                    challengeId: string;
+                    expectedRevision: number;
+                    snapshotDigest: string;
+                    idempotencyKey: string;
+                    /** @enum {boolean} */
+                    explicitConfirmation: true;
+                    /**
+                     * @default buyer
+                     * @enum {string}
+                     */
+                    audience?: "buyer" | "internal";
+                };
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_listDrafts_v1: {
+        parameters: {
+            query?: {
+                audience?: "buyer" | "internal";
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_getDraft_v1: {
+        parameters: {
+            query?: {
+                audience?: "buyer" | "internal";
+            };
+            header?: never;
+            path: {
+                draftId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_previewReview_v1: {
+        parameters: {
+            query?: {
+                audience?: "buyer" | "internal";
+                templateId?: "01-executive-letter" | "02-precision-ledger" | "03-product-spotlight" | "04-technical-schedule" | "05-service-scope" | "06-milestone-proposal" | "07-recurring-plans" | "08-maintenance-coverage" | "09-supply-install" | "10-rfq-compliance" | "11-multiple-sites" | "12-quantity-tiers" | "13-comparison-brief" | "14-time-materials" | "15-rental-schedule" | "16-dispatch-plan" | "17-tax-breakdown" | "18-international-offer" | "19-studio-proposal" | "20-tender-dossier";
+            };
+            header?: never;
+            path: {
+                reviewId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_getDraftPdfStatus_v1: {
+        parameters: {
+            query?: {
+                audience?: "buyer" | "internal";
+            };
+            header?: never;
+            path: {
+                draftId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_retryDraftPdf_v1: {
+        parameters: {
+            query?: {
+                audience?: "buyer" | "internal";
+            };
+            header?: never;
+            path: {
+                draftId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_exportDraftPdf_v1: {
+        parameters: {
+            query?: {
+                audience?: "buyer" | "internal";
+            };
+            header?: never;
+            path: {
+                draftId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ApprovalsController_list_v1: {
+        parameters: {
+            query?: {
+                status?: "pending" | "approved" | "rejected" | "revision_requested" | "invalidated";
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ApprovalsController_decide_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                approvalId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @enum {string} */
+                    decision: "approved" | "rejected" | "revision_requested";
+                    note?: string;
+                };
+            };
+        };
         responses: {
             200: {
                 headers: {
@@ -2644,6 +3884,273 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ConversationsController_nextResultPage_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    cursorToken?: string | null;
+                    requestId: string;
+                    /**
+                     * @default buyer
+                     * @enum {string}
+                     */
+                    audience?: "buyer" | "internal";
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ConversationsController_getResultPage_v1: {
+        parameters: {
+            query?: {
+                audience?: "buyer" | "internal";
+            };
+            header?: never;
+            path: {
+                sessionId: string;
+                pageNumber: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ConversationsController_rejectResults_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    entityIds: string[];
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ConversationsController_listDecisions_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                threadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ConversationsController_recordDecision_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                threadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    decisionKey: string;
+                    requirementId: string;
+                    fieldKey: string;
+                    scopeKey?: string;
+                    /** @enum {string} */
+                    status: "answered" | "skipped";
+                    value?: unknown;
+                    dependencyVersion?: string;
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ConversationsController_getThreadWorkflow_v1: {
+        parameters: {
+            query?: {
+                audience?: "buyer" | "internal";
+            };
+            header?: never;
+            path: {
+                threadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ConversationsController_startQuoteFromSelection_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                threadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    idempotencyKey: string;
+                    /**
+                     * @default buyer
+                     * @enum {string}
+                     */
+                    audience?: "buyer" | "internal";
+                    buyerName?: string | null;
+                    items: {
+                        /** Format: uuid */
+                        entityId: string;
+                        code?: string | null;
+                        title?: string | null;
+                        quantity?: string | null;
+                        unit?: string | null;
+                    }[];
+                };
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ConversationsController_commitWorkflowAction_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                threadId: string;
+                actionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    idempotencyKey: string;
+                    expectedRevision: number;
+                    /**
+                     * @default buyer
+                     * @enum {string}
+                     */
+                    audience?: "buyer" | "internal";
+                    /** @enum {string} */
+                    decision: "skip" | "submit_quantities" | "verify_stock" | "resolve_shortfall" | "update_quote_details" | "restore_legacy_selection";
+                    lineQuantities?: {
+                        /** Format: uuid */
+                        lineId: string;
+                        quotedQuantity?: string | null;
+                        unit?: string | null;
+                        excluded?: boolean;
+                    }[];
+                    stockUpdates?: {
+                        /** Format: uuid */
+                        entityId: string;
+                        quantity: string;
+                        /** @default default */
+                        location?: string;
+                        /**
+                         * @default available_to_sell
+                         * @enum {string}
+                         */
+                        basis?: "available_to_sell" | "physical_on_hand" | "service_capacity";
+                        /** @default units */
+                        unit?: string;
+                        expectedRevision?: number;
+                    }[];
+                    shortfallChoices?: {
+                        /** Format: uuid */
+                        lineId: string;
+                        /** @enum {string} */
+                        choice: "partial" | "alternative" | "other_location" | "lead_time" | "defer";
+                        quotedQuantity?: string;
+                        location?: string;
+                        note?: string;
+                    }[];
+                    quoteDetails?: {
+                        buyerName?: string | null;
+                        contactName?: string | null;
+                        email?: string | null;
+                        address?: string | null;
+                        taxId?: string | null;
+                        validityDays?: number;
+                        paymentTerms?: string;
+                        deliveryTerms?: string;
+                        sellerLogoSkipped?: boolean;
+                    };
+                    /** Format: uuid */
+                    legacyTurnId?: string;
+                };
+            };
+        };
         responses: {
             200: {
                 headers: {

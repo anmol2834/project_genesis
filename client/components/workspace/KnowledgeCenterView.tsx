@@ -37,7 +37,7 @@ import { useBusinessType } from "./WorkspaceAccessContext";
 import { BusinessTypePrompt } from "./BusinessTypeCard";
 import { KnowledgeNextStepBanner } from "./KnowledgeNextStepBanner";
 import { CategoryIconBadge } from "./KnowledgeIllustrations";
-import { KnowledgeAnswerCheck } from "./KnowledgeAnswerCheck";
+import { WorkspaceRestrictedCard } from "./WorkspaceRestrictedCard";
 import styles from "./KnowledgeCenter.module.scss";
 
 export function KnowledgeCenterView() {
@@ -50,7 +50,7 @@ export function KnowledgeCenterView() {
     setMobileInspectorOpen,
   } = useWorkspaceShell();
   const { permissions } = useKnowledgeContext();
-  const { data: overview } = useKnowledgeOverview();
+  const { data: overview } = useKnowledgeOverview({ enabled: permissions.canManage });
   const { profile, businessType } = useBusinessType();
 
   // Required first, then what matters most for how this company sells, then the rest.
@@ -82,6 +82,21 @@ export function KnowledgeCenterView() {
   const nextActionCategory = !overview?.companyInfoCompleted
     ? "company-info"
     : "products-services";
+
+  if (!permissions.canManage) {
+    return (
+      <div className={styles.knowledgeStage}>
+        <div className={styles.knowledgeFrame}>
+          <WorkspaceRestrictedCard
+            title="Knowledge & Catalog is locked"
+            description="Only Owners and Admins can view, upload, edit, or manage company knowledge sources and product/service catalogs. Your AI Chat remains fully powered by verified workspace knowledge."
+            secondaryHref={`/w/${encodeURIComponent(rawSlug)}/settings/security`}
+            secondaryLabel="Security & 2FA"
+          />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className={styles.knowledgeStage}>
@@ -231,7 +246,7 @@ export function KnowledgeCenterView() {
                 return (
                   <article
                     key={cat.slug}
-                    className="group flex flex-col justify-between gap-3 rounded-xl border border-border bg-slate-50/75 p-3.5 transition-all hover:border-indigo-400/70 hover:bg-card hover:shadow-sm dark:bg-slate-900/45 dark:hover:border-indigo-500/60 dark:hover:bg-slate-900/80"
+                    className="group flex flex-col justify-between gap-3 rounded-xl border border-[var(--border-default)] bg-slate-50/75 p-3.5 transition-all hover:border-indigo-400/70 hover:bg-card hover:shadow-sm dark:bg-[var(--surface-sheet-muted)] dark:hover:border-indigo-400/65 dark:hover:bg-[var(--surface-tile)]"
                   >
                     <div className="flex min-w-0 items-start gap-3">
                       <span
@@ -287,7 +302,7 @@ export function KnowledgeCenterView() {
                       <div className="flex items-center gap-1.5">
                         <Link
                           href={`${baseKnowledgePath}/${cat.slug}/upload`}
-                          className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground shadow-2xs transition-colors hover:border-indigo-400/60 hover:text-indigo-600 dark:hover:text-indigo-400"
+                          className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-tile)] px-2.5 py-1 text-xs font-medium text-foreground shadow-2xs transition-colors hover:border-indigo-400/60 hover:text-indigo-600 dark:hover:text-indigo-300"
                         >
                           <UploadCloud className="h-3.5 w-3.5" />
                           <span>{cat.manualOnly ? "Edit" : "Add"}</span>
@@ -306,8 +321,6 @@ export function KnowledgeCenterView() {
               })}
             </div>
           </section>
-
-          {(overview?.counts?.publishedSources ?? 0) > 0 ? <KnowledgeAnswerCheck /> : null}
           </div>
         </div>
       </div>

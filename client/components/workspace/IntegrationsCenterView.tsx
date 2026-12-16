@@ -19,7 +19,8 @@ import {
   type WorkspaceIntegrationItem,
 } from "./workspace-data";
 import { useWorkspaceShell } from "./WorkspaceShellContext";
-import { useWorkspaceAccess } from "./WorkspaceAccessContext";
+import { useCan, useWorkspaceAccess } from "./WorkspaceAccessContext";
+import { WorkspaceRestrictedCard } from "./WorkspaceRestrictedCard";
 import {
   Dialog,
   DialogContent,
@@ -187,6 +188,7 @@ export function IntegrationsCenterView() {
     workspaceId,
     companyName,
     sidebarCollapsed,
+    setSidebarCollapsed,
     setMobileSidebarOpen,
     setMobileInspectorOpen,
     showToast,
@@ -194,6 +196,7 @@ export function IntegrationsCenterView() {
 
   // Per user and workspace, so people sharing a browser never see each other's settings.
   const { user } = useWorkspaceAccess();
+  const canManageIntegrations = useCan("integrations.manage");
   const storageKey = `proxipilot.integrations.${user.id}.${workspaceId}`;
 
   const integrations = React.useSyncExternalStore(
@@ -319,6 +322,19 @@ export function IntegrationsCenterView() {
     showToast(`Added ${cleanName} to ${companyName}`);
   };
 
+  if (!canManageIntegrations) {
+    return (
+      <main className={styles.integrationsStage}>
+        <div className={styles.integrationsFrame}>
+          <WorkspaceRestrictedCard
+            title="Integrations are locked"
+            description="Connecting workspace applications, CRM webhooks, and external messaging channels is restricted to Owners and Admins."
+          />
+        </div>
+      </main>
+    );
+  }
+
   return (
     <main className={styles.integrationsStage}>
       <div className={styles.integrationsFrame}>
@@ -337,9 +353,10 @@ export function IntegrationsCenterView() {
             {sidebarCollapsed ? (
               <button
                 type="button"
-                onClick={() => setMobileSidebarOpen(true)}
+                onClick={() => setSidebarCollapsed(false)}
                 className={styles.desktopReopenBtn}
-                aria-label="Open sidebar drawer"
+                aria-label="Expand workspace sidebar"
+                title="Show sidebar"
               >
                 <PanelLeft size={16} aria-hidden="true" />
               </button>

@@ -1,8 +1,7 @@
 /**
- * Server-only knowledge operations: index health, repair, job replay and
- * "what would a buyer get?" retrieval checks. These exist only on the API
- * (there is no in-memory equivalent), so they live beside the data adapter
- * instead of inside it.
+ * Server-only knowledge operations: index health, repair, and job replay.
+ * These exist only on the API (there is no in-memory equivalent), so they live
+ * beside the data adapter instead of inside it.
  *
  * Every call is scoped to one workspace by URL; the server re-derives the
  * workspace from the verified membership and enforces the capability.
@@ -12,9 +11,6 @@ import type { KnowledgeScope } from "./adapter";
 
 const base = (scope: Pick<KnowledgeScope, "workspaceId">) =>
   `/api/v1/workspaces/${encodeURIComponent(scope.workspaceId)}/knowledge`;
-
-/** `buyer` never includes internal-only sources, records or fields. */
-export type RetrievalProjection = "buyer" | "internal";
 
 /* ------------------------------------------------------------ index -- */
 
@@ -86,95 +82,4 @@ export function reconcileIndex(
 
 export function replayJob(scope: KnowledgeScope, jobId: string): Promise<{ replayed: boolean }> {
   return apiRequest(`${base(scope)}/jobs/${encodeURIComponent(jobId)}/replay`, { method: "POST" });
-}
-
-/* -------------------------------------------------------- retrieval -- */
-
-export interface EntityRef {
-  entityId: string;
-  code: string;
-  title: string;
-}
-
-export interface SearchHit {
-  chunkId: string;
-  entityId: string | null;
-  title: string | null;
-  content: string;
-  evidenceId: string | null;
-  score: number;
-  vectorRank: number | null;
-  lexicalRank: number | null;
-}
-
-export interface SearchResponse {
-  model: string;
-  queryVariants: string[];
-  items: SearchHit[];
-}
-
-export type PriceAnswer =
-  | { status: "not_found"; reason?: string }
-  | { status: "ambiguous"; reason: string; candidates: EntityRef[] }
-  | { status: "unknown"; entity: EntityRef }
-  | {
-      status: "ok" | "stale";
-      staleReason: string | null;
-      entity: EntityRef;
-      price: {
-        amount: string | null;
-        currency: string | null;
-        basis: string | null;
-        scope: string | null;
-        minQuantity: string | null;
-        validTo: string | null;
-        observedAt: string;
-        evidenceId: string;
-      };
-    };
-
-export type AvailabilityAnswer =
-  | { status: "not_found"; candidates?: EntityRef[] }
-  | { status: "ambiguous"; candidates: EntityRef[] }
-  | { status: "unknown"; entity: EntityRef; reason: string }
-  | {
-      status: "sufficient" | "insufficient";
-      entity: EntityRef;
-      requested: string;
-      quantity: string | null;
-      unit: string | null;
-      location: string | null;
-      basis: string;
-      observedAt: string;
-      evidenceId: string;
-      caveat: string | null;
-    };
-
-const qs = (params: Record<string, string | number | undefined>) => {
-  const out = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== "") out.set(k, String(v));
-  return out.toString();
-};
-
-export function searchKnowledge(
-  scope: KnowledgeScope,
-  input: { q: string; projection: RetrievalProjection; k?: number },
-): Promise<SearchResponse> {
-  return apiRequest(`${base(scope)}/retrieval/search?${qs({ q: input.q, projection: input.projection, k: input.k })}`);
-}
-
-export function lookupPrice(
-  scope: KnowledgeScope,
-  input: { q: string; projection: RetrievalProjection },
-): Promise<PriceAnswer> {
-  return apiRequest(`${base(scope)}/retrieval/price?${qs({ q: input.q, projection: input.projection })}`);
-}
-
-export function checkAvailability(
-  scope: KnowledgeScope,
-  input: { q: string; quantity: string; projection: RetrievalProjection },
-): Promise<AvailabilityAnswer> {
-  return apiRequest(
-    `${base(scope)}/retrieval/availability?${qs({ q: input.q, quantity: input.quantity, projection: input.projection })}`,
-  );
 }

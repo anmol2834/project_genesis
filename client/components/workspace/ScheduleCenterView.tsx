@@ -619,6 +619,7 @@ export function ScheduleCenterView() {
     workspaceId,
     companyName,
     sidebarCollapsed,
+    setSidebarCollapsed,
     setMobileSidebarOpen,
     setMobileInspectorOpen,
     showToast,
@@ -924,9 +925,10 @@ export function ScheduleCenterView() {
             {sidebarCollapsed ? (
               <button
                 type="button"
-                onClick={() => setMobileSidebarOpen(true)}
+                onClick={() => setSidebarCollapsed(false)}
                 className={styles.desktopReopenBtn}
-                aria-label="Open sidebar drawer"
+                aria-label="Expand workspace sidebar"
+                title="Show sidebar"
               >
                 <PanelLeft size={16} aria-hidden="true" />
               </button>

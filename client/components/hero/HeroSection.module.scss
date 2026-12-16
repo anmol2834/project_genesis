@@ -452,7 +452,7 @@
   border-radius: 17px;
   border: 1px solid rgba(255, 255, 255, 0.24);
   background: var(--gradient-cta-primary);
-  color: #ffffff;
+  color: var(--cta-primary-fg);
   font-family: t.$font-sans;
   font-size: 0.96875rem;
   font-weight: 500;
@@ -478,7 +478,7 @@
 
   &:hover {
     background: var(--gradient-cta-primary-hover);
-    color: #ffffff;
+    color: var(--cta-primary-fg);
     transform: translateY(-2px);
     box-shadow: var(--shadow-cta-hover);
   }
@@ -497,8 +497,8 @@
   width: 24px;
   height: 24px;
   border-radius: 9999px;
-  border: 1.5px solid rgba(255, 255, 255, 0.72);
-  color: #ffffff;
+  border: 1.5px solid currentColor;
+  color: inherit;
   transition: transform 0.26s t.$ease-spring;
 
   .primaryCtaBtn:hover & {
@@ -1235,8 +1235,8 @@
 
   &.composerSendReady {
     background: var(--gradient-cta-primary);
-    color: #ffffff;
-    box-shadow: 0 4px 12px rgba(134, 87, 255, 0.35);
+    color: var(--cta-primary-fg);
+    box-shadow: var(--shadow-cta);
   }
 
   &:hover {

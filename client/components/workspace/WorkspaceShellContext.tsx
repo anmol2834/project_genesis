@@ -4,37 +4,40 @@ import * as React from "react";
 import { useParams, usePathname, useRouter } from "next/navigation";
 import { AnimatePresence, motion, MotionConfig } from "motion/react";
 import { useTheme } from "next-themes";
-import { CheckCircle2, Copy, UserPlus, X } from "lucide-react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  createInvitation,
-  fetchWorkspaceInvitations,
+  ArrowLeft,
+  Bug,
+  Check,
+  CheckCircle2,
+  ChevronRight,
+  Copy,
+  FileText,
+  HelpCircle,
+  Info,
+  X,
+} from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
   fetchWorkspaceMembers,
   logout,
-  revokeInvitation,
-  type InvitationView,
   type MemberView,
   type WorkspaceRole,
 } from "@/lib/api/client";
 import { workspaceQueryKeys } from "@/lib/query/query-client";
-import { describeApiError } from "@/lib/api/errors";
 import { clearLegacyWorkspaceStorage } from "@/components/auth/auth-messages";
 import { useCan, useWorkspaceAccess } from "./WorkspaceAccessContext";
 import {
-  INITIAL_SCHEDULES,
   KNOWLEDGE_CATEGORIES,
   REQUIRED_KNOWLEDGE_CATEGORIES,
   type ChatThreadSummary,
   type KnowledgeCategorySlug,
   type KnowledgeDocItem,
   type ScheduleReminderItem,
-  type WorkspaceToolItem,
 } from "./workspace-data";
-import { useAllKnowledgeSources, useKnowledgeOverview } from "@/lib/knowledge/hooks";
+import { useAllKnowledgeSources, useKnowledgeOverview, useKnowledgeReadiness } from "@/lib/knowledge/hooks";
 import { useConversationThreads } from "@/lib/conversations/hooks";
 import { WorkspaceSidebar, type CenterViewMode } from "./WorkspaceSidebar";
 import { WorkspaceInspector } from "./WorkspaceInspector";
-import { TeamMemberList } from "./TeamMemberList";
 import styles from "./WorkspaceDashboard.module.scss";
 
 export type PendingChatIntent =
@@ -58,6 +61,9 @@ interface WorkspaceShellContextValue {
   baseRoute: string;
   knowledgeRoute: string;
   isKnowledgeRoute: boolean;
+  rfqsRoute: string;
+  isRfqsRoute: boolean;
+  activeThreadId: string | null;
   workspaceId: string;
   companyName: string;
   userName: string;
@@ -74,10 +80,6 @@ interface WorkspaceShellContextValue {
 
   activeView: CenterViewMode;
   setActiveView: React.Dispatch<React.SetStateAction<CenterViewMode>>;
-  sidebarTab: "tools" | "history";
-  setSidebarTab: React.Dispatch<React.SetStateAction<"tools" | "history">>;
-  activeToolId: string;
-  setActiveToolId: React.Dispatch<React.SetStateAction<string>>;
 
   knowledgeDocs: KnowledgeDocItem[];
   setKnowledgeDocs: React.Dispatch<React.SetStateAction<KnowledgeDocItem[]>>;
@@ -91,15 +93,12 @@ interface WorkspaceShellContextValue {
   retryWorkspaceVerification: () => void;
   markCategoryUploaded: (slug: KnowledgeCategorySlug) => void;
   schedules: ScheduleReminderItem[];
+  schedulesLoading: boolean;
   setSchedules: React.Dispatch<React.SetStateAction<ScheduleReminderItem[]>>;
   members: MemberView[];
   chatThreads: ChatThreadSummary[];
   setChatThreads: React.Dispatch<React.SetStateAction<ChatThreadSummary[]>>;
 
-  requireApprovalFirst: boolean;
-  setRequireApprovalFirst: React.Dispatch<React.SetStateAction<boolean>>;
-  alertsEnabled: boolean;
-  setAlertsEnabled: React.Dispatch<React.SetStateAction<boolean>>;
   taxModeIndex: number;
   setTaxModeIndex: React.Dispatch<React.SetStateAction<number>>;
 
@@ -107,10 +106,8 @@ interface WorkspaceShellContextValue {
   setCommandOpen: React.Dispatch<React.SetStateAction<boolean>>;
   upgradeModalOpen: boolean;
   setUpgradeModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  walkthroughOpen: boolean;
-  setWalkthroughOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  addMemberOpen: boolean;
-  setAddMemberOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  helpOpen: boolean;
+  setHelpOpen: React.Dispatch<React.SetStateAction<boolean>>;
 
   showToast: (message: string) => void;
   askAiInWorkspace: (prompt: string) => void;
@@ -131,23 +128,40 @@ export function useWorkspaceShell(): WorkspaceShellContextValue {
   return ctx;
 }
 
+const THREAD_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PATH_THREAD_RE =
+  /\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:$|\/)/i;
+
 export function WorkspaceShellProvider({
   children,
 }: {
   children: React.ReactNode;
 }) {
-  const params = useParams<{ slug?: string }>();
+  const params = useParams<{ slug?: string; threadId?: string }>();
   const pathname = usePathname();
   const router = useRouter();
   const { resolvedTheme, setTheme } = useTheme();
 
   const rawSlug = typeof params?.slug === "string" ? params.slug : "workspace";
   const baseRoute = `/w/${encodeURIComponent(rawSlug)}`;
+  const pathThreadMatch = pathname ? PATH_THREAD_RE.exec(pathname) : null;
+  const activeRouteThreadId =
+    typeof params?.threadId === "string" && THREAD_UUID_RE.test(params.threadId)
+      ? params.threadId
+      : pathThreadMatch?.[1] ?? null;
   const knowledgeRoute = `${baseRoute}/knowledge`;
+  const rfqsRoute = `${baseRoute}/rfqs`;
   const integrationsRoute = `${baseRoute}/integrations`;
   const scheduleRoute = `${baseRoute}/schedule`;
+  const taxRoute = `${baseRoute}/tax`;
+  const membersRoute = `${baseRoute}/members`;
+  const settingsRoute = `${baseRoute}/settings`;
   const isKnowledgeRoute = Boolean(
     pathname?.endsWith("/knowledge") || pathname?.includes("/knowledge/")
+  );
+  const isRfqsRoute = Boolean(
+    pathname?.endsWith("/rfqs") || pathname?.includes("/rfqs/")
   );
   const isIntegrationsRoute = Boolean(
     pathname?.endsWith("/integrations") || pathname?.includes("/integrations/")
@@ -155,10 +169,23 @@ export function WorkspaceShellProvider({
   const isScheduleRoute = Boolean(
     pathname?.endsWith("/schedule") || pathname?.includes("/schedule/")
   );
+  const isTaxRoute = Boolean(
+    pathname?.endsWith("/tax") || pathname?.includes("/tax/")
+  );
+  const isMembersRoute = Boolean(
+    pathname?.endsWith("/members") || pathname?.includes("/members/")
+  );
+  const isSettingsRoute = Boolean(
+    pathname?.endsWith("/settings") || pathname?.includes("/settings/")
+  );
   const isRootWorkspaceRoute =
     !isKnowledgeRoute &&
+    !isRfqsRoute &&
     !isIntegrationsRoute &&
     !isScheduleRoute &&
+    !isTaxRoute &&
+    !isMembersRoute &&
+    !isSettingsRoute &&
     !(pathname?.endsWith("/diagnostics") ?? false);
 
   // Identity, workspace and role come only from the server-verified context.
@@ -172,21 +199,21 @@ export function WorkspaceShellProvider({
   const userName = access.user.displayName || userEmail || "Signed-in user";
   const canReadMembers = useCan("members.read");
   const canManageInvitations = useCan("invitations.manage");
+  const canManageKnowledge = useCan("knowledge.manage");
+  const canManageIntegrations = useCan("integrations.manage");
+  const canManageTax = useCan("tax.manage");
+  const canReadBilling = useCan("billing.read");
 
   const [sidebarCollapsed, setSidebarCollapsed] = React.useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = React.useState(false);
   const [mobileInspectorOpen, setMobileInspectorOpen] = React.useState(false);
 
   const [activeView, setActiveView] = React.useState<CenterViewMode>("chat");
-  const [sidebarTab, setSidebarTab] = React.useState<"tools" | "history">(
-    "tools"
-  );
-  const [activeToolId, setActiveToolId] = React.useState("company-product-qa");
 
   // The library shows this workspace's real knowledge sources (never demo
   // data), plus files attached to chat during this visit.
   const [chatAttachments, setKnowledgeDocs] = React.useState<KnowledgeDocItem[]>([]);
-  const { data: allSources } = useAllKnowledgeSources();
+  const { data: allSources } = useAllKnowledgeSources({ enabled: canManageKnowledge });
   const knowledgeDocs = React.useMemo<KnowledgeDocItem[]>(() => {
     const fromSources = (allSources ?? []).map<KnowledgeDocItem>((src) => {
       const meta = KNOWLEDGE_CATEGORIES.find((c) => c.slug === src.categorySlug);
@@ -212,10 +239,12 @@ export function WorkspaceShellProvider({
     });
     return [...chatAttachments, ...fromSources];
   }, [allSources, chatAttachments]);
-  // Completion comes from the knowledge store itself (what was actually
-  // added), plus anything marked explicitly during this visit.
-  const overviewQuery = useKnowledgeOverview();
+  // Completion comes from the knowledge store itself (overview for Owner/Admin,
+  // lightweight readiness summary for Member), plus anything marked explicitly during this visit.
+  const overviewQuery = useKnowledgeOverview({ enabled: canManageKnowledge });
+  const readinessQuery = useKnowledgeReadiness({ enabled: !canManageKnowledge });
   const knowledgeOverview = overviewQuery.data;
+  const knowledgeReadiness = readinessQuery.data;
   const [markedCategories, setUploadedCategories] = React.useState<
     KnowledgeCategorySlug[]
   >([]);
@@ -224,6 +253,8 @@ export function WorkspaceShellProvider({
     for (const c of knowledgeOverview?.categories ?? []) {
       if (c.onboardingSatisfied) done.add(c.slug);
     }
+    if (knowledgeReadiness?.companyInfoCompleted) done.add("company-info");
+    if (knowledgeReadiness?.productsOrServicesCompleted) done.add("products-services");
     // Also cross-check live sources so a transient overview hiccup never falsely locks
     // a workspace whose required categories already have published records.
     for (const src of allSources ?? []) {
@@ -232,7 +263,7 @@ export function WorkspaceShellProvider({
       }
     }
     return [...done];
-  }, [allSources, knowledgeOverview, markedCategories]);
+  }, [allSources, knowledgeOverview, knowledgeReadiness, markedCategories]);
   const missingRequiredCategories = React.useMemo(
     () =>
       REQUIRED_KNOWLEDGE_CATEGORIES.filter(
@@ -242,13 +273,19 @@ export function WorkspaceShellProvider({
   );
   const allRequiredSatisfied = missingRequiredCategories.length === 0;
   // Never show the "Setup Required" lock screen until the server has positively
-  // confirmed workspace overview (or live sources already prove all required categories exist).
-  const isVerifyingWorkspace = !allRequiredSatisfied && !knowledgeOverview;
-  const workspaceVerificationError = isVerifyingWorkspace && overviewQuery.isError;
+  // confirmed workspace readiness/overview (or live sources already prove all required categories exist).
+  const hasServerConfirmation = canManageKnowledge ? Boolean(knowledgeOverview) : Boolean(knowledgeReadiness);
+  const isVerifyingWorkspace = !allRequiredSatisfied && !hasServerConfirmation;
+  const workspaceVerificationError =
+    isVerifyingWorkspace && (canManageKnowledge ? overviewQuery.isError : readinessQuery.isError);
   const isWorkspaceUnlocked = allRequiredSatisfied;
   const retryWorkspaceVerification = React.useCallback(() => {
-    void overviewQuery.refetch();
-  }, [overviewQuery]);
+    if (canManageKnowledge) {
+      void overviewQuery.refetch();
+    } else {
+      void readinessQuery.refetch();
+    }
+  }, [canManageKnowledge, overviewQuery, readinessQuery]);
   const markCategoryUploaded = React.useCallback(
     (slug: KnowledgeCategorySlug) => {
       setUploadedCategories((prev) =>
@@ -257,14 +294,64 @@ export function WorkspaceShellProvider({
     },
     []
   );
-  const [schedules, setSchedules] = React.useState<ScheduleReminderItem[]>(
-    () => [...INITIAL_SCHEDULES]
+  const remindersStorageKey = `proxipilot.reminders.v1.${userId}.${workspaceId}`;
+  const [schedules, setSchedulesState] = React.useState<ScheduleReminderItem[]>([]);
+  const [loadedRemindersKey, setLoadedRemindersKey] = React.useState<string | null>(null);
+  const schedulesLoading = loadedRemindersKey !== remindersStorageKey;
+
+  React.useEffect(() => {
+    let active = true;
+    const timer = window.setTimeout(() => {
+      if (!active) return;
+      let hydrated: ScheduleReminderItem[] = [];
+      try {
+        const raw = window.localStorage.getItem(remindersStorageKey);
+        if (raw) {
+          const parsed = JSON.parse(raw) as unknown;
+          if (Array.isArray(parsed)) {
+            hydrated = parsed.filter(
+              (item): item is ScheduleReminderItem =>
+                Boolean(item && typeof item === "object" && "id" in item && "title" in item)
+            );
+          }
+        }
+      } catch {
+        hydrated = [];
+      }
+      setSchedulesState(hydrated);
+      setLoadedRemindersKey(remindersStorageKey);
+    }, 260);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [remindersStorageKey]);
+
+  const setSchedules = React.useCallback<
+    React.Dispatch<React.SetStateAction<ScheduleReminderItem[]>>
+  >(
+    (updater) => {
+      setSchedulesState((prev) => {
+        const next = typeof updater === "function" ? updater(prev) : updater;
+        if (typeof window !== "undefined") {
+          try {
+            window.localStorage.setItem(remindersStorageKey, JSON.stringify(next));
+          } catch {
+            // ignore storage errors
+          }
+        }
+        return next;
+      });
+    },
+    [remindersStorageKey]
   );
+
   const membersQuery = useQuery({
     queryKey: workspaceQueryKeys.members(userId, workspaceId),
     queryFn: () => fetchWorkspaceMembers(workspaceId),
     enabled: canReadMembers,
   });
+  const membersLoading = canReadMembers && membersQuery.isPending;
   const members = React.useMemo(() => membersQuery.data ?? [], [membersQuery.data]);
   const threadsQuery = useConversationThreads(userId, workspaceId, true);
   const [optimisticThreads, setChatThreads] = React.useState<ChatThreadSummary[]>([]);
@@ -277,6 +364,10 @@ export function WorkspaceShellProvider({
         hour: "numeric",
         minute: "2-digit",
       }),
+      createdByName: t.created_by_name ?? null,
+      createdByRole: t.created_by_role ?? null,
+      isOwnThread: t.is_own_thread ?? true,
+      canReply: t.can_reply ?? true,
     }));
     const seen = new Set(serverThreads.map((t) => t.id));
     const merged = [
@@ -286,21 +377,12 @@ export function WorkspaceShellProvider({
     return merged;
   }, [optimisticThreads, threadsQuery.data]);
 
-  const [requireApprovalFirst, setRequireApprovalFirst] = React.useState(true);
-  const [alertsEnabled, setAlertsEnabled] = React.useState(true);
   const [taxModeIndex, setTaxModeIndex] = React.useState(0);
 
   const [commandOpen, setCommandOpen] = React.useState(false);
   const [commandSearch, setCommandSearch] = React.useState("");
   const [upgradeModalOpen, setUpgradeModalOpen] = React.useState(false);
-  const [walkthroughOpen, setWalkthroughOpen] = React.useState(false);
-  const [addMemberOpen, setAddMemberOpen] = React.useState(false);
-  const [newMemberEmail, setNewMemberEmail] = React.useState("");
-  const [newMemberRole, setNewMemberRole] = React.useState<"member" | "admin">("member");
-  // Copy-once invitation link: held in memory only, dropped when the modal closes.
-  const [issuedInviteUrl, setIssuedInviteUrl] = React.useState<string | null>(null);
-  const invitableRoles: Array<"member" | "admin"> =
-    role === "owner" ? ["member", "admin"] : ["member"];
+  const [helpOpen, setHelpOpen] = React.useState(false);
   const [toastState, setToastState] = React.useState<{
     id: number;
     text: string;
@@ -326,14 +408,32 @@ export function WorkspaceShellProvider({
       } else if (event.key === "Escape") {
         setCommandOpen(false);
         setUpgradeModalOpen(false);
-        setWalkthroughOpen(false);
-        setAddMemberOpen(false);
+        setHelpOpen(false);
         setMobileSidebarOpen(false);
         setMobileInspectorOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  React.useEffect(() => {
+    const desktopLeftQuery = window.matchMedia("(min-width: 1025px)");
+    const desktopRightQuery = window.matchMedia("(min-width: 1221px)");
+
+    const onLeftBreakpointChange = (event: MediaQueryListEvent) => {
+      if (event.matches) setMobileSidebarOpen(false);
+    };
+    const onRightBreakpointChange = (event: MediaQueryListEvent) => {
+      if (event.matches) setMobileInspectorOpen(false);
+    };
+
+    desktopLeftQuery.addEventListener("change", onLeftBreakpointChange);
+    desktopRightQuery.addEventListener("change", onRightBreakpointChange);
+    return () => {
+      desktopLeftQuery.removeEventListener("change", onLeftBreakpointChange);
+      desktopRightQuery.removeEventListener("change", onRightBreakpointChange);
+    };
   }, []);
 
   const executeIntentOrQueue = React.useCallback(
@@ -380,12 +480,18 @@ export function WorkspaceShellProvider({
       showToast("Verifying workspace knowledge, please wait…");
       return;
     }
+    if (!canManageKnowledge) {
+      showToast(
+        "Your workspace Owner or Admin must finish uploading Company Info & Catalog before AI Chat unlocks."
+      );
+      return;
+    }
     const nextReq = missingRequiredCategories[0] ?? "company-info";
     showToast(
       "Upload Company Info & Products & Services first to unlock full app"
     );
     router.push(`${knowledgeRoute}/${nextReq}/upload`);
-  }, [isVerifyingWorkspace, knowledgeRoute, missingRequiredCategories, router, showToast]);
+  }, [canManageKnowledge, isVerifyingWorkspace, knowledgeRoute, missingRequiredCategories, router, showToast]);
 
   const askAiInWorkspace = React.useCallback(
     (prompt: string) => {
@@ -408,12 +514,28 @@ export function WorkspaceShellProvider({
         router.push(knowledgeRoute);
         return;
       }
+      if (view === "projects") {
+        router.push(rfqsRoute);
+        return;
+      }
       if (view === "integrations") {
         router.push(integrationsRoute);
         return;
       }
       if (view === "schedules") {
         router.push(scheduleRoute);
+        return;
+      }
+      if (view === "tax") {
+        router.push(taxRoute);
+        return;
+      }
+      if (view === "members") {
+        router.push(membersRoute);
+        return;
+      }
+      if (view === "settings") {
+        router.push(settingsRoute);
         return;
       }
       if (!isWorkspaceUnlocked) {
@@ -431,9 +553,13 @@ export function WorkspaceShellProvider({
       isRootWorkspaceRoute,
       isWorkspaceUnlocked,
       knowledgeRoute,
+      membersRoute,
       redirectToRequiredUpload,
+      rfqsRoute,
       router,
       scheduleRoute,
+      settingsRoute,
+      taxRoute,
     ]
   );
 
@@ -443,45 +569,12 @@ export function WorkspaceShellProvider({
       redirectToRequiredUpload();
       return;
     }
+    if (pathname !== baseRoute) {
+      router.push(baseRoute);
+      return;
+    }
     executeIntentOrQueue({ type: "new-chat" });
-  }, [executeIntentOrQueue, isWorkspaceUnlocked, redirectToRequiredUpload]);
-
-  const handleSelectTool = React.useCallback(
-    (tool: WorkspaceToolItem) => {
-      setActiveToolId(tool.id);
-      setMobileSidebarOpen(false);
-      if (tool.id === "schedule-meeting-shipping") {
-        router.push(scheduleRoute);
-        return;
-      }
-      if (!isWorkspaceUnlocked) {
-        redirectToRequiredUpload();
-        return;
-      }
-      if (tool.id === "tax-gst-rules") {
-        setActiveView("tax");
-        if (!isRootWorkspaceRoute) router.push(baseRoute);
-        showToast("Opened Tax & GST settings");
-        return;
-      }
-      executeIntentOrQueue({
-        type: "load-prompt",
-        prompt: tool.promptSeed,
-        toolId: tool.id,
-      });
-      showToast(`Loaded "${tool.label}" prompt template`);
-    },
-    [
-      baseRoute,
-      executeIntentOrQueue,
-      isRootWorkspaceRoute,
-      isWorkspaceUnlocked,
-      redirectToRequiredUpload,
-      router,
-      scheduleRoute,
-      showToast,
-    ]
-  );
+  }, [baseRoute, executeIntentOrQueue, isWorkspaceUnlocked, pathname, redirectToRequiredUpload, router]);
 
   const handleSelectThread = React.useCallback(
     (thread: ChatThreadSummary) => {
@@ -490,9 +583,9 @@ export function WorkspaceShellProvider({
         redirectToRequiredUpload();
         return;
       }
-      executeIntentOrQueue({ type: "load-thread", thread });
+      router.push(`${baseRoute}/c/${encodeURIComponent(thread.id)}`);
     },
-    [executeIntentOrQueue, isWorkspaceUnlocked, redirectToRequiredUpload]
+    [baseRoute, isWorkspaceUnlocked, redirectToRequiredUpload, router]
   );
 
   const [signingOut, setSigningOut] = React.useState(false);
@@ -510,86 +603,21 @@ export function WorkspaceShellProvider({
     window.location.assign(providerLogoutUrl ?? "/login?signedOut=1");
   }, [queryClient, signingOut]);
 
-  const invitationsQuery = useQuery({
-    queryKey: workspaceQueryKeys.invitations(userId, workspaceId),
-    queryFn: () => fetchWorkspaceInvitations(workspaceId),
-    enabled: addMemberOpen && canManageInvitations,
-  });
-  const pendingInvitations: InvitationView[] = (invitationsQuery.data ?? []).filter(
-    (inv) => inv.status === "pending"
-  );
-
-  const inviteMutation = useMutation({
-    mutationFn: (body: { email: string; role: "member" | "admin" }) =>
-      createInvitation(workspaceId, body),
-    onSuccess: (result) => {
-      setIssuedInviteUrl(result.inviteUrl);
-      setNewMemberEmail("");
-      void queryClient.invalidateQueries({
-        queryKey: workspaceQueryKeys.invitations(userId, workspaceId),
-      });
-      showToast(`Invitation created for ${result.invitation.email}`);
-    },
-    onError: (error) => {
-      showToast(
-        describeApiError(error, "Could not create the invitation")
-      );
-    },
-  });
-
-  const revokeMutation = useMutation({
-    mutationFn: (invitationId: string) => revokeInvitation(workspaceId, invitationId),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: workspaceQueryKeys.invitations(userId, workspaceId),
-      });
-      showToast("Invitation revoked");
-    },
-    onError: (error) => {
-      showToast(
-        describeApiError(error, "Could not revoke the invitation")
-      );
-    },
-  });
-
-  const closeAddMember = React.useCallback(() => {
-    setAddMemberOpen(false);
-    setIssuedInviteUrl(null);
-  }, []);
-
-  const handleAddMemberSubmit = (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!canManageInvitations) return;
-    const trimmedEmail = newMemberEmail.trim().toLowerCase();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-      showToast("Enter a valid work email");
-      return;
-    }
-    setIssuedInviteUrl(null);
-    inviteMutation.mutate({ email: trimmedEmail, role: newMemberRole });
-  };
-
-  const copyInviteUrl = async () => {
-    if (!issuedInviteUrl) return;
-    try {
-      await navigator.clipboard.writeText(issuedInviteUrl);
-      showToast("Invitation link copied");
-    } catch {
-      showToast("Copy failed: select the link and copy it manually");
-    }
-  };
-
   const sidebarHighlightView: CenterViewMode = isKnowledgeRoute
     ? "library"
-    : isIntegrationsRoute
-      ? "integrations"
-      : isScheduleRoute
-        ? "schedules"
-        : activeView;
-
-  const effectiveActiveToolId = isScheduleRoute
-    ? "schedule-meeting-shipping"
-    : activeToolId;
+    : isRfqsRoute
+      ? "projects"
+      : isIntegrationsRoute
+        ? "integrations"
+        : isScheduleRoute
+          ? "schedules"
+          : isTaxRoute
+            ? "tax"
+            : isMembersRoute
+              ? "members"
+              : isSettingsRoute
+                ? "settings"
+                : activeView;
 
   const commandActions = [
     {
@@ -609,10 +637,30 @@ export function WorkspaceShellProvider({
       },
     },
     {
+      label: "RFQ & Draft Quotes",
+      hint: "Search uploaded RFQs, quote drafts, GSTINs & threads",
+      action: () => {
+        navigateView("projects");
+        setCommandOpen(false);
+      },
+    },
+    {
       label: "Schedule",
-      hint: `${schedules.length} active schedules`,
+      hint: schedulesLoading
+        ? "Loading workspace schedules"
+        : schedules.length > 0
+          ? `${schedules.length} active schedules`
+          : "No upcoming schedules",
       action: () => {
         navigateView("schedules");
+        setCommandOpen(false);
+      },
+    },
+    {
+      label: "Tax & GST Rules",
+      hint: "One-click GST/VAT slabs, currency & approval gates",
+      action: () => {
+        navigateView("tax");
         setCommandOpen(false);
       },
     },
@@ -624,18 +672,30 @@ export function WorkspaceShellProvider({
         setCommandOpen(false);
       },
     },
-    ...(canManageInvitations
-      ? [
-          {
-            label: "Invite Team Member",
-            hint: `${members.length} workspace members`,
-            action: () => {
-              setAddMemberOpen(true);
-              setCommandOpen(false);
-            },
-          },
-        ]
-      : []),
+    {
+      label: canManageInvitations ? "Members & Accessibility" : "Team Directory",
+      hint: `${members.length} workspace members`,
+      action: () => {
+        navigateView("members");
+        setCommandOpen(false);
+      },
+    },
+    {
+      label: "Workspace Settings",
+      hint: "Business model, workspace name & theme",
+      action: () => {
+        navigateView("settings");
+        setCommandOpen(false);
+      },
+    },
+    {
+      label: "Help & Guide",
+      hint: "Workflows, keyboard shortcuts & assistance",
+      action: () => {
+        setHelpOpen(true);
+        setCommandOpen(false);
+      },
+    },
     {
       label: "Toggle Dark / Light Theme",
       hint: "Instant theme switch",
@@ -657,6 +717,9 @@ export function WorkspaceShellProvider({
       baseRoute,
       knowledgeRoute,
       isKnowledgeRoute,
+      rfqsRoute,
+      isRfqsRoute,
+      activeThreadId: activeRouteThreadId,
       workspaceId,
       companyName,
       userName,
@@ -670,10 +733,6 @@ export function WorkspaceShellProvider({
       setMobileInspectorOpen,
       activeView,
       setActiveView,
-      sidebarTab,
-      setSidebarTab,
-      activeToolId,
-      setActiveToolId,
       knowledgeDocs,
       setKnowledgeDocs,
       uploadedCategories,
@@ -684,24 +743,19 @@ export function WorkspaceShellProvider({
       retryWorkspaceVerification,
       markCategoryUploaded,
       schedules,
+      schedulesLoading,
       setSchedules,
       members,
       chatThreads,
       setChatThreads,
-      requireApprovalFirst,
-      setRequireApprovalFirst,
-      alertsEnabled,
-      setAlertsEnabled,
       taxModeIndex,
       setTaxModeIndex,
       commandOpen,
       setCommandOpen,
       upgradeModalOpen,
       setUpgradeModalOpen,
-      walkthroughOpen,
-      setWalkthroughOpen,
-      addMemberOpen,
-      setAddMemberOpen,
+      helpOpen,
+      setHelpOpen,
       showToast,
       askAiInWorkspace,
       registerChatHandlers,
@@ -712,6 +766,9 @@ export function WorkspaceShellProvider({
       baseRoute,
       knowledgeRoute,
       isKnowledgeRoute,
+      rfqsRoute,
+      isRfqsRoute,
+      activeRouteThreadId,
       workspaceId,
       companyName,
       userName,
@@ -721,8 +778,6 @@ export function WorkspaceShellProvider({
       mobileSidebarOpen,
       mobileInspectorOpen,
       activeView,
-      sidebarTab,
-      activeToolId,
       knowledgeDocs,
       uploadedCategories,
       missingRequiredCategories,
@@ -732,15 +787,14 @@ export function WorkspaceShellProvider({
       retryWorkspaceVerification,
       markCategoryUploaded,
       schedules,
+      schedulesLoading,
+      setSchedules,
       members,
       chatThreads,
-      requireApprovalFirst,
-      alertsEnabled,
       taxModeIndex,
       commandOpen,
       upgradeModalOpen,
-      walkthroughOpen,
-      addMemberOpen,
+      helpOpen,
       showToast,
       askAiInWorkspace,
       registerChatHandlers,
@@ -779,15 +833,16 @@ export function WorkspaceShellProvider({
               workspaceSlug={rawSlug}
               isWorkspaceUnlocked={isWorkspaceUnlocked}
               isVerifyingWorkspace={isVerifyingWorkspace}
+              canManageKnowledge={canManageKnowledge}
+              canManageIntegrations={canManageIntegrations}
+              canManageTax={canManageTax}
+              canReadBilling={canReadBilling}
               currentPlanName="Starter Trial"
               threads={chatThreads}
+              activeThreadId={activeRouteThreadId}
               activeView={sidebarHighlightView}
-              activeToolId={effectiveActiveToolId}
-              sidebarTab={sidebarTab}
-              onChangeSidebarTab={setSidebarTab}
               onSelectView={navigateView}
               onNewChat={handleSidebarNewChat}
-              onSelectTool={handleSelectTool}
               onSelectThread={handleSelectThread}
               onOpenPlanModal={() => setUpgradeModalOpen(true)}
               onCloseSidebar={() => setSidebarCollapsed(true)}
@@ -806,43 +861,20 @@ export function WorkspaceShellProvider({
             role={role}
             canInvite={canManageInvitations}
             memberCount={members.length}
-            requireApprovalFirst={requireApprovalFirst}
-            alertsEnabled={alertsEnabled}
+            membersLoading={membersLoading}
             schedules={schedules}
-            onToggleRequireApproval={() => {
-              setRequireApprovalFirst((prev) => {
-                const next = !prev;
-                showToast(
-                  next
-                    ? "Enabled Human Approval First before issuing quotes"
-                    : "Switched to fast draft mode"
-                );
-                return next;
-              });
-            }}
-            onToggleAlerts={() => {
-              setAlertsEnabled((prev) => {
-                const next = !prev;
-                showToast(
-                  next
-                    ? "Calendar, Clock & Email alerts active"
-                    : "Alerts paused"
-                );
-                return next;
-              });
-            }}
+            schedulesLoading={schedulesLoading}
+            activeSection={
+              isMembersRoute ? "members" : isSettingsRoute ? "settings" : null
+            }
             onViewAllReminders={() => navigateView("schedules")}
             onSelectReminder={(sch) => {
               navigateView("schedules");
               showToast(`${sch.dateTimeLabel} · ${sch.title}`);
             }}
-            onOpenWalkthrough={() => setWalkthroughOpen(true)}
-            onTriggerFaqPrompt={() =>
-              askAiInWorkspace(
-                "What can proxipilot do across company Q&A, product lookup in 1 lakh+ rows, formatted emails, approvals, and alarms?"
-              )
-            }
-            onOpenAddMember={() => setAddMemberOpen(true)}
+            onOpenAddMember={() => navigateView("members")}
+            onOpenSettings={() => navigateView("settings")}
+            onOpenHelp={() => setHelpOpen(true)}
             onSignOut={handleSignOut}
           />
 
@@ -904,7 +936,7 @@ export function WorkspaceShellProvider({
 
           {/* Upgrade / Isolated Plan Modal */}
           <AnimatePresence>
-            {upgradeModalOpen ? (
+            {upgradeModalOpen && canReadBilling ? (
               <motion.div
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
@@ -948,7 +980,7 @@ export function WorkspaceShellProvider({
                       type="button"
                       onClick={() => {
                         setUpgradeModalOpen(false);
-                        router.push("/#pricing");
+                        router.push(`${settingsRoute}/billing/plans`);
                       }}
                       className={styles.sendActionBtn}
                     >
@@ -960,214 +992,25 @@ export function WorkspaceShellProvider({
             ) : null}
           </AnimatePresence>
 
-          {/* Walkthrough Modal */}
+          {/* Help Modal */}
           <AnimatePresence>
-            {walkthroughOpen ? (
+            {helpOpen ? (
               <motion.div
+                key="help-modal-backdrop"
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
-                onClick={() => setWalkthroughOpen(false)}
+                onClick={() => setHelpOpen(false)}
                 className={styles.modalOverlayBackdrop}
               >
-                <motion.div
-                  initial={{ opacity: 0, scale: 0.96, y: 8 }}
-                  animate={{ opacity: 1, scale: 1, y: 0 }}
-                  exit={{ opacity: 0, scale: 0.96, y: 8 }}
-                  onClick={(e) => e.stopPropagation()}
-                  className={styles.modalDialogCard}
-                >
-                  <div className={styles.modalHeaderRow}>
-                    <h3>proxipilot Workspace Guide</h3>
-                    <button
-                      type="button"
-                      onClick={() => setWalkthroughOpen(false)}
-                      className={styles.iconGhostBtn}
-                      aria-label="Close walkthrough"
-                    >
-                      <X size={16} aria-hidden="true" />
-                    </button>
-                  </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                    <p className={styles.subViewMeta}>
-                      1. Upload catalogs, policies, offers, rate cards, and FAQs in Knowledge &amp; Catalog.
-                    </p>
-                    <p className={styles.subViewMeta}>
-                      2. Ask questions in Chat or upload an RFQ to build a verified Draft Quote for human sign-off.
-                    </p>
-                    <p className={styles.subViewMeta}>
-                      3. Schedule dispatches, buyer calls, or follow-ups synced with Calendar, Clock, and Email alerts.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setWalkthroughOpen(false)}
-                    className={styles.sendActionBtn}
-                    style={{ alignSelf: "flex-end" }}
-                  >
-                    Got it
-                  </button>
-                </motion.div>
-              </motion.div>
-            ) : null}
-          </AnimatePresence>
-
-          {/* Invite Team Member Modal (server-backed invitations) */}
-          <AnimatePresence>
-            {addMemberOpen ? (
-              <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                onClick={closeAddMember}
-                className={styles.modalOverlayBackdrop}
-              >
-                <motion.div
-                  initial={{ opacity: 0, scale: 0.96, y: 8 }}
-                  animate={{ opacity: 1, scale: 1, y: 0 }}
-                  exit={{ opacity: 0, scale: 0.96, y: 8 }}
-                  onClick={(e) => e.stopPropagation()}
-                  className={styles.modalDialogCard}
-                  role="dialog"
-                  aria-label={`Team members of ${companyName}`}
-                >
-                  <div className={styles.modalHeaderRow}>
-                    <h3>Team · {companyName}</h3>
-                    <button
-                      type="button"
-                      onClick={closeAddMember}
-                      className={styles.iconGhostBtn}
-                      aria-label="Close team members dialog"
-                    >
-                      <X size={16} aria-hidden="true" />
-                    </button>
-                  </div>
-
-                  {canManageInvitations ? (
-                    <form
-                      onSubmit={handleAddMemberSubmit}
-                      style={{ display: "flex", flexDirection: "column", gap: "10px" }}
-                    >
-                      <input
-                        type="email"
-                        required
-                        autoComplete="off"
-                        placeholder="Work email (e.g. rohan@company.com)"
-                        value={newMemberEmail}
-                        onChange={(e) => setNewMemberEmail(e.target.value)}
-                        className={styles.commandInput}
-                        aria-label="Invitee work email"
-                      />
-                      <div style={{ display: "flex", gap: "6px" }}>
-                        {invitableRoles.map((r) => (
-                          <button
-                            key={r}
-                            type="button"
-                            onClick={() => setNewMemberRole(r)}
-                            aria-pressed={newMemberRole === r}
-                            className={`${styles.composerToolBtn} ${
-                              newMemberRole === r ? styles.composerToolBtnActive : ""
-                            }`}
-                            style={{ flex: 1, justifyContent: "center" }}
-                          >
-                            {r === "admin" ? "Admin" : "Member"}
-                          </button>
-                        ))}
-                      </div>
-                      <button
-                        type="submit"
-                        className={styles.sendActionBtn}
-                        disabled={inviteMutation.isPending}
-                      >
-                        <UserPlus size={14} aria-hidden="true" />
-                        <span>{inviteMutation.isPending ? "Creating…" : "Create invitation"}</span>
-                      </button>
-                      {issuedInviteUrl ? (
-                        <div
-                          style={{
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: "6px",
-                            padding: "8px 10px",
-                            borderRadius: "10px",
-                            background: "var(--surface-sheet-muted)",
-                          }}
-                        >
-                          <span className={styles.messageMetaTime}>
-                            Share this link with the invitee. It is shown once, works only for
-                            that verified email, and expires.
-                          </span>
-                          <div style={{ display: "flex", gap: "6px" }}>
-                            <input
-                              readOnly
-                              value={issuedInviteUrl}
-                              onFocus={(e) => e.currentTarget.select()}
-                              className={styles.commandInput}
-                              aria-label="Invitation link"
-                              data-testid="invite-url"
-                            />
-                            <button
-                              type="button"
-                              onClick={copyInviteUrl}
-                              className={styles.iconGhostBtn}
-                              aria-label="Copy invitation link"
-                            >
-                              <Copy size={14} aria-hidden="true" />
-                            </button>
-                          </div>
-                        </div>
-                      ) : null}
-                    </form>
-                  ) : (
-                    <span className={styles.messageMetaTime}>
-                      Your role ({role}) can view members but not invite them.
-                    </span>
-                  )}
-
-                  {canManageInvitations && pendingInvitations.length > 0 ? (
-                    <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-                      <span className={styles.messageMetaTime}>
-                        Pending invitations ({pendingInvitations.length})
-                      </span>
-                      {pendingInvitations.map((inv) => (
-                        <div
-                          key={inv.id}
-                          className={styles.subViewHeaderRow}
-                          style={{
-                            padding: "6px 10px",
-                            borderRadius: "10px",
-                            background: "var(--surface-sheet-muted)",
-                          }}
-                        >
-                          <div style={{ minWidth: 0 }}>
-                            <div className={styles.subViewTitle} style={{ fontSize: "0.78rem" }}>
-                              {inv.email}
-                            </div>
-                            <div className={styles.messageMetaTime}>
-                              {inv.role} · expires {new Date(inv.expiresAt).toLocaleDateString()}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            className={styles.iconGhostBtn}
-                            onClick={() => revokeMutation.mutate(inv.id)}
-                            disabled={revokeMutation.isPending}
-                            aria-label={`Revoke invitation for ${inv.email}`}
-                          >
-                            <X size={14} aria-hidden="true" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  ) : null}
-
-                  <TeamMemberList
-                    members={members}
-                    isLoading={membersQuery.isLoading}
-                    isError={membersQuery.isError}
-                    onToast={showToast}
-                  />
-                </motion.div>
+                <WorkspaceHelpModalContent
+                  companyName={companyName}
+                  workspaceSlug={rawSlug}
+                  role={role}
+                  pathname={pathname}
+                  onClose={() => setHelpOpen(false)}
+                  onShowToast={showToast}
+                />
               </motion.div>
             ) : null}
           </AnimatePresence>
@@ -1198,15 +1041,16 @@ export function WorkspaceShellProvider({
           workspaceSlug={rawSlug}
           isWorkspaceUnlocked={isWorkspaceUnlocked}
           isVerifyingWorkspace={isVerifyingWorkspace}
+          canManageKnowledge={canManageKnowledge}
+          canManageIntegrations={canManageIntegrations}
+          canManageTax={canManageTax}
+          canReadBilling={canReadBilling}
           currentPlanName="Starter Trial"
           threads={chatThreads}
+          activeThreadId={activeRouteThreadId}
           activeView={sidebarHighlightView}
-          activeToolId={effectiveActiveToolId}
-          sidebarTab={sidebarTab}
-          onChangeSidebarTab={setSidebarTab}
           onSelectView={navigateView}
           onNewChat={handleSidebarNewChat}
-          onSelectTool={handleSelectTool}
           onSelectThread={handleSelectThread}
           onOpenPlanModal={() => {
             setMobileSidebarOpen(false);
@@ -1225,36 +1069,311 @@ export function WorkspaceShellProvider({
           role={role}
           canInvite={canManageInvitations}
           memberCount={members.length}
-          requireApprovalFirst={requireApprovalFirst}
-          alertsEnabled={alertsEnabled}
+          membersLoading={membersLoading}
           schedules={schedules}
-          onToggleRequireApproval={() =>
-            setRequireApprovalFirst((prev) => !prev)
+          schedulesLoading={schedulesLoading}
+          activeSection={
+            isMembersRoute ? "members" : isSettingsRoute ? "settings" : null
           }
-          onToggleAlerts={() => setAlertsEnabled((prev) => !prev)}
           onViewAllReminders={() => navigateView("schedules")}
           onSelectReminder={(sch) => {
             navigateView("schedules");
             showToast(`${sch.dateTimeLabel} · ${sch.title}`);
           }}
-          onOpenWalkthrough={() => {
-            setMobileInspectorOpen(false);
-            setWalkthroughOpen(true);
-          }}
-          onTriggerFaqPrompt={() => {
-            setMobileInspectorOpen(false);
-            askAiInWorkspace(
-              "What can proxipilot do across company Q&A, product lookup in 1 lakh+ rows, formatted emails, approvals, and alarms?"
-            );
-          }}
           onOpenAddMember={() => {
             setMobileInspectorOpen(false);
-            setAddMemberOpen(true);
+            navigateView("members");
+          }}
+          onOpenSettings={() => {
+            setMobileInspectorOpen(false);
+            navigateView("settings");
+          }}
+          onOpenHelp={() => {
+            setMobileInspectorOpen(false);
+            setHelpOpen(true);
           }}
           onSignOut={handleSignOut}
           onCloseDrawer={() => setMobileInspectorOpen(false)}
         />
       </MotionConfig>
     </WorkspaceShellContext.Provider>
+  );
+}
+
+type HelpModalView = "menu" | "help-center" | "terms" | "privacy" | "bug";
+
+function WorkspaceHelpModalContent({
+  companyName,
+  workspaceSlug,
+  role,
+  pathname,
+  onClose,
+  onShowToast,
+}: {
+  companyName: string;
+  workspaceSlug: string;
+  role: WorkspaceRole;
+  pathname: string;
+  onClose: () => void;
+  onShowToast: (message: string) => void;
+}) {
+  const [view, setView] = React.useState<HelpModalView>("menu");
+  const [bugDetails, setBugDetails] = React.useState("");
+  const [copiedReport, setCopiedReport] = React.useState(false);
+
+  const viewTitle =
+    view === "help-center"
+      ? "Help center"
+      : view === "terms"
+        ? "Terms of Service"
+        : view === "privacy"
+          ? "Privacy Policy"
+          : view === "bug"
+            ? "Report a bug"
+            : "Help";
+
+  const handleCopyBugReport = async () => {
+    const trimmed = bugDetails.trim();
+    if (!trimmed) {
+      onShowToast("Please describe the issue before copying.");
+      return;
+    }
+
+    const reportText = [
+      "ProxiPilot Workspace Bug Report",
+      `Workspace: ${companyName} (${workspaceSlug})`,
+      `Role: ${role}`,
+      `Route: ${pathname}`,
+      `Timestamp: ${new Date().toISOString()}`,
+      "",
+      "Issue Details:",
+      trimmed,
+    ].join("\n");
+
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(reportText);
+      }
+      setCopiedReport(true);
+      onShowToast("Bug report copied to clipboard.");
+      window.setTimeout(() => setCopiedReport(false), 2200);
+    } catch {
+      onShowToast("Could not access clipboard. Please copy the details manually.");
+    }
+  };
+
+  return (
+    <motion.div
+      initial={{ opacity: 0, scale: 0.96, y: 8 }}
+      animate={{ opacity: 1, scale: 1, y: 0 }}
+      exit={{ opacity: 0, scale: 0.96, y: 8 }}
+      onClick={(e) => e.stopPropagation()}
+      className={`${styles.helpModalCard} ${
+        view !== "menu" ? styles.helpModalCardExpanded : ""
+      }`}
+      role="dialog"
+      aria-label={viewTitle}
+    >
+      <div className={styles.helpMenuHeader}>
+        <div className={styles.helpMenuHeaderTitle}>
+          {view !== "menu" ? (
+            <button
+              type="button"
+              onClick={() => setView("menu")}
+              className={styles.iconGhostBtn}
+              aria-label="Back to help menu"
+            >
+              <ArrowLeft size={16} aria-hidden="true" />
+            </button>
+          ) : null}
+          <h3>{viewTitle}</h3>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className={styles.iconGhostBtn}
+          aria-label="Close help dialog"
+        >
+          <X size={16} aria-hidden="true" />
+        </button>
+      </div>
+
+      {view === "menu" ? (
+        <div className={styles.helpMenuList} role="menu" aria-label="Help options">
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => setView("help-center")}
+            className={styles.helpMenuItemBtn}
+          >
+            <span className={styles.helpMenuItemLeft}>
+              <HelpCircle size={17} aria-hidden="true" />
+              <span>Help center</span>
+            </span>
+            <ChevronRight size={14} className={styles.helpMenuChevron} aria-hidden="true" />
+          </button>
+
+          <div className={styles.helpMenuDivider} role="separator" />
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => setView("terms")}
+            className={styles.helpMenuItemBtn}
+          >
+            <span className={styles.helpMenuItemLeft}>
+              <FileText size={17} aria-hidden="true" />
+              <span>Terms of Service</span>
+            </span>
+            <ChevronRight size={14} className={styles.helpMenuChevron} aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => setView("privacy")}
+            className={styles.helpMenuItemBtn}
+          >
+            <span className={styles.helpMenuItemLeft}>
+              <Info size={17} aria-hidden="true" />
+              <span>Privacy Policy</span>
+            </span>
+            <ChevronRight size={14} className={styles.helpMenuChevron} aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => setView("bug")}
+            className={styles.helpMenuItemBtn}
+          >
+            <span className={styles.helpMenuItemLeft}>
+              <Bug size={17} aria-hidden="true" />
+              <span>Report a bug</span>
+            </span>
+            <ChevronRight size={14} className={styles.helpMenuChevron} aria-hidden="true" />
+          </button>
+        </div>
+      ) : null}
+
+      {view === "help-center" ? (
+        <div className={styles.helpSubviewBody}>
+          <div className={styles.helpInfoCard}>
+            <div className={styles.helpInfoTitle}>1. Knowledge &amp; Catalog</div>
+            <p className={styles.subViewMeta}>
+              Upload price lists, spreadsheets, company profile details, policies, offers, and service rate cards so responses stay grounded.
+            </p>
+          </div>
+          <div className={styles.helpInfoCard}>
+            <div className={styles.helpInfoTitle}>2. Sales Q&amp;A &amp; Quotations</div>
+            <p className={styles.subViewMeta}>
+              Ask in English or Hinglish, attach RFQs, confirm product quantities and buyer details, and generate finalized quotation PDFs.
+            </p>
+          </div>
+          <div className={styles.helpInfoCard}>
+            <div className={styles.helpInfoTitle}>3. Members, Roles &amp; Settings</div>
+            <p className={styles.subViewMeta}>
+              Assign Admin or Member access in Members &amp; Accessibility, manage 2FA and password recovery in Settings, and track tasks in Schedule.
+            </p>
+          </div>
+          <div style={{ display: "flex", justifyContent: "flex-end", paddingTop: "2px" }}>
+            <button type="button" onClick={onClose} className={styles.sendActionBtn}>
+              Done
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {view === "terms" ? (
+        <div className={styles.helpSubviewBody}>
+          <div className={styles.helpInfoCard}>
+            <div className={styles.helpInfoTitle}>Authorized Workspace Access</div>
+            <p className={styles.subViewMeta}>
+              Access to {companyName} is limited to verified organization members under the Owner, Admin, and Member permissions configured in workspace settings.
+            </p>
+          </div>
+          <div className={styles.helpInfoCard}>
+            <div className={styles.helpInfoTitle}>Content &amp; Quotation Verification</div>
+            <p className={styles.subViewMeta}>
+              Your organization retains ownership of all uploaded files, catalogs, and customer quotes. Review pricing, taxes, and commercial terms before sending external documents.
+            </p>
+          </div>
+          <div style={{ display: "flex", justifyContent: "flex-end", paddingTop: "2px" }}>
+            <button type="button" onClick={onClose} className={styles.sendActionBtn}>
+              Done
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {view === "privacy" ? (
+        <div className={styles.helpSubviewBody}>
+          <div className={styles.helpInfoCard}>
+            <div className={styles.helpInfoTitle}>Workspace Data Isolation</div>
+            <p className={styles.subViewMeta}>
+              Uploaded catalogs, conversations, schedules, and quotation artifacts are scoped per organization in isolated PostgreSQL records and private object storage.
+            </p>
+          </div>
+          <div className={styles.helpInfoCard}>
+            <div className={styles.helpInfoTitle}>Security &amp; Permanent Removal</div>
+            <p className={styles.subViewMeta}>
+              Sessions are protected by verified cookies and configurable 2FA. Workspace Owners can export data or permanently delete all organization records in Settings.
+            </p>
+          </div>
+          <div style={{ display: "flex", justifyContent: "flex-end", paddingTop: "2px" }}>
+            <button type="button" onClick={onClose} className={styles.sendActionBtn}>
+              Done
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {view === "bug" ? (
+        <div className={styles.helpSubviewBody}>
+          <div className={styles.helpDiagnosticPill}>
+            Workspace: <strong>{companyName}</strong> ({workspaceSlug}) · Role:{" "}
+            <strong>{role}</strong> · Page: <strong>{pathname}</strong>
+          </div>
+          <textarea
+            value={bugDetails}
+            onChange={(e) => setBugDetails(e.target.value)}
+            placeholder="Describe what happened, what you expected, and steps to reproduce..."
+            className={styles.helpBugTextarea}
+            aria-label="Describe the bug"
+          />
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "flex-end",
+              gap: "8px",
+              flexWrap: "wrap",
+            }}
+          >
+            <button
+              type="button"
+              onClick={handleCopyBugReport}
+              className={styles.composerToolBtn}
+              style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
+            >
+              {copiedReport ? (
+                <>
+                  <Check size={14} aria-hidden="true" />
+                  <span>Copied Report</span>
+                </>
+              ) : (
+                <>
+                  <Copy size={14} aria-hidden="true" />
+                  <span>Copy Bug Report</span>
+                </>
+              )}
+            </button>
+            <button type="button" onClick={onClose} className={styles.sendActionBtn}>
+              Done
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </motion.div>
   );
 }

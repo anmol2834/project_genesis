@@ -1,8 +1,12 @@
-import type { TraceStepItem } from "../ai-elements/chain-of-thought";
 import type { AgentToolCallItem } from "../ai-elements/tool";
-import type { SourceCitationRef } from "../ai-elements/sources";
 import type { PlanTaskItem } from "../ai-elements/plan";
 import type { FileTreeNode } from "../ai-elements/artifacts";
+import type {
+  BrowseCatalogItemView,
+  PresentationTableData,
+  TurnPresentation,
+  WorkflowInteractionContract,
+} from "@/lib/conversations/api";
 
 export interface QuoteLineItem {
   id: string;
@@ -32,6 +36,8 @@ export interface FormattedEmailDraft {
   subject: string;
   toneLabel: string;
   bodyLines: readonly string[];
+  inlineTable?: PresentationTableData | null;
+  copyText?: string;
 }
 
 export interface ScheduleReminderItem {
@@ -109,14 +115,15 @@ export interface WorkspaceMessage {
     durationLabel: string;
     steps: readonly string[];
   };
-  chainOfThought?: readonly TraceStepItem[];
   toolCalls?: readonly AgentToolCallItem[];
   plan?: {
     title: string;
     subtitle?: string;
     items: readonly PlanTaskItem[];
   };
-  sources?: readonly SourceCitationRef[];
+  browseItems?: readonly BrowseCatalogItemView[];
+  workflow?: WorkflowInteractionContract | null;
+  threadId?: string | null;
   fileTree?: {
     folderName: string;
     files: readonly FileTreeNode[];
@@ -135,6 +142,7 @@ export interface WorkspaceMessage {
   hasCheckpoint?: boolean;
   /** Real persisted turn metadata from /api/v1/workspaces/:id/conversations */
   turnId?: string;
+  animateTypewriter?: boolean;
   effectiveAudience?: "buyer" | "internal";
   progressLabel?: string;
   errorMessage?: string | null;
@@ -142,12 +150,13 @@ export interface WorkspaceMessage {
   rfqJobId?: string | null;
   evidenceIds?: readonly string[];
   turnStatus?: string;
+  presentation?: TurnPresentation;
 }
 
 export interface WorkspaceToolItem {
   id: string;
   label: string;
-  iconKey: "search" | "calendar" | "shield-check" | "bell" | "percent";
+  iconKey: "search" | "calendar" | "bell" | "percent";
   promptSeed: string;
 }
 
@@ -375,36 +384,19 @@ export interface ChatThreadSummary {
   title: string;
   preview: string;
   timestamp: string;
+  createdByName?: string | null;
+  createdByRole?: string | null;
+  isOwnThread?: boolean;
+  canReply?: boolean;
 }
 
 export const SIDEBAR_WORKFLOWS: readonly WorkspaceToolItem[] = [
-  {
-    id: "company-product-qa",
-    label: "Product & Company Q&A",
-    iconKey: "search",
-    promptSeed:
-      "Find high-torque 48V actuator for heavy conveyor from our Excel catalogue with full specs and approved price.",
-  },
   {
     id: "schedule-meeting-shipping",
     label: "Schedule",
     iconKey: "calendar",
     promptSeed:
       "Schedule shipping dispatch and buyer review call tomorrow at 11:00 AM with Google Calendar, clock, and email alarms.",
-  },
-  {
-    id: "approval-queue",
-    label: "Human Approval Queue",
-    iconKey: "shield-check",
-    promptSeed:
-      "Show pending quotation drafts awaiting human sign-off before final issuance.",
-  },
-  {
-    id: "follow-up-reminders",
-    label: "Follow-up Reminders",
-    iconKey: "bell",
-    promptSeed:
-      "Set a 48-hour follow-up reminder via Email and Clock alarm for unconfirmed client drafts.",
   },
   {
     id: "tax-gst-rules",
@@ -584,54 +576,6 @@ export const INITIAL_QUOTE_PROJECTS: readonly QuoteProjectItem[] = [
   },
 ];
 
-export const INITIAL_SCHEDULES: readonly ScheduleReminderItem[] = [
-  {
-    id: "sch-1",
-    title: "Dispatch 4× Actuator Units (Bharat Heavy)",
-    kind: "Shipping",
-    dateTimeLabel: "Today · 4:00 PM",
-    participantOrClient: "Bharat Heavy Logistics Gate-3",
-    alarms: { googleCalendar: true, clockAlarm: true, emailReminder: true },
-    status: "Scheduled",
-  },
-  {
-    id: "sch-2",
-    title: "Buyer Call: Q4 SLA Rate Review",
-    kind: "Meeting",
-    dateTimeLabel: "Today · 4:00 PM",
-    participantOrClient: "priya.nair@tara-studio.in",
-    alarms: { googleCalendar: true, clockAlarm: true, emailReminder: false },
-    status: "Scheduled",
-  },
-  {
-    id: "sch-3",
-    title: "Follow-up on DRF-2026-1042 Approval",
-    kind: "Follow-up",
-    dateTimeLabel: "Today · 4:00 PM",
-    participantOrClient: "arjun.mehta@bharatheavy.in",
-    alarms: { googleCalendar: false, clockAlarm: true, emailReminder: true },
-    status: "Active",
-  },
-  {
-    id: "sch-4",
-    title: "Site Inspection Checklist Follow-up",
-    kind: "Follow-up",
-    dateTimeLabel: "Tomorrow · 10:30 AM",
-    participantOrClient: "ops@sahafield.in",
-    alarms: { googleCalendar: true, clockAlarm: true, emailReminder: true },
-    status: "Active",
-  },
-  {
-    id: "sch-5",
-    title: "Quarterly Price Card Expiry Alert",
-    kind: "Follow-up",
-    dateTimeLabel: "Fri · 11:00 AM",
-    participantOrClient: "Finance & Sales Ops",
-    alarms: { googleCalendar: true, clockAlarm: false, emailReminder: true },
-    status: "Active",
-  },
-];
-
 export const INITIAL_INTEGRATIONS: readonly WorkspaceIntegrationItem[] = [
   {
     id: "int-hubspot",
@@ -764,12 +708,6 @@ export const CHAT_HISTORY_SEED: readonly ChatThreadSummary[] = [
   },
 ];
 
-export const MODEL_OPTIONS = [
-  { id: "proxipilot-2.4", label: "proxipilot 2.4", badge: "Cited" },
-  { id: "proxipilot-fast", label: "proxipilot Fast", badge: "Search" },
-  { id: "proxipilot-audit", label: "proxipilot Audit", badge: "Strict" },
-] as const;
-
 export const OUTPUT_FORMATS = [
   "Auto (Smart Output)",
   "Quote Draft → PDF",
@@ -862,20 +800,6 @@ export function buildAssistantReply(
           "Loaded Knowledge Index, Email Drafter, Draft→Quote Pipeline, and Alarm Scheduler.",
         ],
       },
-      sources: [
-        {
-          id: "src-greet-1",
-          label: "Master_Product_Catalog_142k.xlsx",
-          location: "1,42,800 SKUs indexed",
-          excerpt: "Instant lexical & semantic lookup across full catalogue.",
-        },
-        {
-          id: "src-greet-2",
-          label: "Enterprise_Master_SLA_2026.pdf",
-          location: "Company Rules",
-          excerpt: `Governance active: ${approvalRule}.`,
-        },
-      ],
       suggestions: [
         "Find 48V conveyor actuator in Excel catalog",
         "Analyze RFQ → Draft for approval",
@@ -989,14 +913,6 @@ export function buildAssistantReply(
           outputSummary: "formatted=true, slaClausesVerified=2",
         },
       ],
-      sources: [
-        {
-          id: "src-mail-1",
-          label: "Enterprise_Master_SLA_2026.pdf",
-          location: "Section 2 · Delivery & Validity",
-          excerpt: "Standard dispatch 4 business days · Quote validity 15 days.",
-        },
-      ],
       suggestions: [
         "Schedule follow-up reminder in 48 hours",
         "Prepare Draft Quote for approval",
@@ -1055,20 +971,6 @@ export function buildAssistantReply(
           "Cross-checked unit pricing against Q4_Approved_Rate_Card.xlsx.",
         ],
       },
-      chainOfThought: [
-        {
-          id: "cat-1",
-          label: "Indexed 1,42,800 catalogue rows",
-          detail: "Master_Product_Catalog_142k.xlsx scanned in 42ms",
-          status: "complete",
-        },
-        {
-          id: "cat-2",
-          label: "Matched exact + compatible hardware",
-          detail: "Returned ACT-48V-IND (Row 48,912) & MNT-KIT-09 (Row 48,919)",
-          status: "complete",
-        },
-      ],
       toolCalls: [
         {
           id: "tool-cat-1",
@@ -1076,14 +978,6 @@ export function buildAssistantReply(
           status: "completed",
           inputSummary: `query="${prompt.slice(0, 44)}", rows="1,42,800"`,
           outputSummary: "matches=2, exactRows=[48912, 48919], latencyMs=42",
-        },
-      ],
-      sources: [
-        {
-          id: "src-cat-1",
-          label: "Master_Product_Catalog_142k.xlsx",
-          location: "Rows 48,912–48,919",
-          excerpt: "48V High-Torque Flange Actuator + compatible bracket kit specs.",
         },
       ],
       suggestions: [
@@ -1179,20 +1073,6 @@ export function buildAssistantReply(
         description: `Review Draft DRF-2026-1042 pricing below. Click Approve & Issue to lock and generate the official Final Quotation PDF.`,
         status: "pending",
       },
-      sources: [
-        {
-          id: "q-src-1",
-          label: "Master_Product_Catalog_142k.xlsx",
-          location: "Row 48,912",
-          excerpt: "ACT-48V-IND verified unit rate ₹8,400.",
-        },
-        {
-          id: "q-src-2",
-          label: "Spend_Policy_Approval_Matrix.pdf",
-          location: "Page 2",
-          excerpt: "Human approval required prior to releasing quotes above ₹30,000.",
-        },
-      ],
       suggestions: [
         "Draft buyer email to accompany this draft",
         "Schedule follow-up alarm in 2 days",
@@ -1218,14 +1098,6 @@ export function buildAssistantReply(
         status: "completed",
         inputSummary: `query="${prompt.slice(0, 48)}", company="${companyName}"`,
         outputSummary: "matchedDocs=2, verified=true",
-      },
-    ],
-    sources: [
-      {
-        id: "gen-src-1",
-        label: "Enterprise_Master_SLA_2026.pdf",
-        location: "Page 4",
-        excerpt: "Dispatch window, SLA turnaround & escalation rules.",
       },
     ],
     suggestions: [

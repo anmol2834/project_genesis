@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { resetCsrfToken } from "../../api/client";
-import { fetchIndexStatus, lookupPrice, replayJob, searchKnowledge } from "../operations";
+import { fetchIndexStatus, replayJob } from "../operations";
 import type { KnowledgeScope } from "../adapter";
 
 const scope: KnowledgeScope = {
@@ -42,18 +42,6 @@ describe("knowledge operations client", () => {
     assert.equal(calls.length, 1);
     assert.match(calls[0].url, /\/workspaces\/ws%2F\.\.%2Fother\/knowledge\/index-status$/);
     assert.equal(calls[0].init?.credentials, "include");
-  });
-
-  it("sends the question as a query parameter with the projection", async () => {
-    const calls = stubFetch({ "retrieval/": { status: "not_found" } });
-    await lookupPrice(scope, { q: "M-42 ka price kya hai?", projection: "buyer" });
-    await searchKnowledge(scope, { q: "drone", projection: "internal", k: 5 });
-    const price = new URL(calls[0].url, "http://x");
-    assert.equal(price.searchParams.get("q"), "M-42 ka price kya hai?");
-    assert.equal(price.searchParams.get("projection"), "buyer");
-    const search = new URL(calls[1].url, "http://x");
-    assert.equal(search.searchParams.get("projection"), "internal");
-    assert.equal(search.searchParams.get("k"), "5");
   });
 
   it("attaches the in-memory CSRF token to replay and never puts it in the URL", async () => {

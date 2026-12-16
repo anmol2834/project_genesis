@@ -1,0 +1,1025 @@
+import { apiRequest, buildProxyUrl } from "@/lib/api/client";
+import type { Audience } from "@/lib/conversations/api";
+
+export interface StockCheckCardView {
+  entityId: string;
+  itemCode: string;
+  itemTitle: string;
+  entityKind: string;
+  location: string;
+  basis: "available_to_sell" | "physical_on_hand" | "service_capacity";
+  unit: string;
+  requestedQuantity: string | null;
+  availableQuantity: string | null;
+  sourceKind: "manual_staff" | "erp_sync" | "catalog_import" | "unreported";
+  verifiedBy: string | null;
+  verifiedByName: string | null;
+  verifiedAt: string | null;
+  freshnessHours: number;
+  isStale: boolean;
+  erpConflictFlagged: boolean;
+  erpAuthoritativeQuantity: string | null;
+  revision: number;
+  observationId: string | null;
+  shortfallQuantity: string | null;
+  shortfallOptions: string[];
+}
+
+export interface WorkspaceTaxSettingsView {
+  workspaceId: string;
+  configured: boolean;
+  taxMode: string;
+  defaultRate: string | null;
+  taxLabel: string;
+  taxInclusive: boolean;
+  defaultCurrency: string | null;
+  approvalThresholdAmount: string | null;
+  requireManagerApproval: boolean;
+  enforceSeparationOfDuties: boolean;
+  revision: number;
+  updatedAt: string | null;
+}
+
+export interface QuoteReviewSummary {
+  id: string;
+  thread_id: string | null;
+  rfq_job_id: string | null;
+  buyer_name: string | null;
+  buyer_scope: string | null;
+  effective_audience: Audience;
+  currency: string | null;
+  status: string;
+  revision: number;
+  totals_json: CommercialTotalsView;
+  unresolved_decisions: UnresolvedDecisionView[];
+  line_count: number;
+  draft_count: number;
+  updated_at: string;
+  created_at: string;
+}
+
+export interface CommercialTotalsView {
+  currency: string | null;
+  mixedCurrencies?: string[];
+  grossSubtotal?: string | null;
+  subtotal: string | null;
+  discountTotal: string | null;
+  taxConfirmed: boolean;
+  taxInclusive?: boolean;
+  taxLabel: string;
+  taxRate: string | null;
+  taxAmount: string | null;
+  grandTotal: string | null;
+  unconfirmedReasons?: string[];
+}
+
+export interface UnresolvedDecisionView {
+  lineId: string;
+  ordinal: number;
+  code: string;
+  severity: "blocking" | "warning";
+  message: string;
+}
+
+export interface QuoteReviewLineView {
+  id: string;
+  ordinal: number;
+  requirementText: string;
+  rfqLineId: string | null;
+  entityId: string | null;
+  itemCode: string | null;
+  itemTitle: string | null;
+  itemKind: string;
+  requestedQuantity: string | null;
+  quotedQuantity: string | null;
+  unit: string | null;
+  billingBasis: string | null;
+  unitPrice: string | null;
+  currency: string | null;
+  discountPct: string;
+  lineSubtotal: string | null;
+  stockStatus: string;
+  stockObservationId: string | null;
+  stockBasis?: string | null;
+  stockIsStale?: boolean;
+  stockVerifiedAt?: string | null;
+  location?: string;
+  siteName?: string | null;
+  shortfallResolution?: string | null;
+  unitConflictReason?: string | null;
+  priceEvidenceId: string | null;
+  sourceVersionId: string | null;
+  excluded: boolean;
+  excludedAcknowledged: boolean;
+  overrideReason: string | null;
+  gapReason: string | null;
+  status: "verified" | "conditional" | "needs_decision" | "excluded" | "unresolved";
+}
+
+export interface QuoteReviewDetail {
+  id: string;
+  threadId: string | null;
+  rfqJobId: string | null;
+  buyerName: string | null;
+  buyerScope: string | null;
+  buyerDetails?: Record<string, string | null | undefined>;
+  sellerProfile?: {
+    legalName: string;
+    tradingName?: string | null;
+    address?: string | null;
+    cityStateZip?: string | null;
+    country?: string | null;
+    email?: string | null;
+    phone?: string | null;
+    website?: string | null;
+    taxId?: string | null;
+    registrationLabel?: string | null;
+  };
+  effectiveAudience: Audience;
+  currency: string | null;
+  locale?: string;
+  templateId?: string;
+  templateVersion?: string;
+  templateSelectionReason?: string | null;
+  templateSelectionMode?: "auto" | "user_selected";
+  sellerLogoAssetId?: string | null;
+  sellerLogoSkipped?: boolean;
+  status: string;
+  revision: number;
+  terms: {
+    validityDays?: number;
+    paymentTerms?: string;
+    deliveryTerms?: string;
+    warrantyTerms?: string;
+    notes?: string;
+  };
+  unresolvedDecisions: UnresolvedDecisionView[];
+  totals: CommercialTotalsView;
+  lines: QuoteReviewLineView[];
+  drafts: Array<{
+    id: string;
+    versionNumber: number;
+    draftCode: string;
+    approvalStatus: string;
+    snapshotDigest: string;
+    templateId?: string;
+    templateVersion?: string;
+    pdfStatus?: "queued" | "rendering" | "ready" | "failed";
+    pdfPageCount?: number | null;
+    pdfSizeBytes?: number | null;
+    pdfRenderMs?: number | null;
+    pdfError?: string | null;
+    totals: CommercialTotalsView;
+    createdAt: string;
+  }>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PrepareConfirmationResponse {
+  challengeId: string;
+  reviewId: string;
+  expectedRevision: number;
+  snapshotDigest: string;
+  expiresAt: string;
+  requiresExplicitConfirmation: true;
+  approvalPolicy: { required: boolean; reason: string };
+  warnings: UnresolvedDecisionView[];
+  snapshot: {
+    reviewId: string;
+    revision: number;
+    effectiveAudience: Audience;
+    buyerName: string | null;
+    currency: string | null;
+    includedLines: Array<{
+      id: string;
+      ordinal: number;
+      itemCode: string | null;
+      itemTitle: string | null;
+      requirementText: string;
+      quotedQuantity: string | null;
+      unit: string | null;
+      unitPrice: string | null;
+      discountPct: string;
+      lineSubtotal: string | null;
+      stockStatus: string;
+    }>;
+    excludedLines: Array<{ id: string; ordinal: number; requirementText: string; reason: string }>;
+    totals: CommercialTotalsView;
+  };
+}
+
+export interface ConfirmDraftResponse {
+  idempotentReplay: boolean;
+  draft: {
+    id: string;
+    reviewId: string;
+    versionNumber: number;
+    draftCode: string;
+    templateId?: string;
+    templateVersion?: string;
+    approvalStatus: string;
+    approvalId?: string | null;
+    approvalPolicyReason?: string;
+    snapshotDigest: string;
+    pdfStatus?: "queued" | "rendering" | "ready" | "failed";
+    pdfPageCount?: number | null;
+    pdfSizeBytes?: number | null;
+    pdfRenderMs?: number | null;
+    pdfError?: string | null;
+    totals: CommercialTotalsView;
+    createdAt: string;
+  };
+}
+
+export interface TemplateGalleryItem {
+  id: string;
+  number: number;
+  name: string;
+  version: string;
+  bestFit: string;
+  composition: string;
+  orientation: "portrait" | "landscape";
+  accentHex: string;
+  compatible: boolean;
+  incompatibilityReason: string | null;
+  score: number;
+}
+
+export interface TemplateSelectionResponse {
+  selectedId: string;
+  version?: string;
+  mode?: "auto" | "user_selected";
+  reason: string;
+  alternatives: string[];
+  gallery: TemplateGalleryItem[];
+}
+
+export interface SellerLogoResolution {
+  status: "present" | "absent" | "transient_error";
+  message?: string;
+  metadata?: {
+    id: string;
+    sha256: string;
+    contentType: string;
+    sizeBytes: number;
+    widthPx: number;
+    heightPx: number;
+    createdAt: string;
+  };
+  logo?: {
+    assetId?: string | null;
+    sha256: string;
+    contentType: string;
+    dataUri: string;
+    widthPx: number;
+    heightPx: number;
+  };
+}
+
+export interface DraftPdfStatusView {
+  draftId: string;
+  draftCode: string;
+  versionNumber: number;
+  templateId: string;
+  approvalStatus: string;
+  pdfStatus: "queued" | "rendering" | "ready" | "failed";
+  pageCount: number | null;
+  sizeBytes: number | null;
+  renderMs: number | null;
+  error: string | null;
+  attempts: number;
+  renderedAt: string | null;
+  fileName: string;
+}
+
+export interface QuoteDraftSummary {
+  id: string;
+  review_id: string;
+  version_number: number;
+  draft_code: string;
+  effective_audience: Audience;
+  buyer_name: string | null;
+  currency: string | null;
+  approval_status: string;
+  snapshot_digest: string;
+  totals_json: CommercialTotalsView;
+  created_at: string;
+}
+
+export interface QuoteApprovalItem {
+  id: string;
+  draft_version_id: string;
+  review_id: string;
+  thread_id?: string | null;
+  rfq_job_id?: string | null;
+  draft_code: string;
+  version_number: number;
+  buyer_name: string | null;
+  currency: string | null;
+  totals_json: CommercialTotalsView;
+  effective_audience: Audience;
+  template_id?: string | null;
+  pdf_status?: string | null;
+  requested_by: string | null;
+  requester_email: string | null;
+  requester_name: string | null;
+  reviewer_id: string | null;
+  reviewer_email: string | null;
+  reviewer_name: string | null;
+  status: "pending" | "approved" | "rejected" | "revision_requested" | "invalidated";
+  policy_reason: string;
+  decision_note: string | null;
+  decided_at: string | null;
+  created_at: string;
+}
+
+function randomKey(prefix: string): string {
+  const rand =
+    typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID().replace(/-/g, "").slice(0, 16)
+      : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}_${rand}`;
+}
+
+export function formatCurrencyAmount(amount: string | number | null | undefined, currency?: string | null): string {
+  if (amount === null || amount === undefined || amount === "") return "Unverified";
+  const num = Number(amount);
+  if (!Number.isFinite(num)) return String(amount);
+  const code = (currency || "").trim().toUpperCase();
+  if (code === "INR") {
+    return `₹${new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(num)}`;
+  }
+  const formatted = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(num);
+  return code ? `${code} ${formatted}` : formatted;
+}
+
+/* ---------------- Pricing / Stock / Tax Settings ---------------- */
+
+export function getStockSnapshot(
+  workspaceId: string,
+  entityId: string,
+  params?: { location?: string; requestedQuantity?: string | null; projection?: Audience },
+): Promise<StockCheckCardView> {
+  const qs = new URLSearchParams();
+  if (params?.location) qs.set("location", params.location);
+  if (params?.requestedQuantity) qs.set("requestedQuantity", params.requestedQuantity);
+  if (params?.projection) qs.set("projection", params.projection);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiRequest<StockCheckCardView>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/pricing/stock/${encodeURIComponent(entityId)}${suffix}`,
+  );
+}
+
+export function recordStockDecision(
+  workspaceId: string,
+  input: {
+    entityId: string;
+    action: "continue" | "skip";
+    quantity?: string | number | null;
+    requestedQuantity?: string | number | null;
+    location?: string;
+    basis?: "available_to_sell" | "physical_on_hand" | "service_capacity";
+    unit?: string;
+    expectedRevision?: number;
+    idempotencyKey?: string;
+    threadId?: string | null;
+    rfqLineId?: string | null;
+    notes?: string | null;
+  },
+): Promise<{
+  action: "continue" | "skip";
+  deferred: boolean;
+  observationId: string | null;
+  snapshot: StockCheckCardView;
+}> {
+  return apiRequest(`/workspaces/${encodeURIComponent(workspaceId)}/pricing/stock/decisions`, {
+    method: "POST",
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: input.idempotencyKey ?? randomKey("stock"),
+    }),
+  });
+}
+
+export function getWorkspaceTaxSettings(workspaceId: string): Promise<WorkspaceTaxSettingsView> {
+  return apiRequest<WorkspaceTaxSettingsView>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/pricing/tax-settings`,
+  );
+}
+
+export function updateWorkspaceTaxSettings(
+  workspaceId: string,
+  input: {
+    configured?: boolean;
+    taxMode: string;
+    defaultRate?: number | string | null;
+    taxLabel: string;
+    taxInclusive?: boolean;
+    defaultCurrency?: string | null;
+    approvalThresholdAmount?: number | string | null;
+    requireManagerApproval?: boolean;
+    enforceSeparationOfDuties?: boolean;
+    expectedRevision?: number;
+  },
+): Promise<WorkspaceTaxSettingsView> {
+  return apiRequest<WorkspaceTaxSettingsView>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/pricing/tax-settings`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+/* ---------------- Quotations & Explicit Confirmation ---------------- */
+
+export function listQuoteReviews(workspaceId: string, audience: Audience): Promise<QuoteReviewSummary[]> {
+  return apiRequest<QuoteReviewSummary[]>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/reviews?audience=${audience}`,
+  );
+}
+
+export function getQuoteReview(workspaceId: string, reviewId: string, audience: Audience): Promise<QuoteReviewDetail> {
+  return apiRequest<QuoteReviewDetail>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/reviews/${encodeURIComponent(reviewId)}?audience=${audience}`,
+  );
+}
+
+export function createQuoteReview(
+  workspaceId: string,
+  input: {
+    threadId?: string | null;
+    rfqJobId?: string | null;
+    buyerName?: string | null;
+    buyerScope?: string | null;
+    audience: Audience;
+    currency?: string | null;
+    lines?: Array<{
+      requirementText: string;
+      entityId?: string | null;
+      itemCode?: string | null;
+      itemTitle?: string | null;
+      requestedQuantity?: string | null;
+      quotedQuantity?: string | null;
+      unit?: string | null;
+      discountPct?: number;
+    }>;
+  },
+): Promise<QuoteReviewDetail> {
+  return apiRequest<QuoteReviewDetail>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/reviews`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+export function patchQuoteReview(
+  workspaceId: string,
+  reviewId: string,
+  input: {
+    expectedRevision: number;
+    audience: Audience;
+    buyerName?: string | null;
+    buyerScope?: string | null;
+    buyerDetails?: Record<string, string | null | undefined>;
+    templateId?: string;
+    sellerLogoSkipped?: boolean;
+    sellerLogoAssetId?: string | null;
+    locale?: string;
+    cancel?: boolean;
+    terms?: {
+      validityDays?: number;
+      paymentTerms?: string;
+      deliveryTerms?: string;
+      warrantyTerms?: string;
+      notes?: string;
+    };
+    lineUpdates?: Array<{
+      lineId: string;
+      entityId?: string | null;
+      quotedQuantity?: string | null;
+      unit?: string | null;
+      location?: string;
+      siteName?: string | null;
+      shortfallResolution?: "partial" | "alternative" | "other_location" | "lead_time" | "defer" | null;
+      discountPct?: number;
+      excluded?: boolean;
+      excludedAcknowledged?: boolean;
+      overrideReason?: string | null;
+    }>;
+  },
+): Promise<QuoteReviewDetail> {
+  return apiRequest<QuoteReviewDetail>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/reviews/${encodeURIComponent(reviewId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+export function prepareQuoteConfirmation(
+  workspaceId: string,
+  reviewId: string,
+  input: {
+    expectedRevision: number;
+    audience: Audience;
+    acknowledgeUnresolvedExclusions?: boolean;
+  },
+): Promise<PrepareConfirmationResponse> {
+  return apiRequest<PrepareConfirmationResponse>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/reviews/${encodeURIComponent(reviewId)}/prepare-confirmation`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+export function confirmQuoteDraft(
+  workspaceId: string,
+  reviewId: string,
+  input: {
+    challengeId: string;
+    expectedRevision: number;
+    snapshotDigest: string;
+    idempotencyKey?: string;
+    audience: Audience;
+  },
+): Promise<ConfirmDraftResponse> {
+  return apiRequest<ConfirmDraftResponse>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/reviews/${encodeURIComponent(reviewId)}/confirm-draft`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        challengeId: input.challengeId,
+        expectedRevision: input.expectedRevision,
+        snapshotDigest: input.snapshotDigest,
+        idempotencyKey: input.idempotencyKey ?? randomKey("qdraft"),
+        explicitConfirmation: true,
+        audience: input.audience,
+      }),
+    },
+  );
+}
+
+export function listQuoteDrafts(workspaceId: string, audience: Audience): Promise<QuoteDraftSummary[]> {
+  return apiRequest<QuoteDraftSummary[]>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/drafts?audience=${audience}`,
+  );
+}
+
+export function getQuoteDraftPdfUrl(workspaceId: string, draftId: string, audience: Audience): string {
+  return buildProxyUrl(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/drafts/${encodeURIComponent(draftId)}/pdf?audience=${audience}`,
+  );
+}
+
+export function listQuoteTemplates(
+  workspaceId: string,
+  audience: Audience,
+  reviewId?: string,
+): Promise<TemplateSelectionResponse> {
+  const qs = new URLSearchParams({ audience });
+  if (reviewId) qs.set("reviewId", reviewId);
+  return apiRequest<TemplateSelectionResponse>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/templates?${qs.toString()}`,
+  );
+}
+
+export function getQuoteReviewPreview(
+  workspaceId: string,
+  reviewId: string,
+  audience: Audience,
+  templateId?: string,
+): Promise<{ templateId: string; templateName: string; orientation: "portrait" | "landscape"; html: string }> {
+  const qs = new URLSearchParams({ audience });
+  if (templateId) qs.set("templateId", templateId);
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/reviews/${encodeURIComponent(reviewId)}/preview?${qs.toString()}`,
+  );
+}
+
+export function getDraftPdfStatus(
+  workspaceId: string,
+  draftId: string,
+  audience: Audience,
+): Promise<DraftPdfStatusView> {
+  return apiRequest<DraftPdfStatusView>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/drafts/${encodeURIComponent(draftId)}/status?audience=${audience}`,
+  );
+}
+
+export function retryDraftPdf(
+  workspaceId: string,
+  draftId: string,
+  audience: Audience,
+): Promise<DraftPdfStatusView> {
+  return apiRequest<DraftPdfStatusView>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/drafts/${encodeURIComponent(draftId)}/retry-pdf?audience=${audience}`,
+    { method: "POST" },
+  );
+}
+
+export function getSellerLogo(workspaceId: string): Promise<SellerLogoResolution> {
+  return apiRequest<SellerLogoResolution>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/brand/logo`,
+  );
+}
+
+export async function uploadSellerLogo(
+  workspaceId: string,
+  file: File,
+): Promise<{ id: string; sha256: string; contentType: string; sizeBytes: number; widthPx: number; heightPx: number }> {
+  const bytes = await file.arrayBuffer();
+  let binary = "";
+  const view = new Uint8Array(bytes);
+  for (let i = 0; i < view.length; i += 1) binary += String.fromCharCode(view[i]);
+  const dataBase64 = btoa(binary);
+  return apiRequest(`/workspaces/${encodeURIComponent(workspaceId)}/quotations/brand/logo`, {
+    method: "POST",
+    body: JSON.stringify({ dataBase64 }),
+  });
+}
+
+export function removeSellerLogo(workspaceId: string): Promise<{ removed: boolean }> {
+  return apiRequest(`/workspaces/${encodeURIComponent(workspaceId)}/quotations/brand/logo`, {
+    method: "DELETE",
+  });
+}
+
+export function getStockSnapshotsBulk(
+  workspaceId: string,
+  input: {
+    projection: Audience;
+    items: Array<{ entityId: string; location?: string; requestedQuantity?: string | null }>;
+  },
+): Promise<StockCheckCardView[]> {
+  return apiRequest<StockCheckCardView[]>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/pricing/stock/bulk`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+export function getThreadWorkflow(
+  workspaceId: string,
+  threadId: string,
+  audience: Audience,
+): Promise<import("@/lib/conversations/api").ThreadWorkflowResponse> {
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/conversations/threads/${encodeURIComponent(threadId)}/workflow?audience=${audience}`,
+  );
+}
+
+export function startQuoteFromSelection(
+  workspaceId: string,
+  threadId: string,
+  input: {
+    audience: Audience;
+    buyerName?: string | null;
+    items: Array<{
+      entityId: string;
+      code?: string | null;
+      title?: string | null;
+      quantity?: string | null;
+      unit?: string | null;
+    }>;
+  },
+): Promise<{
+  review: QuoteReviewDetail;
+  workflow: import("@/lib/conversations/api").WorkflowInteractionContract;
+}> {
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/conversations/threads/${encodeURIComponent(threadId)}/workflow/start-quote`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        ...input,
+        idempotencyKey: randomKey("startq"),
+      }),
+    },
+  );
+}
+
+export function commitWorkflowAction(
+  workspaceId: string,
+  threadId: string,
+  actionId: string,
+  input: {
+    expectedRevision: number;
+    audience: Audience;
+    decision:
+    | "skip"
+    | "submit_quantities"
+    | "verify_stock"
+    | "resolve_shortfall"
+    | "update_quote_details"
+    | "restore_legacy_selection";
+    lineQuantities?: Array<{ lineId: string; quotedQuantity?: string | null; unit?: string | null; excluded?: boolean }>;
+    stockUpdates?: Array<{
+      entityId: string;
+      quantity: string;
+      location?: string;
+      basis?: "available_to_sell" | "physical_on_hand" | "service_capacity";
+      unit?: string;
+      expectedRevision?: number;
+    }>;
+    shortfallChoices?: Array<{
+      lineId: string;
+      choice: "partial" | "alternative" | "other_location" | "lead_time" | "defer";
+      quotedQuantity?: string;
+      location?: string;
+      note?: string;
+    }>;
+    quoteDetails?: Record<string, unknown>;
+    legacyTurnId?: string;
+  },
+): Promise<{
+  idempotentReplay: boolean;
+  receipt: { summary?: string } | null;
+  review?: QuoteReviewDetail;
+  workflow: import("@/lib/conversations/api").WorkflowInteractionContract | null;
+}> {
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/conversations/threads/${encodeURIComponent(threadId)}/workflow/actions/${encodeURIComponent(actionId)}/commit`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        ...input,
+        idempotencyKey: randomKey("wfact"),
+      }),
+    },
+  );
+}
+
+/* ---------------- Manager Approvals ---------------- */
+
+export function listQuoteApprovals(workspaceId: string, status?: string): Promise<QuoteApprovalItem[]> {
+  const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+  return apiRequest<QuoteApprovalItem[]>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/approvals${qs}`,
+  );
+}
+
+export function decideQuoteApproval(
+  workspaceId: string,
+  approvalId: string,
+  input: { decision: "approved" | "rejected" | "revision_requested"; note?: string },
+): Promise<{ id: string; status: string; decidedAt: string }> {
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/approvals/${encodeURIComponent(approvalId)}/decision`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+/* ---------------- Isolated RFQ & Quotation Intelligent Libraries ---------------- */
+
+export interface RfqDocumentIntelligenceView {
+  clientNames: string[];
+  emails: string[];
+  phones: string[];
+  gstins: string[];
+  taxIds: string[];
+  documentDates: string[];
+  documentDateLabels: string[];
+  referenceNumbers: string[];
+  locations: string[];
+  itemCodes: string[];
+  keywords: string[];
+  shortSummary: string;
+  rawExcerpt?: string | null;
+}
+
+export interface RfqLibraryFileItem {
+  attachmentId: string;
+  fileName: string;
+  format: string;
+  status: string;
+  linesCount: number;
+  unreadableCount: number;
+}
+
+export interface RfqLibraryLinkedDraftSummary {
+  id: string;
+  reviewId: string;
+  draftCode: string;
+  versionNumber: number;
+  approvalStatus: string;
+  pdfStatus: string;
+  createdAt: string;
+}
+
+export interface RfqLibraryItem {
+  id: string;
+  threadId: string | null;
+  threadTitle: string | null;
+  turnId: string | null;
+  effectiveAudience: Audience;
+  status: string;
+  totalRegions: number;
+  totalLines: number;
+  processedLines: number;
+  verifiedCount: number;
+  clarificationCount: number;
+  unmatchedCount: number;
+  failedCount: number;
+  summaryText: string | null;
+  createdBy: string | null;
+  createdByName: string | null;
+  createdByRole: string | null;
+  isOwnJob: boolean;
+  createdAt: string;
+  completedAt: string | null;
+  files: RfqLibraryFileItem[];
+  intelligence: RfqDocumentIntelligenceView;
+  quoteLinkage: {
+    quotationStatus: "quoted" | "in_review" | "not_generated";
+    reviewCount: number;
+    draftCount: number;
+    latestReviewId: string | null;
+    latestReviewStatus: string | null;
+    latestDraftId: string | null;
+    latestDraftCode: string | null;
+    latestDraftApprovalStatus: string | null;
+    latestDraftPdfStatus: string | null;
+    latestDraftGrandTotal: string | null;
+    latestDraftCurrency: string | null;
+    linkedDrafts: RfqLibraryLinkedDraftSummary[];
+  };
+  matchScore: number;
+  matchReasons: string[];
+}
+
+export interface RfqLibraryResponse {
+  items: RfqLibraryItem[];
+  total: number;
+  stats: {
+    totalRfqs: number;
+    quotedCount: number;
+    inReviewCount: number;
+    notGeneratedCount: number;
+    attentionCount: number;
+  };
+}
+
+export interface QuotationDraftLibraryItem {
+  id: string;
+  reviewId: string;
+  threadId: string | null;
+  threadTitle: string | null;
+  rfqJobId: string | null;
+  linkedRfqFileNames: string[];
+  versionNumber: number;
+  draftCode: string;
+  effectiveAudience: Audience;
+  buyerName: string | null;
+  contactName: string | null;
+  buyerEmail: string | null;
+  buyerPhone: string | null;
+  buyerTaxId: string | null;
+  buyerLocation: string | null;
+  referenceNumber: string | null;
+  projectTitle: string | null;
+  validUntil: string | null;
+  currency: string | null;
+  approvalStatus: string;
+  snapshotDigest: string;
+  templateId: string;
+  pdfStatus: string;
+  pdfPageCount: number | null;
+  pdfSizeBytes: number | null;
+  lineCount: number;
+  totals: CommercialTotalsView;
+  shortSummary: string;
+  keywords: string[];
+  createdBy: string | null;
+  createdByName: string | null;
+  createdByRole: string | null;
+  isOwnDraft: boolean;
+  createdAt: string;
+  matchScore: number;
+  matchReasons: string[];
+}
+
+export interface QuotationReviewLibraryItem {
+  id: string;
+  threadId: string | null;
+  threadTitle: string | null;
+  rfqJobId: string | null;
+  linkedRfqFileNames: string[];
+  buyerName: string | null;
+  contactName: string | null;
+  buyerEmail: string | null;
+  buyerTaxId: string | null;
+  effectiveAudience: Audience;
+  currency: string | null;
+  status: string;
+  revision: number;
+  templateId: string;
+  totals: CommercialTotalsView;
+  unresolvedCount: number;
+  lineCount: number;
+  draftCount: number;
+  shortSummary: string;
+  createdBy: string | null;
+  createdByName: string | null;
+  createdByRole: string | null;
+  isOwnReview: boolean;
+  createdAt: string;
+  updatedAt: string;
+  matchScore: number;
+  matchReasons: string[];
+}
+
+export interface UnmatchedRfqHint {
+  rfqJobId: string;
+  fileNames: string[];
+  threadId: string | null;
+  threadTitle: string | null;
+  status: string;
+  hasActiveReview: boolean;
+  reviewId: string | null;
+  shortSummary: string;
+  createdAt: string;
+}
+
+export interface QuotationLibraryResponse {
+  drafts: QuotationDraftLibraryItem[];
+  reviews: QuotationReviewLibraryItem[];
+  totalDrafts: number;
+  totalReviews: number;
+  unmatchedRfqHints: UnmatchedRfqHint[];
+  stats: {
+    totalDrafts: number;
+    readyPdfCount: number;
+    pendingApprovalCount: number;
+    totalReviews: number;
+  };
+}
+
+export interface RfqLibraryFilterParams {
+  audience: Audience;
+  q?: string;
+  status?: "all" | "queued" | "running" | "completed" | "partial" | "failed" | "cancelled";
+  quoteStatus?: "all" | "quoted" | "in_review" | "not_generated";
+  threadId?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  limit?: number;
+}
+
+export function listRfqLibrary(
+  workspaceId: string,
+  params: RfqLibraryFilterParams,
+): Promise<RfqLibraryResponse> {
+  const qs = new URLSearchParams({ audience: params.audience });
+  if (params.q?.trim()) qs.set("q", params.q.trim());
+  if (params.status && params.status !== "all") qs.set("status", params.status);
+  if (params.quoteStatus && params.quoteStatus !== "all") qs.set("quoteStatus", params.quoteStatus);
+  if (params.threadId) qs.set("threadId", params.threadId);
+  if (params.dateFrom) qs.set("dateFrom", params.dateFrom);
+  if (params.dateTo) qs.set("dateTo", params.dateTo);
+  if (params.limit) qs.set("limit", String(params.limit));
+  return apiRequest<RfqLibraryResponse>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/rfqs/library?${qs.toString()}`,
+  );
+}
+
+export interface QuotationLibraryFilterParams {
+  audience: Audience;
+  q?: string;
+  threadId?: string;
+  rfqJobId?: string;
+  approvalStatus?: string;
+  linkedToRfq?: "all" | "rfq_only" | "direct_only";
+  dateFrom?: string;
+  dateTo?: string;
+  limit?: number;
+}
+
+export function listQuotationLibrary(
+  workspaceId: string,
+  params: QuotationLibraryFilterParams,
+): Promise<QuotationLibraryResponse> {
+  const qs = new URLSearchParams({ audience: params.audience });
+  if (params.q?.trim()) qs.set("q", params.q.trim());
+  if (params.threadId) qs.set("threadId", params.threadId);
+  if (params.rfqJobId) qs.set("rfqJobId", params.rfqJobId);
+  if (params.approvalStatus && params.approvalStatus !== "all") qs.set("approvalStatus", params.approvalStatus);
+  if (params.linkedToRfq && params.linkedToRfq !== "all") qs.set("linkedToRfq", params.linkedToRfq);
+  if (params.dateFrom) qs.set("dateFrom", params.dateFrom);
+  if (params.dateTo) qs.set("dateTo", params.dateTo);
+  if (params.limit) qs.set("limit", String(params.limit));
+  return apiRequest<QuotationLibraryResponse>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/library?${qs.toString()}`,
+  );
+}

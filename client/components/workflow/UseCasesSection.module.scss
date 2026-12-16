@@ -315,7 +315,7 @@
   padding: 13px 14px;
   border-radius: 13px;
   border: 1px solid var(--border-default);
-  background: var(--surface-sheet-muted);
+  background: var(--surface-tile);
   text-align: left;
   cursor: pointer;
   transition:
@@ -324,6 +324,7 @@
 
   &:hover {
     border-color: var(--border-strong);
+    background: var(--surface-tile-hover);
   }
 
   &:focus-visible {
@@ -505,8 +506,8 @@
   gap: 3px;
   padding: 11px 12px;
   border-radius: 11px;
-  background: var(--surface-card);
-  border: 1px solid var(--border-subtle);
+  background: var(--surface-tile);
+  border: 1px solid var(--border-default);
 }
 
 .quoteMetricCellTotal {
@@ -552,8 +553,8 @@
   min-height: 44px;
   padding: 0 18px;
   border-radius: 12px;
-  background: var(--violet-600);
-  color: #ffffff;
+  background: var(--accent-solid-bg);
+  color: var(--accent-solid-fg);
   font-size: 0.875rem;
   font-weight: 500;
   display: inline-flex;
@@ -562,7 +563,7 @@
   text-decoration: none;
 
   &:hover {
-    background: var(--violet-700);
+    background: var(--accent-solid-hover);
     color: #ffffff;
   }
 
@@ -636,7 +637,7 @@
   border: 1px solid var(--border-subtle);
 
   &.weekdayColTuesday {
-    background: var(--surface-card);
+    background: var(--surface-tile);
     border-color: var(--selected-violet-border);
     grid-column: span 1;
   }
@@ -674,7 +675,7 @@
   padding: 7px 9px;
   border-radius: 9px;
   border: 1px solid var(--border-default);
-  background: var(--surface-sheet-muted);
+  background: var(--surface-tile);
   cursor: pointer;
   text-align: left;
   transition:
@@ -683,6 +684,7 @@
 
   &:hover {
     border-color: var(--border-strong);
+    background: var(--surface-tile-hover);
   }
 
   &:focus-visible {
@@ -707,8 +709,8 @@
   display: inline-block;
   padding: 1.5px 6px;
   border-radius: 6px;
-  background: var(--violet-600);
-  color: #ffffff;
+  background: var(--accent-solid-bg);
+  color: var(--accent-solid-fg);
   font-family: t.$font-mono;
   font-size: 0.625rem;
   font-weight: 600;
@@ -825,7 +827,7 @@
   padding: 13px 14px;
   border-radius: 13px;
   border: 1px solid var(--border-default);
-  background: var(--surface-sheet-muted);
+  background: var(--surface-tile);
   text-align: left;
   cursor: pointer;
   transition:
@@ -834,6 +836,7 @@
 
   &:hover {
     border-color: var(--border-strong);
+    background: var(--surface-tile-hover);
   }
 
   &:focus-visible {

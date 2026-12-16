@@ -92,7 +92,7 @@ function EvidenceBody({
         </div>
       ) : (
         <div className="space-y-3">
-          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-900/70">
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-[var(--border-default)] dark:bg-[var(--surface-sheet-muted)]">
             <div className="mb-1 flex items-center justify-between gap-2 text-[11px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">
               <span className="inline-flex items-center gap-1">
                 <Quote className="h-3 w-3" />
@@ -105,7 +105,7 @@ function EvidenceBody({
             </p>
           </div>
 
-          <div className="rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-950/60">
+          <div className="rounded-xl border border-slate-200 bg-white p-3 dark:border-[var(--border-default)] dark:bg-[var(--surface-tile)]">
             <p className="text-[11px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">
               Saved Value
             </p>
@@ -116,14 +116,14 @@ function EvidenceBody({
         </div>
       )}
 
-      <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs dark:border-slate-800 dark:bg-slate-900/50">
+      <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs dark:border-[var(--border-default)] dark:bg-[var(--surface-sheet-muted)]">
         <p className="font-semibold text-slate-800 dark:text-slate-200">
           Details
         </p>
         <p className="mt-1 leading-relaxed text-slate-600 dark:text-slate-300">
           {evidence.decisionNote}
         </p>
-        <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-200 pt-2 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+        <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-200 pt-2 text-[11px] text-slate-500 dark:border-[var(--border-subtle)] dark:text-[var(--text-tertiary)]">
           <span className="inline-flex items-center gap-1">
             <UserCheck className="h-3.5 w-3.5" />
             {evidence.reviewedBy ?? "Added by member"}
@@ -138,7 +138,7 @@ function EvidenceBody({
       {jumpHref && (
         <Link
           href={jumpHref}
-          className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
+          className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 dark:border-[var(--border-default)] dark:bg-[var(--surface-tile)] dark:text-[var(--text-primary)] dark:hover:bg-[var(--surface-tile-hover)]"
         >
           <FileSpreadsheet className="h-3.5 w-3.5" />
           Open Import Review
@@ -177,17 +177,17 @@ export function KnowledgeEvidenceDrawer({
     <>
       <aside
         aria-label="Source Inspector"
-        className="hidden rounded-2xl border border-slate-200/90 bg-white/95 p-4 shadow-xs lg:sticky lg:top-6 lg:block dark:border-slate-800 dark:bg-slate-950/90"
+        className="hidden rounded-2xl border border-slate-200/90 bg-white/95 p-4 shadow-xs lg:sticky lg:top-6 lg:block dark:border-[var(--border-default)] dark:bg-[var(--surface-card)]"
       >
         <div className="mb-3 flex items-center justify-between">
-          <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-[var(--text-tertiary)]">
             Item Details
           </span>
         </div>
         {evidence ? (
           <EvidenceBody evidence={evidence} jumpHref={jumpHref} onClose={onClose} />
         ) : (
-          <div className="rounded-xl border border-dashed border-slate-200 p-6 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+          <div className="rounded-xl border border-dashed border-slate-200 p-6 text-center text-xs text-slate-500 dark:border-[var(--border-default)] dark:bg-[var(--surface-sheet-muted)] dark:text-[var(--text-secondary)]">
             {emptyTitle}
           </div>
         )}
@@ -200,7 +200,7 @@ export function KnowledgeEvidenceDrawer({
           aria-label="Source Inspector"
           className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/55 p-3 backdrop-blur-xs lg:hidden"
         >
-          <div className="max-h-[85vh] w-full overflow-y-auto rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl dark:border-slate-800 dark:bg-slate-950">
+          <div className="max-h-[85vh] w-full overflow-y-auto rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl dark:border-[var(--border-default)] dark:bg-[var(--surface-card-elevated)]">
             <EvidenceBody
               evidence={evidence}
               jumpHref={jumpHref}

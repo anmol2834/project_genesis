@@ -9,6 +9,7 @@ import type {
   ImportRunDetail,
   KnowledgeCategoryRecord,
   KnowledgeOverviewResponse,
+  KnowledgeReadinessResponse,
   KnowledgeSourceSummary,
   KnowledgeUploadLimits,
   LocalFileStageInput,
@@ -46,6 +47,7 @@ export interface KnowledgeScope {
 }
 
 export interface KnowledgeDataProvider {
+  getReadiness(scope: KnowledgeScope): Promise<KnowledgeReadinessResponse>;
   getOverview(scope: KnowledgeScope): Promise<KnowledgeOverviewResponse>;
   /** Effective upload limits, known before any transfer. */
   getUploadLimits(scope: KnowledgeScope): Promise<KnowledgeUploadLimits>;
@@ -358,6 +360,20 @@ export function createWorkspaceKnowledgeAdapter(): KnowledgeDataProvider {
         maxDocumentPages: 400,
         acceptedFormats: {},
         storageConfigured: false,
+      };
+    },
+
+    async getReadiness(scope) {
+      const ov = await this.getOverview(scope);
+      const missing: ("company-info" | "products-services")[] = [];
+      if (!ov.companyInfoCompleted) missing.push("company-info");
+      if (!ov.productsOrServicesCompleted) missing.push("products-services");
+      return {
+        workspaceId: ov.workspaceId,
+        companyInfoCompleted: ov.companyInfoCompleted,
+        productsOrServicesCompleted: ov.productsOrServicesCompleted,
+        isWorkspaceUnlocked: ov.companyInfoCompleted && ov.productsOrServicesCompleted,
+        missingRequiredCategories: missing,
       };
     },
 

@@ -319,8 +319,8 @@
   align-items: center;
   padding: 3px 9px;
   border-radius: 999px;
-  background: var(--surface-card);
-  border: 1px solid var(--border-subtle);
+  background: var(--surface-tile);
+  border: 1px solid var(--border-default);
   font-family: t.$font-mono;
   font-size: 0.68rem;
   font-weight: 600;
@@ -329,7 +329,7 @@
 
 // Format 1: Signed-off Brief (PDF Sheet)
 .briefSheetCard {
-  background: var(--surface-card);
+  background: var(--surface-tile);
   border: 1px solid var(--border-default);
   border-radius: 12px;
   padding: 20px 22px;
@@ -406,7 +406,7 @@
 
 // Format 2: Visible Spreadsheet Grid (XLSX)
 .sheetFrameCard {
-  background: var(--surface-card);
+  background: var(--surface-tile);
   border: 1px solid var(--border-default);
   border-radius: 12px;
   overflow: hidden;
@@ -513,7 +513,7 @@
 
 // Format 3: Labeled Intake Form (PDF)
 .intakeFormCard {
-  background: var(--surface-card);
+  background: var(--surface-tile);
   border: 1px solid var(--border-default);
   border-radius: 12px;
   padding: 18px 20px;
@@ -758,8 +758,8 @@
   min-height: 48px;
   padding: 11px 14px;
   border-radius: 11px;
-  border: 1px solid var(--border-subtle);
-  background: var(--surface-sheet-muted);
+  border: 1px solid var(--border-default);
+  background: var(--surface-tile);
   color: var(--text-primary);
   text-align: left;
   cursor: pointer;
