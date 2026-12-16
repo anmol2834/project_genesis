@@ -4,7 +4,7 @@ import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { Public } from '../../../common/decorators/auth-policy.decorator.js';
+import { Authenticated, Public } from '../../../common/decorators/auth-policy.decorator.js';
 import { apiError, ApiError } from '../../../common/utils/api-error.js';
 import { openJson, sealJson } from '../../../common/utils/crypto.util.js';
 import { safeReturnPath } from '../../../common/utils/safe-return-path.js';
@@ -20,6 +20,8 @@ import { SignInService } from '../services/sign-in.service.js';
 
 const CHALLENGE_PURPOSE = 'cognito-auth-challenge';
 const CHALLENGE_TTL_SECONDS = 300;
+const MFA_PURPOSE = 'cognito-mfa-manage';
+const MFA_TTL_SECONDS = 300;
 
 const email = z
   .string()
@@ -48,6 +50,11 @@ const challengeSchema = z
   .object({ code: code.optional(), newPassword: password.optional() })
   .refine((v) => Boolean(v.code) !== Boolean(v.newPassword), { message: 'Provide a code or a new password' });
 const resetSchema = z.object({ email, code, password });
+const mfaStartSchema = z.object({
+  password,
+  intent: z.enum(['check', 'enable', 'disable']),
+});
+const mfaConfirmSchema = z.object({ code });
 
 type ChallengeKind = 'totp' | 'sms' | 'email' | 'new_password';
 
@@ -67,6 +74,22 @@ interface PendingChallenge {
   revokeOtherSessions: boolean;
   expiresAt: number;
 }
+
+type PendingMfaAction =
+  | {
+      userId: string;
+      mode: 'totp_verify';
+      accessToken: string;
+      expiresAt: number;
+    }
+  | {
+      userId: string;
+      mode: 'challenge_disable';
+      username: string;
+      challengeName: string;
+      session: string;
+      expiresAt: number;
+    };
 
 /**
  * Email + password sign-up, sign-in, verification, MFA and reset on
@@ -114,7 +137,7 @@ export class PasswordAuthController {
     }
   }
 
-  private toApiError(error: unknown, context: 'signup' | 'confirm' | 'login' | 'challenge' | 'reset'): ApiError {
+  private toApiError(error: unknown, context: 'signup' | 'confirm' | 'login' | 'challenge' | 'reset' | 'mfa'): ApiError {
     if (error instanceof ApiError) return error;
     if (error instanceof IdTokenInvalidError) {
       this.logger.warn({ reason: error.message }, 'Provider ID token rejected');
@@ -151,7 +174,8 @@ export class PasswordAuthController {
       case 'InvalidPasswordException':
         return apiError(HttpStatus.BAD_REQUEST, 'password_policy', error.message.replace(/^Password does not conform to policy: /, ''));
       case 'CodeMismatchException':
-        return apiError(HttpStatus.BAD_REQUEST, 'code_invalid', 'That code is incorrect. Check the latest email and try again.');
+      case 'EnableSoftwareTokenMFAException':
+        return apiError(HttpStatus.BAD_REQUEST, 'code_invalid', 'That code is incorrect. Check the latest code and try again.');
       case 'ExpiredCodeException':
         return apiError(HttpStatus.BAD_REQUEST, 'code_expired', 'That code has expired. Request a new one.');
       case 'UserNotConfirmedException':
@@ -186,6 +210,13 @@ export class PasswordAuthController {
           ? apiError(HttpStatus.UNAUTHORIZED, 'invalid_credentials', 'Incorrect email or password.')
           : apiError(HttpStatus.BAD_REQUEST, 'code_invalid', 'That code is incorrect or already used.');
       case 'InvalidParameterException':
+        if (context === 'mfa') {
+          return apiError(
+            HttpStatus.BAD_REQUEST,
+            'mfa_pool_unsupported',
+            'Your Cognito identity pool does not have authenticator MFA enabled for per-user activation.',
+          );
+        }
         return apiError(HttpStatus.BAD_REQUEST, 'invalid_request', 'Check the details and try again.');
       case 'ServiceUnavailable':
       default:
@@ -267,7 +298,14 @@ export class PasswordAuthController {
       return { status: 'confirmation_required' as const, delivery: result.CodeDeliveryDetails?.Destination ?? null };
     } catch (error) {
       if (error instanceof CognitoApiError && error.type === 'UsernameExistsException') {
-        // Same answer as a new sign-up: never reveal which emails are registered.
+        // If this account exists but is still unconfirmed, trigger Cognito's verification
+        // code immediately so the user does not have to click Resend manually. Confirmed or
+        // rate-limited accounts keep the exact same response (zero enumeration).
+        try {
+          await this.cognito.resendConfirmationCode(body.email);
+        } catch {
+          /* already confirmed or throttled — fail silently to preserve non-enumeration */
+        }
         return { status: 'confirmation_required' as const, delivery: null };
       }
       throw this.toApiError(error, 'signup');
@@ -437,6 +475,213 @@ export class PasswordAuthController {
       return { status: 'password_reset' as const };
     } catch (error) {
       throw this.toApiError(error, 'reset');
+    }
+  }
+
+  private async disableMfaMethods(accessToken: string, methods: readonly string[]): Promise<void> {
+    const hasTotp = methods.includes('SOFTWARE_TOKEN_MFA');
+    const hasSms = methods.includes('SMS_MFA');
+    const hasEmail = methods.includes('EMAIL_OTP');
+    if (!hasTotp && !hasSms && !hasEmail) return;
+    await this.cognito.setUserMfaPreference(accessToken, {
+      ...(hasTotp ? { softwareToken: { Enabled: false, PreferredMfa: false } } : {}),
+      ...(hasSms ? { sms: { Enabled: false, PreferredMfa: false } } : {}),
+      ...(hasEmail ? { email: { Enabled: false, PreferredMfa: false } } : {}),
+    });
+  }
+
+  @Authenticated()
+  @Throttle(authThrottle())
+  @Post('mfa/start')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Verify current password to inspect, turn on, or turn off 2FA in Cognito' })
+  async mfaStart(
+    @Req() request: FastifyRequest,
+    @Res({ passthrough: true }) reply: FastifyReply,
+    @Body({ schema: mfaStartSchema }) body: z.infer<typeof mfaStartSchema>,
+  ) {
+    this.assertUsable(request);
+    const authUser = request.authUser;
+    if (!authUser?.email) {
+      throw apiError(
+        HttpStatus.BAD_REQUEST,
+        'mfa_unavailable',
+        'Two-factor controls require an email & password account.',
+      );
+    }
+
+    try {
+      const result = await this.initiateLogin(authUser.email, body.password);
+      if (result.ChallengeName) {
+        const known = CHALLENGES[result.ChallengeName];
+        if (!known || !result.Session) {
+          return { status: 'hosted_required' as const, mfaEnabled: true };
+        }
+        if (body.intent === 'disable') {
+          const sealed = sealJson(this.secret(), MFA_PURPOSE, {
+            userId: authUser.userId,
+            mode: 'challenge_disable',
+            username:
+              result.ChallengeParameters?.USER_ID_FOR_SRP ||
+              result.ChallengeParameters?.USERNAME ||
+              authUser.email,
+            challengeName: result.ChallengeName,
+            session: result.Session,
+            expiresAt: Date.now() + MFA_TTL_SECONDS * 1000,
+          } satisfies PendingMfaAction);
+          reply.setCookie(this.auth.mfaCookieName, sealed, this.challengeCookieOptions(MFA_TTL_SECONDS));
+          return {
+            status: 'challenge_required' as const,
+            mfaEnabled: true,
+            method: known.kind,
+            delivery: result.ChallengeParameters?.CODE_DELIVERY_DESTINATION ?? null,
+          };
+        }
+        return {
+          status: body.intent === 'enable' ? ('already_enabled' as const) : ('enabled' as const),
+          mfaEnabled: true,
+          methods: [known.kind],
+          preferredMethod: known.kind,
+        };
+      }
+
+      const accessToken = result.AuthenticationResult?.AccessToken;
+      void this.cognito.revokeRefreshToken(result.AuthenticationResult?.RefreshToken);
+      if (!accessToken) {
+        throw apiError(HttpStatus.BAD_GATEWAY, 'auth_failed', 'Could not verify identity token');
+      }
+
+      const mfaInfo = await this.cognito.getUserMfaStatus(accessToken);
+      const methods = mfaInfo.UserMFASettingList ?? [];
+      const mfaEnabled = Boolean(mfaInfo.PreferredMfaSetting || methods.length > 0);
+
+      if (body.intent === 'check') {
+        reply.clearCookie(this.auth.mfaCookieName, this.challengeCookieOptions());
+        return {
+          status: mfaEnabled ? ('enabled' as const) : ('disabled' as const),
+          mfaEnabled,
+          methods,
+          preferredMethod: mfaInfo.PreferredMfaSetting ?? null,
+        };
+      }
+
+      if (body.intent === 'enable') {
+        if (mfaEnabled) {
+          reply.clearCookie(this.auth.mfaCookieName, this.challengeCookieOptions());
+          return {
+            status: 'already_enabled' as const,
+            mfaEnabled: true,
+            methods,
+            preferredMethod: mfaInfo.PreferredMfaSetting ?? null,
+          };
+        }
+        const assoc = await this.cognito.associateSoftwareToken(accessToken);
+        if (!assoc.SecretCode) {
+          throw apiError(HttpStatus.BAD_GATEWAY, 'mfa_setup_failed', 'Authenticator setup secret was not returned');
+        }
+        const sealed = sealJson(this.secret(), MFA_PURPOSE, {
+          userId: authUser.userId,
+          mode: 'totp_verify',
+          accessToken,
+          expiresAt: Date.now() + MFA_TTL_SECONDS * 1000,
+        } satisfies PendingMfaAction);
+        reply.setCookie(this.auth.mfaCookieName, sealed, this.challengeCookieOptions(MFA_TTL_SECONDS));
+        return {
+          status: 'totp_setup' as const,
+          mfaEnabled: false,
+          secretCode: assoc.SecretCode,
+          otpauthUri: `otpauth://totp/${encodeURIComponent(`ProxiPilot:${authUser.email}`)}?secret=${encodeURIComponent(assoc.SecretCode)}&issuer=ProxiPilot`,
+        };
+      }
+
+      // intent === 'disable'
+      reply.clearCookie(this.auth.mfaCookieName, this.challengeCookieOptions());
+      if (!mfaEnabled) {
+        return { status: 'already_disabled' as const, mfaEnabled: false, methods: [] };
+      }
+      await this.disableMfaMethods(accessToken, methods);
+      return { status: 'disabled' as const, mfaEnabled: false, methods: [] };
+    } catch (error) {
+      throw this.toApiError(error, 'mfa');
+    }
+  }
+
+  @Authenticated()
+  @Throttle(authThrottle())
+  @Post('mfa/confirm')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Complete 2FA activation or turn-off verification using the 6-digit code' })
+  async mfaConfirm(
+    @Req() request: FastifyRequest,
+    @Res({ passthrough: true }) reply: FastifyReply,
+    @Body({ schema: mfaConfirmSchema }) body: z.infer<typeof mfaConfirmSchema>,
+  ) {
+    this.assertUsable(request);
+    const authUser = request.authUser;
+    const raw = request.cookies?.[this.auth.mfaCookieName];
+    let pending: PendingMfaAction | null = null;
+    if (typeof raw === 'string' && raw.length < 8192) {
+      try {
+        pending = openJson<PendingMfaAction>(this.secret(), MFA_PURPOSE, raw);
+      } catch {
+        pending = null;
+      }
+    }
+    if (!pending || pending.expiresAt < Date.now() || !authUser || pending.userId !== authUser.userId) {
+      reply.clearCookie(this.auth.mfaCookieName, this.challengeCookieOptions());
+      throw apiError(
+        HttpStatus.UNAUTHORIZED,
+        'challenge_expired',
+        'This verification step expired. Please enter your password again.',
+      );
+    }
+
+    try {
+      if (pending.mode === 'totp_verify') {
+        await this.cognito.verifySoftwareToken(pending.accessToken, body.code);
+        await this.cognito.setUserMfaPreference(pending.accessToken, {
+          softwareToken: { Enabled: true, PreferredMfa: true },
+        });
+        reply.clearCookie(this.auth.mfaCookieName, this.challengeCookieOptions());
+        return {
+          status: 'enabled' as const,
+          mfaEnabled: true,
+          methods: ['SOFTWARE_TOKEN_MFA'],
+          preferredMethod: 'SOFTWARE_TOKEN_MFA',
+        };
+      }
+
+      const known = CHALLENGES[pending.challengeName];
+      if (!known) {
+        reply.clearCookie(this.auth.mfaCookieName, this.challengeCookieOptions());
+        throw apiError(HttpStatus.BAD_REQUEST, 'invalid_request', 'Unsupported verification method');
+      }
+      const res = await this.cognito.respondToChallenge(
+        pending.challengeName,
+        pending.session,
+        pending.username,
+        { [known.responseKey]: body.code },
+      );
+      const accessToken = res.AuthenticationResult?.AccessToken;
+      void this.cognito.revokeRefreshToken(res.AuthenticationResult?.RefreshToken);
+      if (!accessToken) {
+        throw apiError(HttpStatus.BAD_GATEWAY, 'auth_failed', 'Could not complete verification');
+      }
+      const mfaInfo = await this.cognito.getUserMfaStatus(accessToken);
+      await this.disableMfaMethods(accessToken, mfaInfo.UserMFASettingList ?? [pending.challengeName]);
+      reply.clearCookie(this.auth.mfaCookieName, this.challengeCookieOptions());
+      return {
+        status: 'disabled' as const,
+        mfaEnabled: false,
+        methods: [],
+        preferredMethod: null,
+      };
+    } catch (error) {
+      const mapped = this.toApiError(error, 'mfa');
+      if (mapped.code === 'challenge_expired') {
+        reply.clearCookie(this.auth.mfaCookieName, this.challengeCookieOptions());
+      }
+      throw mapped;
     }
   }
 }

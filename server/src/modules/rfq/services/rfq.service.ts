@@ -20,11 +20,20 @@ import { Decimal } from 'decimal.js';
 import { sql } from 'drizzle-orm';
 import { apiError } from '../../../common/utils/api-error.js';
 import { DatabaseService } from '../../../infrastructure/database/database.service.js';
-import { audit, jsonb, one, q, redact, slices } from '../../knowledge/knowledge.db.js';
+import { audit, jsonb, one, q, redact, slices, uuidArray } from '../../knowledge/knowledge.db.js';
 import { type KnowledgeJob, KnowledgeJobsService } from '../../knowledge/services/knowledge-jobs.service.js';
 import { KnowledgeRetrievalService, type Projection } from '../../knowledge/services/knowledge-retrieval.service.js';
+import { selectEligiblePriceObservations } from '../../pricing/dto/pricing.contracts.js';
 import { ConversationAttachmentService } from '../../conversations/services/conversation-attachment.service.js';
-import { RfqParserService } from './rfq-parser.service.js';
+import type { ConversationActorScope } from '../../conversations/dto/conversation.contracts.js';
+import { assertConversationThreadAccess } from '../../conversations/thread-access.js';
+import { parseCommercialSearchQuery, evaluateCommercialSearch } from '../../conversations/commercial-file-search.js';
+import {
+  coerceRfqDocumentIntelligence,
+  mergeRfqDocumentIntelligences,
+  type RfqDocumentIntelligence,
+} from '../rfq-document-intelligence.js';
+import { type ParsedRfqLine, RfqParserService, type RfqSourceManifest } from './rfq-parser.service.js';
 
 const FORMULA_TRIGGER_RE = /^[=+\-@\t\r]/;
 
@@ -55,6 +64,92 @@ export class RfqService {
     @Inject(KnowledgeJobsService) private readonly jobs: KnowledgeJobsService,
   ) {}
 
+  /**
+   * Read-only inspection of attached files for summary / Q&A requests
+   * ("summarize this file in 3 lines") WITHOUT queuing or mutating RFQ jobs.
+   */
+  async inspectAttachmentsForSummary(
+    workspaceId: string,
+    userId: string | null,
+    attachmentIds: string[],
+  ): Promise<{
+    files: Array<{
+      attachmentId: string;
+      fileName: string;
+      format: string;
+      totalRegions: number;
+      lineCount: number;
+      previewLines: string[];
+      warnings: string[];
+      unreadableCount: number;
+    }>;
+  }> {
+    const uniqueIds = [...new Set(attachmentIds)];
+    if (uniqueIds.length === 0) return { files: [] };
+
+    if (userId) {
+      const attOwners = await this.database.withTenant(workspaceId, (tx) =>
+        q<{ id: string; uploaded_by: string | null }>(
+          tx,
+          sql`SELECT id, uploaded_by FROM conversation_attachments
+              WHERE workspace_id = ${workspaceId} AND id = ANY(${uuidArray(uniqueIds)})`,
+        ),
+      );
+      if (attOwners.some((a) => a.uploaded_by && a.uploaded_by !== userId)) {
+        throw apiError(HttpStatus.NOT_FOUND, 'attachment_not_found', 'One or more attachment IDs are not accessible.');
+      }
+    }
+
+    const files: Array<{
+      attachmentId: string;
+      fileName: string;
+      format: string;
+      totalRegions: number;
+      lineCount: number;
+      previewLines: string[];
+      warnings: string[];
+      unreadableCount: number;
+    }> = [];
+
+    for (const attId of uniqueIds.slice(0, 5)) {
+      try {
+        const { record, buffer } = await this.attachments.readAttachmentBytes(workspaceId, attId);
+        const parsed = await this.parser.parseAttachment(record.fileName, record.format, buffer);
+        const previewLines = parsed.lines
+          .slice(0, 5)
+          .map((l) => {
+            const parts = [l.extractedCode, l.extractedDescription, l.quantity ? `Qty: ${l.quantity}` : null].filter(Boolean);
+            return parts.join(' — ').slice(0, 140);
+          })
+          .filter(Boolean);
+        files.push({
+          attachmentId: record.id,
+          fileName: record.fileName,
+          format: record.format,
+          totalRegions: parsed.manifest.totalRegions,
+          lineCount: parsed.lines.length,
+          previewLines,
+          warnings: parsed.manifest.warnings,
+          unreadableCount: parsed.manifest.unreadableRegions.length,
+        });
+      } catch (err) {
+        files.push({
+          attachmentId: attId,
+          fileName: `attachment-${files.length + 1}`,
+          format: 'unknown',
+          totalRegions: 0,
+          lineCount: 0,
+          previewLines: [],
+          warnings: [err instanceof Error ? err.message : 'Unable to parse attachment'],
+          unreadableCount: 1,
+        });
+      }
+    }
+
+    return { files };
+  }
+
+  /** Backward-compatible single-attachment entry point delegating to multi-file intake. */
   async createFromAttachment(
     workspaceId: string,
     userId: string | null,
@@ -67,28 +162,194 @@ export class RfqService {
     },
     requestId?: string,
   ) {
+    return this.createFromAttachments(
+      workspaceId,
+      userId,
+      {
+        attachmentIds: [input.attachmentId],
+        threadId: input.threadId,
+        turnId: input.turnId,
+        effectiveAudience: input.effectiveAudience,
+        idempotencyKey: input.idempotencyKey,
+      },
+      requestId,
+    );
+  }
+
+  /**
+   * Durable multi-file RFQ intake batch (Section 6 & Gate A08).
+   * Parses each attachment independently so a corrupt/damaged file produces a
+   * visible failure entry without discarding the successful files in the batch.
+   */
+  async createFromAttachments(
+    workspaceId: string,
+    userId: string | null,
+    input: {
+      attachmentIds: string[];
+      threadId?: string | null;
+      turnId?: string | null;
+      effectiveAudience: Projection;
+      idempotencyKey: string;
+    },
+    requestId?: string,
+    canViewAll = false,
+  ) {
+    const uniqueAttachmentIds = [...new Set(input.attachmentIds)];
+    if (uniqueAttachmentIds.length === 0) {
+      throw apiError(HttpStatus.BAD_REQUEST, 'no_rfq_attachments', 'At least one attachmentId is required.');
+    }
+
+    if (input.threadId && userId) {
+      await assertConversationThreadAccess(this.database, workspaceId, input.threadId, { userId, canViewAll }, 'write');
+    }
+
     const requestHash = createHash('sha256')
-      .update(JSON.stringify([input.attachmentId, input.threadId ?? null, input.effectiveAudience]))
+      .update(JSON.stringify([uniqueAttachmentIds, input.threadId ?? null, input.effectiveAudience]))
       .digest('hex');
 
     // Check idempotency first before reading/parsing bytes
     const existing = await this.database.withTenant(workspaceId, (tx) =>
-      one<{ id: string; request_hash: string; status: string; total_lines: number }>(
+      one<{ id: string; created_by: string | null; request_hash: string; status: string; total_lines: number }>(
         tx,
-        sql`SELECT id, request_hash, status, total_lines FROM rfq_jobs
+        sql`SELECT id, created_by, request_hash, status, total_lines FROM rfq_jobs
             WHERE workspace_id = ${workspaceId} AND idempotency_key = ${input.idempotencyKey}`,
       ),
     );
     if (existing) {
+      if (userId && existing.created_by && existing.created_by !== userId) {
+        throw apiError(HttpStatus.CONFLICT, 'idempotency_key_reused', 'RFQ key belongs to another user.');
+      }
       if (existing.request_hash !== requestHash) {
         throw apiError(HttpStatus.CONFLICT, 'idempotency_key_reused', 'RFQ key was already used for a different request.');
       }
-      return this.getJob(workspaceId, existing.id, input.effectiveAudience);
+      return this.getJob(
+        workspaceId,
+        existing.id,
+        input.effectiveAudience,
+        userId ? { userId, canViewAll } : undefined,
+      );
     }
 
-    const { record, buffer } = await this.attachments.readAttachmentBytes(workspaceId, input.attachmentId);
-    const parsed = await this.parser.parseAttachment(record.fileName, record.format, buffer);
-    await this.attachments.saveParsedManifest(workspaceId, record.id, parsed.manifest as unknown as Record<string, unknown>);
+    if (userId) {
+      const attOwners = await this.database.withTenant(workspaceId, (tx) =>
+        q<{ id: string; uploaded_by: string | null }>(
+          tx,
+          sql`SELECT id, uploaded_by FROM conversation_attachments
+              WHERE workspace_id = ${workspaceId} AND id = ANY(${uuidArray(uniqueAttachmentIds)})`,
+        ),
+      );
+      if (attOwners.some((a) => a.uploaded_by && a.uploaded_by !== userId)) {
+        throw apiError(HttpStatus.NOT_FOUND, 'attachment_not_found', 'One or more attachment IDs are not accessible.');
+      }
+    }
+
+    // Parse every attachment independently; preserve successful files even if one file is damaged/corrupt!
+    const attachmentManifests: Array<{
+      attachmentId: string;
+      ordinal: number;
+      fileName: string;
+      format: string;
+      fileHash: string;
+      status: 'parsed' | 'partial' | 'failed';
+      regionsCount: number;
+      linesCount: number;
+      unreadableCount: number;
+      ocrStatus: RfqSourceManifest['ocrStatus'];
+      errorMessage: string | null;
+      manifest: Record<string, unknown>;
+    }> = [];
+    const combinedLines: Array<ParsedRfqLine & { attachmentId: string; fileName: string }> = [];
+    const allUnreadableRegions: Array<{ key: string; fileName: string; page: number | null; reason: string }> = [];
+    const allWarnings: string[] = [];
+    let totalRegions = 0;
+
+    for (let idx = 0; idx < uniqueAttachmentIds.length; idx += 1) {
+      const attId = uniqueAttachmentIds[idx];
+      let fetchedName = `attachment-${idx + 1}`;
+      try {
+        const { record, buffer } = await this.attachments.readAttachmentBytes(workspaceId, attId);
+        fetchedName = record.fileName;
+        const parsed = await this.parser.parseAttachment(record.fileName, record.format, buffer);
+        await this.attachments.saveParsedManifest(workspaceId, record.id, parsed.manifest as unknown as Record<string, unknown>);
+        totalRegions += parsed.manifest.totalRegions;
+        for (const ur of parsed.manifest.unreadableRegions) {
+          allUnreadableRegions.push({ ...ur, fileName: record.fileName });
+        }
+        allWarnings.push(...parsed.manifest.warnings.map((w) => `${record.fileName}: ${w}`));
+        const fileStatus: 'parsed' | 'partial' =
+          parsed.manifest.unreadableRegions.length > 0 ? 'partial' : 'parsed';
+
+        attachmentManifests.push({
+          attachmentId: record.id,
+          ordinal: idx + 1,
+          fileName: record.fileName,
+          format: record.format,
+          fileHash: parsed.manifest.fileHash,
+          status: fileStatus,
+          regionsCount: parsed.manifest.totalRegions,
+          linesCount: parsed.lines.length,
+          unreadableCount: parsed.manifest.unreadableRegions.length,
+          ocrStatus: parsed.manifest.ocrStatus,
+          errorMessage: null,
+          manifest: parsed.manifest as unknown as Record<string, unknown>,
+        });
+
+        for (const line of parsed.lines) {
+          combinedLines.push({
+            ...line,
+            lineOrdinal: combinedLines.length + 1,
+            lineKey: uniqueAttachmentIds.length > 1 ? `f${idx + 1}:${line.lineKey}` : line.lineKey,
+            attachmentId: record.id,
+            fileName: record.fileName,
+          });
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'Failed to parse attachment';
+        allWarnings.push(`Attachment ${attId}: ${errMsg}`);
+        attachmentManifests.push({
+          attachmentId: attId,
+          ordinal: idx + 1,
+          fileName: fetchedName,
+          format: 'unknown',
+          fileHash: '',
+          status: 'failed',
+          regionsCount: 0,
+          linesCount: 0,
+          unreadableCount: 1,
+          ocrStatus: 'failed',
+          errorMessage: errMsg,
+          manifest: { error: errMsg },
+        });
+      }
+    }
+
+    const docIntelligences = attachmentManifests
+      .map((f) => (f.manifest as { documentIntelligence?: RfqDocumentIntelligence }).documentIntelligence)
+      .filter((d): d is RfqDocumentIntelligence => Boolean(d));
+    const mergedIntelligence = mergeRfqDocumentIntelligences(
+      docIntelligences,
+      attachmentManifests.map((f) => f.fileName),
+      combinedLines.length,
+    );
+
+    const batchManifest = {
+      filesCount: uniqueAttachmentIds.length,
+      files: attachmentManifests.map((f) => ({
+        attachmentId: f.attachmentId,
+        fileName: f.fileName,
+        format: f.format,
+        status: f.status,
+        linesCount: f.linesCount,
+        unreadableCount: f.unreadableCount,
+        ocrStatus: f.ocrStatus,
+        errorMessage: f.errorMessage,
+      })),
+      totalRegions,
+      unreadableRegions: allUnreadableRegions,
+      extractedLineCount: combinedLines.length,
+      warnings: allWarnings,
+      documentIntelligence: mergedIntelligence,
+    };
 
     const rfqJobId = randomUUID();
     await this.database.withTenant(
@@ -104,16 +365,30 @@ export class RfqService {
             id, workspace_id, thread_id, turn_id, attachment_id, created_by, effective_audience,
             status, catalogue_revision, total_regions, total_lines, manifest, idempotency_key, request_hash
           ) VALUES (
-            ${rfqJobId}, ${workspaceId}, ${input.threadId ?? null}, ${input.turnId ?? null}, ${input.attachmentId},
+            ${rfqJobId}, ${workspaceId}, ${input.threadId ?? null}, ${input.turnId ?? null}, ${uniqueAttachmentIds[0]},
             ${userId}, ${input.effectiveAudience}, 'queued', ${revRow?.fp ?? '0:0'},
-            ${parsed.manifest.totalRegions}, ${parsed.lines.length}, ${jsonb(parsed.manifest)},
+            ${totalRegions}, ${combinedLines.length}, ${jsonb(batchManifest)},
             ${input.idempotencyKey}, ${requestHash}
           )`);
 
-        const lineRows = parsed.lines.map((l) => ({
+        for (const fm of attachmentManifests) {
+          await tx.execute(sql`
+            INSERT INTO rfq_job_attachments (
+              workspace_id, rfq_job_id, attachment_id, ordinal, file_name, format, file_hash,
+              status, regions_count, lines_count, unreadable_count, ocr_status, error_message, manifest_json
+            ) VALUES (
+              ${workspaceId}, ${rfqJobId}, ${fm.attachmentId}, ${fm.ordinal}, ${fm.fileName}, ${fm.format},
+              ${fm.fileHash}, ${fm.status}, ${fm.regionsCount}, ${fm.linesCount}, ${fm.unreadableCount},
+              ${fm.ocrStatus}, ${fm.errorMessage}, ${jsonb(fm.manifest)}
+            )
+            ON CONFLICT (workspace_id, rfq_job_id, attachment_id) DO NOTHING`);
+        }
+
+        const lineRows = combinedLines.map((l) => ({
           id: randomUUID(),
           line_ordinal: l.lineOrdinal,
           line_key: l.lineKey,
+          attachment_id: l.attachmentId,
           sheet_name: l.sheetName,
           page_number: l.pageNumber,
           row_ordinal: l.rowOrdinal,
@@ -125,6 +400,13 @@ export class RfqService {
           requested_tier: l.requestedTier,
           shared_heading: l.sharedHeading,
           conditions: l.conditions,
+          source_coordinates: {
+            fileName: l.fileName,
+            sheetName: l.sheetName,
+            pageNumber: l.pageNumber,
+            rowOrdinal: l.rowOrdinal,
+            lineKey: l.lineKey,
+          },
           is_duplicate: l.isDuplicate,
           group_key: l.groupKey,
         }));
@@ -132,17 +414,17 @@ export class RfqService {
         for (const batch of slices(lineRows, 1000)) {
           await tx.execute(sql`
             INSERT INTO rfq_lines (
-              id, workspace_id, rfq_job_id, line_ordinal, line_key, sheet_name, page_number, row_ordinal,
+              id, workspace_id, rfq_job_id, line_ordinal, line_key, attachment_id, sheet_name, page_number, row_ordinal,
               raw_text, extracted_code, extracted_description, quantity, unit, requested_tier, shared_heading,
-              conditions, is_duplicate, group_key
+              conditions, source_coordinates, is_duplicate, group_key
             )
-            SELECT x.id, ${workspaceId}, ${rfqJobId}, x.line_ordinal, x.line_key, x.sheet_name, x.page_number, x.row_ordinal,
+            SELECT x.id, ${workspaceId}, ${rfqJobId}, x.line_ordinal, x.line_key, x.attachment_id, x.sheet_name, x.page_number, x.row_ordinal,
                    x.raw_text, x.extracted_code, x.extracted_description, x.quantity, x.unit, x.requested_tier, x.shared_heading,
-                   x.conditions, x.is_duplicate, x.group_key
+                   x.conditions, x.source_coordinates, x.is_duplicate, x.group_key
             FROM jsonb_to_recordset(${JSON.stringify(batch)}::jsonb) AS x(
-              id uuid, line_ordinal int, line_key text, sheet_name text, page_number int, row_ordinal int,
+              id uuid, line_ordinal int, line_key text, attachment_id uuid, sheet_name text, page_number int, row_ordinal int,
               raw_text text, extracted_code text, extracted_description text, quantity text, unit text,
-              requested_tier text, shared_heading text, conditions jsonb, is_duplicate boolean, group_key text
+              requested_tier text, shared_heading text, conditions jsonb, source_coordinates jsonb, is_duplicate boolean, group_key text
             )`);
 
           await tx.execute(sql`
@@ -166,7 +448,12 @@ export class RfqService {
             action: 'rfq.job.created',
             targetType: 'rfq_job',
             targetId: rfqJobId,
-            metadata: { totalLines: parsed.lines.length, unreadableRegions: parsed.manifest.unreadableRegions.length },
+            metadata: {
+              filesCount: uniqueAttachmentIds.length,
+              failedFilesCount: attachmentManifests.filter((f) => f.status === 'failed').length,
+              totalLines: combinedLines.length,
+              unreadableRegions: allUnreadableRegions.length,
+            },
             requestId,
           });
         }
@@ -264,31 +551,41 @@ export class RfqService {
         const line = pendingLines[i];
         const hit = bulkRes.results[i];
         if (hit.status === 'matched') {
-          const activePrices = hit.prices.filter((p) => p.state === 'value' || p.state === 'zero');
-          // Select tier-appropriate price using line.requested_tier or line.quantity
-          let chosenPrice = activePrices[0] ?? null;
-          if (line.requested_tier) {
-            const scoped = activePrices.find((p) => (p.scope ?? '').toLowerCase() === line.requested_tier!.toLowerCase());
-            if (scoped) chosenPrice = scoped;
-          }
-          if (line.quantity && activePrices.length > 1) {
-            const qtyDec = new Decimal(line.quantity);
-            const eligible = activePrices.filter((p) => !p.minQuantity || new Decimal(p.minQuantity).lessThanOrEqualTo(qtyDec));
-            if (eligible.length) {
-              eligible.sort((a, b) => new Decimal(b.minQuantity ?? '0').comparedTo(new Decimal(a.minQuantity ?? '0')));
-              chosenPrice = eligible[0];
-            }
-          }
+          // Enforce identical commercial eligibility across exact, discovery, and RFQ (A03)!
+          const priceOutcome = selectEligiblePriceObservations(
+            hit.prices.map((p) => ({
+              valueState: p.state,
+              amount: p.amount,
+              currency: p.currency,
+              basis: p.basis,
+              priceListScope: p.scope,
+              minQuantity: p.minQuantity,
+              validFrom: p.validFrom ?? null,
+              validTo: p.validTo ?? null,
+              observedAt: p.observedAt ?? new Date().toISOString(),
+              evidenceId: p.evidenceId,
+            })),
+            {
+              asOfMs: Date.now(),
+              requestedQty: line.quantity ? new Decimal(line.quantity) : null,
+              buyerScope: line.requested_tier ?? null,
+            },
+          );
+          const chosenPrice = priceOutcome.status === 'resolved' ? priceOutcome.chosen : null;
+          const chosenAmount = priceOutcome.status === 'resolved' ? priceOutcome.effectiveAmount : null;
 
           const missingData: string[] = [];
-          if (!chosenPrice) missingData.push('price_missing');
+          if (priceOutcome.status === 'ineligible') missingData.push(`price_${priceOutcome.reasonCode}`);
+          else if (priceOutcome.status === 'stale') missingData.push('price_stale');
+          else if (priceOutcome.status === 'conflicting') missingData.push('price_conflicting');
+          else if (!chosenPrice) missingData.push('price_missing');
           if (line.quantity && hit.stockStatus === 'on_hand_only') missingData.push('sellable_stock_unverified_on_hand_only');
           if (line.quantity && hit.stockStatus === 'unknown') missingData.push('stock_unreported');
           if (line.quantity && hit.stockStatus === 'insufficient') missingData.push('stock_insufficient');
 
           const lineTotal =
-            chosenPrice?.amount && line.quantity
-              ? new Decimal(chosenPrice.amount).times(new Decimal(line.quantity)).toString()
+            chosenAmount !== null && line.quantity
+              ? new Decimal(chosenAmount).times(new Decimal(line.quantity)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2)
               : null;
 
           const evidenceRefs = [
@@ -296,7 +593,7 @@ export class RfqService {
             ...(hit.stock?.evidenceId ? [{ evidenceId: hit.stock.evidenceId, field: 'stock' }] : []),
           ];
 
-          const isClarification = missingData.length > 0 && !chosenPrice;
+          const isClarification = !chosenPrice;
           updates.push({
             rfq_line_id: line.line_id,
             status: isClarification ? 'clarification_needed' : 'verified',
@@ -306,10 +603,10 @@ export class RfqService {
             candidate_title: hit.entity.title,
             candidates: [{ entityId: hit.entity.entityId, code: hit.entity.code, title: hit.entity.title, score: 1 }],
             commercial_summary: {
-              unitPrice: chosenPrice?.amount ?? null,
+              unitPrice: chosenAmount,
               currency: chosenPrice?.currency ?? null,
               basis: chosenPrice?.basis ?? null,
-              scope: chosenPrice?.scope ?? null,
+              scope: chosenPrice?.priceListScope ?? null,
               quantity: line.quantity,
               lineTotal,
               stockQuantity: hit.stock?.quantity ?? null,
@@ -319,21 +616,26 @@ export class RfqService {
             verdict:
               missingData.length === 0
                 ? 'verified_match'
-                : !chosenPrice
-                  ? 'identity_matched_price_missing'
-                  : hit.stockStatus === 'on_hand_only'
-                    ? 'verified_price_on_hand_stock_only'
-                    : hit.stockStatus === 'insufficient'
-                      ? 'verified_price_stock_short'
-                      : 'verified_price_stock_unknown',
+                : priceOutcome.status === 'ineligible'
+                  ? `price_ineligible_${priceOutcome.reasonCode}`
+                  : !chosenPrice
+                    ? 'identity_matched_price_missing'
+                    : hit.stockStatus === 'on_hand_only'
+                      ? 'verified_price_on_hand_stock_only'
+                      : hit.stockStatus === 'insufficient'
+                        ? 'verified_price_stock_short'
+                        : 'verified_price_stock_unknown',
             missing_data: missingData,
-            next_action: !chosenPrice
-              ? 'Confirm unit price before quoting'
-              : hit.stockStatus === 'on_hand_only'
-                ? 'Verify sellable stock (physical on-hand only)'
-                : hit.stockStatus === 'insufficient'
-                  ? 'Confirm lead time / replenishment for requested quantity'
-                  : null,
+            next_action:
+              priceOutcome.status === 'ineligible'
+                ? priceOutcome.reason
+                : !chosenPrice
+                  ? 'Confirm unit price before quoting'
+                  : hit.stockStatus === 'on_hand_only'
+                    ? 'Verify sellable stock (physical on-hand only)'
+                    : hit.stockStatus === 'insufficient'
+                      ? 'Confirm lead time / replenishment for requested quantity'
+                      : null,
             evidence_refs: evidenceRefs,
           });
         } else if (hit.status === 'ambiguous') {
@@ -356,8 +658,8 @@ export class RfqService {
         }
       }
 
-      // Phase 2: Grouped capability + lexical/semantic discovery for descriptive unmatched lines
-      // Identical technical descriptions run discovery ONCE per group_key, preserving distinct line IDs & quantities!
+      // Phase 2: Grouped capability + lexical/semantic discovery for ALL descriptive unmatched lines!
+      // No first-100 or first-500 silent cutoff (Gate A08): runs bounded-concurrency waves with checkpoints.
       const groups = new Map<string, Array<(typeof pendingLines)[number]>>();
       for (const { line } of unresolvedForDiscovery) {
         const list = groups.get(line.group_key) ?? [];
@@ -365,69 +667,68 @@ export class RfqService {
         groups.set(line.group_key, list);
       }
 
-      let groupsProcessed = 0;
-      for (const [, groupLines] of groups) {
-        // Check cancellation periodically
-        if (groupsProcessed > 0 && groupsProcessed % 25 === 0) {
-          const stillActive = await this.isJobActive(ws, rfqJobId);
-          if (!stillActive) return { skipped: 'cancelled_mid_run' };
-          await extendLease();
-        }
-        groupsProcessed += 1;
+      const groupEntries = [...groups.entries()];
 
+      // Enterprise set-based pre-screen across ALL unresolved descriptive groups (no 100- or 500-group cutoff!):
+      // Avoids N*4 per-group roundtrips on unmatched lines while guaranteeing 100% recall on every group
+      // that has ANY lexical FTS or approved capability match (past groups 100, 500, or 5,000!).
+      const descriptiveGroups = groupEntries
+        .map(([gkey, groupLines]) => ({
+          gkey,
+          qtext: (groupLines[0]?.extracted_description || '').trim(),
+          hasCode: Boolean(groupLines[0]?.extracted_code),
+        }))
+        .filter((g) => !g.hasCode && g.qtext.length >= 4);
+
+      const candidateGroupKeys = new Set<string>();
+      const hasWorkspaceEmbeddings = await this.database.withTenant(ws, async (tx) => {
+        const emb = await one<{ exists: boolean }>(
+          tx,
+          sql`SELECT EXISTS(SELECT 1 FROM knowledge_embeddings WHERE workspace_id = ${ws} LIMIT 1) AS exists`,
+        );
+        for (const batch of slices(descriptiveGroups, 500)) {
+          const hits = await q<{ gkey: string }>(
+            tx,
+            sql`SELECT g.gkey
+                FROM jsonb_to_recordset(${JSON.stringify(batch.map((b) => ({ gkey: b.gkey, qtext: b.qtext })))}::jsonb)
+                  AS g(gkey text, qtext text)
+                WHERE EXISTS (
+                  SELECT 1 FROM knowledge_chunks c
+                  JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
+                  WHERE c.workspace_id = ${ws} AND c.status = 'active' AND s.deleted_at IS NULL
+                    AND c.generation = s.active_generation
+                    ${rfq.effective_audience === 'buyer' ? sql`AND c.projection = 'buyer'` : sql``}
+                    AND (
+                      to_tsvector('english', c.content) @@ websearch_to_tsquery('english', g.qtext)
+                      OR to_tsvector('simple', c.content) @@ plainto_tsquery('simple', g.qtext)
+                    )
+                )
+                OR EXISTS (
+                  SELECT 1 FROM capability_concepts cc
+                  WHERE cc.workspace_id = ${ws} AND cc.review_state = 'approved'
+                    AND EXISTS (SELECT 1 FROM unnest(cc.phrases) p WHERE length(p) >= 3 AND lower(g.qtext) LIKE '%' || lower(p) || '%')
+                )`,
+          );
+          for (const h of hits) candidateGroupKeys.add(h.gkey);
+        }
+        return Boolean(emb?.exists);
+      });
+
+      // Partition into groups that have at least one lexical/capability/embedding candidate vs instant no-match
+      // so we never issue wasted lease/cancel DB roundtrips over waves with zero candidates!
+      const groupsNeedingDiscovery: Array<[string, Array<(typeof pendingLines)[number]>]> = [];
+      for (const [gkey, groupLines] of groupEntries) {
         const rep = groupLines[0];
         const query = rep.extracted_description || rep.extracted_code || '';
-        // Lines with explicit SKU codes already completed exact + batched trigram resolution above;
-        // run capability/semantic discovery only for descriptive (no-SKU) lines (bounded per batch).
-        const shouldRunDiscovery = !rep.extracted_code && query.length >= 4 && groupsProcessed <= 100;
-
-        let discovered: Awaited<ReturnType<KnowledgeRetrievalService['discover']>> | null = null;
-        if (shouldRunDiscovery) {
-          try {
-            discovered = await this.retrieval.discover(ws, {
-              query,
-              projection: rfq.effective_audience,
-              k: 3,
-              allowRecovery: false,
-            });
-          } catch (err) {
-            this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'RFQ group discovery failed');
-          }
-        }
-
-        const top = discovered?.candidates[0] ?? null;
-        for (const line of groupLines) {
-          if (top && top.entityId && top.code && top.title && (top.capabilities.some((c) => c.polarity === 'supports') || top.routes.lexical)) {
-            const pObs = top.observations.find((o) => o.kind === 'price' && (o.valueState === 'value' || o.valueState === 'zero'));
-            const lineTotal =
-              pObs?.amount && line.quantity
-                ? new Decimal(pObs.amount).times(new Decimal(line.quantity)).toString()
-                : null;
-            updates.push({
-              rfq_line_id: line.line_id,
-              status: top.capabilities.some((c) => c.polarity === 'supports') ? 'verified' : 'clarification_needed',
-              route_used: top.capabilities.length ? 'capability_discovery' : 'lexical_semantic',
-              candidate_entity_id: top.entityId,
-              candidate_code: top.code,
-              candidate_title: top.title,
-              candidates: discovered!.candidates.slice(0, 3).map((c) => ({ entityId: c.entityId, code: c.code, title: c.title, score: c.score })),
-              commercial_summary: {
-                unitPrice: pObs?.amount ?? null,
-                currency: pObs?.currency ?? null,
-                basis: pObs?.basis ?? null,
-                quantity: line.quantity,
-                lineTotal,
-              },
-              verdict: top.capabilities.some((c) => c.polarity === 'supports') ? 'capability_verified' : 'suggested_candidate_confirm',
-              missing_data: pObs ? [] : ['price_missing'],
-              next_action: top.capabilities.some((c) => c.polarity === 'supports') ? null : 'Confirm suggested offering fit',
-              evidence_refs: top.evidenceIds.slice(0, 3).map((eid) => ({ evidenceId: eid })),
-            });
-          } else {
+        const eligible = !rep.extracted_code && query.length >= 4 && (candidateGroupKeys.has(gkey) || hasWorkspaceEmbeddings);
+        if (eligible) {
+          groupsNeedingDiscovery.push([gkey, groupLines]);
+        } else {
+          for (const line of groupLines) {
             updates.push({
               rfq_line_id: line.line_id,
               status: 'no_verified_match',
-              route_used: shouldRunDiscovery ? 'discovery_none' : 'exact_none',
+              route_used: !rep.extracted_code && query.length >= 4 ? 'discovery_none' : 'exact_none',
               candidate_entity_id: null,
               candidate_code: null,
               candidate_title: null,
@@ -438,6 +739,107 @@ export class RfqService {
               next_action: 'Source manually or confirm SKU with buyer',
               evidence_refs: [],
             });
+          }
+        }
+      }
+
+      let groupsProcessed = 0;
+      for (const groupWave of slices(groupsNeedingDiscovery, 16)) {
+        if (groupsProcessed > 0) {
+          const stillActive = await this.isJobActive(ws, rfqJobId);
+          if (!stillActive) return { skipped: 'cancelled_mid_run' };
+          await extendLease();
+        }
+
+        const waveResults = await Promise.all(
+          groupWave.map(async ([, groupLines]) => {
+            const rep = groupLines[0];
+            const query = rep.extracted_description || rep.extracted_code || '';
+            let discovered: Awaited<ReturnType<KnowledgeRetrievalService['discover']>> | null = null;
+            try {
+              discovered = await this.retrieval.discover(ws, {
+                query,
+                projection: rfq.effective_audience,
+                k: 3,
+                allowRecovery: false,
+                disableSemantic: !hasWorkspaceEmbeddings,
+              });
+            } catch (err) {
+              this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'RFQ group discovery failed');
+            }
+            return { groupLines, shouldRunDiscovery: true, discovered };
+          }),
+        );
+        groupsProcessed += groupWave.length;
+
+        for (const { groupLines, shouldRunDiscovery, discovered } of waveResults) {
+          const top = discovered?.candidates[0] ?? null;
+          for (const line of groupLines) {
+            if (top && top.entityId && top.code && top.title && (top.capabilities.some((c) => c.polarity === 'supports') || top.routes.lexical)) {
+              const pOutcome = selectEligiblePriceObservations(
+                top.observations
+                  .filter((o) => o.kind === 'price')
+                  .map((o) => ({
+                    valueState: o.valueState,
+                    amount: o.amount,
+                    currency: o.currency,
+                    basis: o.basis,
+                    priceListScope: o.scope,
+                    minQuantity: o.minQuantity,
+                    validFrom: o.validFrom,
+                    validTo: o.validTo,
+                    observedAt: o.observedAt,
+                    evidenceId: o.evidenceId,
+                  })),
+                {
+                  asOfMs: Date.now(),
+                  requestedQty: line.quantity ? new Decimal(line.quantity) : null,
+                  buyerScope: line.requested_tier ?? null,
+                },
+              );
+              const chosenPrice = pOutcome.status === 'resolved' ? pOutcome.chosen : null;
+              const chosenAmount = pOutcome.status === 'resolved' ? pOutcome.effectiveAmount : null;
+              const lineTotal =
+                chosenAmount !== null && line.quantity
+                  ? new Decimal(chosenAmount).times(new Decimal(line.quantity)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2)
+                  : null;
+              const isCapVerified = top.capabilities.some((c) => c.polarity === 'supports') && Boolean(chosenPrice);
+              updates.push({
+                rfq_line_id: line.line_id,
+                status: isCapVerified ? 'verified' : 'clarification_needed',
+                route_used: top.capabilities.length ? 'capability_discovery' : 'lexical_semantic',
+                candidate_entity_id: top.entityId,
+                candidate_code: top.code,
+                candidate_title: top.title,
+                candidates: discovered!.candidates.slice(0, 3).map((c) => ({ entityId: c.entityId, code: c.code, title: c.title, score: c.score })),
+                commercial_summary: {
+                  unitPrice: chosenAmount,
+                  currency: chosenPrice?.currency ?? null,
+                  basis: chosenPrice?.basis ?? null,
+                  quantity: line.quantity,
+                  lineTotal,
+                },
+                verdict: isCapVerified ? 'capability_verified' : 'suggested_candidate_confirm',
+                missing_data: chosenPrice ? [] : [pOutcome.status === 'ineligible' ? `price_${pOutcome.reasonCode}` : 'price_missing'],
+                next_action: isCapVerified ? null : 'Confirm suggested offering fit & pricing',
+                evidence_refs: top.evidenceIds.slice(0, 3).map((eid) => ({ evidenceId: eid })),
+              });
+            } else {
+              updates.push({
+                rfq_line_id: line.line_id,
+                status: 'no_verified_match',
+                route_used: shouldRunDiscovery ? 'discovery_none' : 'exact_none',
+                candidate_entity_id: null,
+                candidate_code: null,
+                candidate_title: null,
+                candidates: [],
+                commercial_summary: { quantity: line.quantity },
+                verdict: 'no_verified_match',
+                missing_data: ['catalog_match'],
+                next_action: 'Source manually or confirm SKU with buyer',
+                evidence_refs: [],
+              });
+            }
           }
         }
       }
@@ -537,7 +939,7 @@ export class RfqService {
 
   /* ------------------------------------ Reads, Pagination & Export ----- */
 
-  async listJobs(ws: string, effectiveAudience: Projection, limit = 25) {
+  async listJobs(ws: string, effectiveAudience: Projection, limit = 25, actor?: ConversationActorScope) {
     return this.database.withTenant(ws, (tx) =>
       q<{
         id: string;
@@ -554,23 +956,378 @@ export class RfqService {
         unmatched_count: number;
         failed_count: number;
         summary_text: string | null;
+        created_by: string | null;
+        created_by_name: string | null;
+        created_by_role: string | null;
+        is_own_job: boolean;
         created_at: string;
         completed_at: string | null;
       }>(
         tx,
-        sql`SELECT id, thread_id, turn_id, attachment_id, effective_audience, status, total_regions, total_lines,
-                   processed_lines, verified_count, clarification_count, unmatched_count, failed_count,
-                   summary_text, created_at, completed_at
-            FROM rfq_jobs
-            WHERE workspace_id = ${ws}
-              ${effectiveAudience === 'buyer' ? sql`AND effective_audience = 'buyer'` : sql``}
-            ORDER BY created_at DESC
+        sql`SELECT r.id, r.thread_id, r.turn_id, r.attachment_id, r.effective_audience, r.status, r.total_regions, r.total_lines,
+                   r.processed_lines, r.verified_count, r.clarification_count, r.unmatched_count, r.failed_count,
+                   r.summary_text, r.created_by,
+                   COALESCE(NULLIF(trim(u.display_name), ''), split_part(u.email, '@', 1), 'Team member') AS created_by_name,
+                   COALESCE(m.role, 'member') AS created_by_role,
+                   ${actor ? sql`(r.created_by = ${actor.userId})` : sql`true`} AS is_own_job,
+                   r.created_at, r.completed_at
+            FROM rfq_jobs r
+            LEFT JOIN users u ON u.id = r.created_by
+            LEFT JOIN memberships m ON m.workspace_id = r.workspace_id AND m.user_id = r.created_by
+            WHERE r.workspace_id = ${ws}
+              ${effectiveAudience === 'buyer' ? sql`AND r.effective_audience = 'buyer'` : sql``}
+              ${actor && !actor.canViewAll ? sql`AND r.created_by = ${actor.userId}` : sql``}
+            ORDER BY r.created_at DESC
             LIMIT ${Math.min(100, Math.max(1, limit))}`,
       ),
     );
   }
 
-  async getJob(ws: string, rfqJobId: string, effectiveAudience: Projection) {
+  /**
+   * Intelligent RFQ File Library with extracted document intelligence (client names,
+   * emails, GSTINs, dates, keywords, summary), strict thread & creator metadata,
+   * strictly linked Quotation status (`rfq_job_id`), and zero-false-positive precision search.
+   */
+  async listLibrary(
+    ws: string,
+    effectiveAudience: Projection,
+    input: {
+      q?: string;
+      status?: string;
+      quoteStatus?: 'all' | 'quoted' | 'in_review' | 'not_generated';
+      threadId?: string;
+      dateFrom?: string;
+      dateTo?: string;
+      limit?: number;
+    },
+    actor?: ConversationActorScope,
+  ) {
+    const parsedQuery = parseCommercialSearchQuery(input.q ?? '');
+    const fetchLimit = parsedQuery.hasCriteria ? 200 : Math.min(150, Math.max(1, input.limit ?? 80));
+
+    return this.database.withTenant(ws, async (tx) => {
+      const jobs = await q<{
+        id: string;
+        thread_id: string | null;
+        thread_title: string | null;
+        turn_id: string | null;
+        attachment_id: string | null;
+        effective_audience: Projection;
+        status: string;
+        total_regions: number;
+        total_lines: number;
+        processed_lines: number;
+        verified_count: number;
+        clarification_count: number;
+        unmatched_count: number;
+        failed_count: number;
+        manifest: Record<string, unknown>;
+        summary_text: string | null;
+        created_by: string | null;
+        created_by_name: string | null;
+        created_by_role: string | null;
+        is_own_job: boolean;
+        created_at: string;
+        completed_at: string | null;
+      }>(
+        tx,
+        sql`SELECT r.id, r.thread_id, th.title AS thread_title, r.turn_id, r.attachment_id,
+                   r.effective_audience, r.status, r.total_regions, r.total_lines, r.processed_lines,
+                   r.verified_count, r.clarification_count, r.unmatched_count, r.failed_count,
+                   r.manifest, r.summary_text, r.created_by,
+                   COALESCE(NULLIF(trim(u.display_name), ''), split_part(u.email, '@', 1), 'Team member') AS created_by_name,
+                   COALESCE(m.role, 'member') AS created_by_role,
+                   ${actor ? sql`(r.created_by = ${actor.userId})` : sql`true`} AS is_own_job,
+                   r.created_at, r.completed_at
+            FROM rfq_jobs r
+            LEFT JOIN conversation_threads th ON th.workspace_id = r.workspace_id AND th.id = r.thread_id
+            LEFT JOIN users u ON u.id = r.created_by
+            LEFT JOIN memberships m ON m.workspace_id = r.workspace_id AND m.user_id = r.created_by
+            WHERE r.workspace_id = ${ws}
+              ${effectiveAudience === 'buyer' ? sql`AND r.effective_audience = 'buyer'` : sql``}
+              ${actor && !actor.canViewAll ? sql`AND r.created_by = ${actor.userId}` : sql``}
+              ${input.threadId ? sql`AND r.thread_id = ${input.threadId}` : sql``}
+              ${input.status && input.status !== 'all' ? sql`AND r.status = ${input.status}` : sql``}
+              ${input.dateFrom ? sql`AND r.created_at >= ${input.dateFrom}::timestamptz` : sql``}
+              ${input.dateTo ? sql`AND r.created_at <= (${input.dateTo}::date + interval '1 day')` : sql``}
+            ORDER BY r.created_at DESC
+            LIMIT ${fetchLimit}`,
+      );
+
+      if (jobs.length === 0) {
+        return {
+          items: [],
+          total: 0,
+          stats: { totalRfqs: 0, quotedCount: 0, inReviewCount: 0, notGeneratedCount: 0, attentionCount: 0 },
+        };
+      }
+
+      const jobIds = jobs.map((j) => j.id);
+
+      const [attachments, lineSnippets, linkedReviews] = await Promise.all([
+        q<{
+          rfq_job_id: string;
+          attachment_id: string;
+          ordinal: number;
+          file_name: string;
+          format: string;
+          status: string;
+          regions_count: number;
+          lines_count: number;
+          unreadable_count: number;
+          manifest_json: Record<string, unknown>;
+        }>(
+          tx,
+          sql`SELECT rfq_job_id, attachment_id, ordinal, file_name, format, status,
+                     regions_count, lines_count, unreadable_count, manifest_json
+              FROM rfq_job_attachments
+              WHERE workspace_id = ${ws} AND rfq_job_id = ANY(${uuidArray(jobIds)})
+              ORDER BY ordinal ASC`,
+        ),
+        q<{
+          rfq_job_id: string;
+          line_ordinal: number;
+          raw_text: string;
+          extracted_code: string | null;
+          extracted_description: string;
+          shared_heading: string | null;
+        }>(
+          tx,
+          sql`SELECT rfq_job_id, line_ordinal, raw_text, extracted_code, extracted_description, shared_heading
+              FROM (
+                SELECT rfq_job_id, line_ordinal, raw_text, extracted_code, extracted_description, shared_heading,
+                       row_number() OVER (PARTITION BY rfq_job_id ORDER BY line_ordinal ASC) AS rn
+                FROM rfq_lines
+                WHERE workspace_id = ${ws} AND rfq_job_id = ANY(${uuidArray(jobIds)})
+              ) s
+              WHERE s.rn <= 30`,
+        ),
+        q<{
+          id: string;
+          rfq_job_id: string | null;
+          status: string;
+          revision: number;
+          buyer_name: string | null;
+          buyer_details_json: Record<string, unknown>;
+          totals_json: Record<string, unknown>;
+          currency: string | null;
+          created_by: string | null;
+          updated_at: string;
+        }>(
+          tx,
+          sql`SELECT id, rfq_job_id, status, revision, buyer_name, buyer_details_json, totals_json, currency, created_by, updated_at
+              FROM quote_reviews
+              WHERE workspace_id = ${ws}
+                AND rfq_job_id = ANY(${uuidArray(jobIds)})
+                AND status <> 'CANCELLED'
+                ${effectiveAudience === 'buyer' ? sql`AND effective_audience = 'buyer'` : sql``}
+              ORDER BY updated_at DESC`,
+        ),
+      ]);
+
+      const reviewIds = linkedReviews.map((r) => r.id);
+      const linkedDrafts =
+        reviewIds.length > 0
+          ? await q<{
+              id: string;
+              review_id: string;
+              draft_code: string;
+              version_number: number;
+              buyer_name: string | null;
+              approval_status: string;
+              pdf_status: string;
+              template_id: string;
+              totals_json: Record<string, unknown>;
+              currency: string | null;
+              created_at: string;
+            }>(
+              tx,
+              sql`SELECT id, review_id, draft_code, version_number, buyer_name, approval_status,
+                         pdf_status, template_id, totals_json, currency, created_at
+                  FROM quote_draft_versions
+                  WHERE workspace_id = ${ws} AND review_id = ANY(${uuidArray(reviewIds)})
+                  ORDER BY version_number DESC, created_at DESC`,
+            )
+          : [];
+
+      const attsByJob = new Map<string, typeof attachments>();
+      for (const a of attachments) {
+        attsByJob.set(a.rfq_job_id, [...(attsByJob.get(a.rfq_job_id) ?? []), a]);
+      }
+
+      const linesByJob = new Map<string, typeof lineSnippets>();
+      for (const l of lineSnippets) {
+        linesByJob.set(l.rfq_job_id, [...(linesByJob.get(l.rfq_job_id) ?? []), l]);
+      }
+
+      const draftsByReview = new Map<string, typeof linkedDrafts>();
+      for (const d of linkedDrafts) {
+        draftsByReview.set(d.review_id, [...(draftsByReview.get(d.review_id) ?? []), d]);
+      }
+
+      const reviewsByJob = new Map<string, typeof linkedReviews>();
+      for (const r of linkedReviews) {
+        if (!r.rfq_job_id) continue;
+        reviewsByJob.set(r.rfq_job_id, [...(reviewsByJob.get(r.rfq_job_id) ?? []), r]);
+      }
+
+      const allEnriched = jobs.map((job) => {
+        const jobAtts = attsByJob.get(job.id) ?? [];
+        const fileNames = jobAtts.map((a) => a.file_name).filter(Boolean);
+        const jobLines = linesByJob.get(job.id) ?? [];
+        const jobReviews = reviewsByJob.get(job.id) ?? [];
+        const jobDrafts = jobReviews.flatMap((rev) => draftsByReview.get(rev.id) ?? []);
+
+        const intel = coerceRfqDocumentIntelligence(job.manifest, {
+          fileNames,
+          summaryText: job.summary_text,
+          threadTitle: job.thread_title,
+          lineSnippets: jobLines.map((l) => ({
+            rawText: l.raw_text,
+            extractedCode: l.extracted_code,
+            extractedDescription: l.extracted_description,
+            sharedHeading: l.shared_heading,
+          })),
+        });
+
+        // Also enrich client/tax/email hints from linked reviews if any exist
+        const linkedClientNames = [...intel.clientNames];
+        const linkedEmails = [...intel.emails];
+        const linkedTaxIds = [...intel.taxIds];
+        for (const rev of jobReviews) {
+          if (rev.buyer_name?.trim() && !linkedClientNames.some((c) => c.toLowerCase() === rev.buyer_name!.trim().toLowerCase())) {
+            linkedClientNames.push(rev.buyer_name.trim());
+          }
+          const bd = rev.buyer_details_json ?? {};
+          if (typeof bd.email === 'string' && bd.email.trim()) linkedEmails.push(bd.email.trim().toLowerCase());
+          if (typeof bd.taxId === 'string' && bd.taxId.trim()) linkedTaxIds.push(bd.taxId.trim().toUpperCase());
+        }
+
+        const latestDraft = jobDrafts[0] ?? null;
+        const latestReview = jobReviews[0] ?? null;
+        const quotationStatus: 'quoted' | 'in_review' | 'not_generated' =
+          jobDrafts.length > 0 ? 'quoted' : jobReviews.length > 0 ? 'in_review' : 'not_generated';
+
+        const hit = evaluateCommercialSearch(parsedQuery, {
+          id: job.id,
+          threadId: job.thread_id,
+          threadTitle: job.thread_title,
+          rfqJobId: job.id,
+          fileNames,
+          clientNames: linkedClientNames,
+          emails: [...new Set(linkedEmails)],
+          phones: intel.phones,
+          gstins: intel.gstins,
+          taxIds: [...new Set([...intel.taxIds, ...linkedTaxIds])],
+          referenceNumbers: intel.referenceNumbers,
+          dates: [...intel.documentDates, ...intel.documentDateLabels, job.created_at, job.completed_at].filter(
+            (v): v is string => Boolean(v),
+          ),
+          locations: intel.locations,
+          itemCodes: intel.itemCodes,
+          itemTitles: jobLines.map((l) => l.extracted_description).slice(0, 25),
+          keywords: intel.keywords,
+          creatorName: job.created_by_name,
+          creatorRole: job.created_by_role,
+          shortSummary: `${intel.shortSummary} ${job.summary_text ?? ''}`.trim(),
+          rawExcerpt: intel.rawExcerpt,
+          linkedQuoteCodes: jobDrafts.map((d) => d.draft_code),
+        });
+
+        return {
+          id: job.id,
+          threadId: job.thread_id,
+          threadTitle: job.thread_title,
+          turnId: job.turn_id,
+          effectiveAudience: job.effective_audience,
+          status: job.status,
+          totalRegions: job.total_regions,
+          totalLines: job.total_lines,
+          processedLines: job.processed_lines,
+          verifiedCount: job.verified_count,
+          clarificationCount: job.clarification_count,
+          unmatchedCount: job.unmatched_count,
+          failedCount: job.failed_count,
+          summaryText: job.summary_text,
+          createdBy: job.created_by,
+          createdByName: job.created_by_name,
+          createdByRole: job.created_by_role,
+          isOwnJob: job.is_own_job,
+          createdAt: job.created_at,
+          completedAt: job.completed_at,
+          files: jobAtts.map((a) => ({
+            attachmentId: a.attachment_id,
+            fileName: a.file_name,
+            format: a.format,
+            status: a.status,
+            linesCount: a.lines_count,
+            unreadableCount: a.unreadable_count,
+          })),
+          intelligence: {
+            ...intel,
+            clientNames: [...new Set(linkedClientNames)],
+            emails: [...new Set(linkedEmails)],
+            taxIds: [...new Set([...intel.taxIds, ...linkedTaxIds])],
+          },
+          quoteLinkage: {
+            quotationStatus,
+            reviewCount: jobReviews.length,
+            draftCount: jobDrafts.length,
+            latestReviewId: latestReview?.id ?? null,
+            latestReviewStatus: latestReview?.status ?? null,
+            latestDraftId: latestDraft?.id ?? null,
+            latestDraftCode: latestDraft?.draft_code ?? null,
+            latestDraftApprovalStatus: latestDraft?.approval_status ?? null,
+            latestDraftPdfStatus: latestDraft?.pdf_status ?? null,
+            latestDraftGrandTotal: (latestDraft?.totals_json?.grandTotal as string | null | undefined) ?? null,
+            latestDraftCurrency: latestDraft?.currency ?? null,
+            linkedDrafts: jobDrafts.map((d) => ({
+              id: d.id,
+              reviewId: d.review_id,
+              draftCode: d.draft_code,
+              versionNumber: d.version_number,
+              approvalStatus: d.approval_status,
+              pdfStatus: d.pdf_status,
+              createdAt: d.created_at,
+            })),
+          },
+          matchScore: hit.score,
+          matchReasons: hit.matchReasons,
+          _matched: hit.matched,
+        };
+      });
+
+      const stats = {
+        totalRfqs: allEnriched.length,
+        quotedCount: allEnriched.filter((j) => j.quoteLinkage.quotationStatus === 'quoted').length,
+        inReviewCount: allEnriched.filter((j) => j.quoteLinkage.quotationStatus === 'in_review').length,
+        notGeneratedCount: allEnriched.filter((j) => j.quoteLinkage.quotationStatus === 'not_generated').length,
+        attentionCount: allEnriched.filter((j) => j.failedCount > 0 || j.clarificationCount > 0 || j.status === 'partial').length,
+      };
+
+      const filtered = allEnriched
+        .filter((item) => item._matched)
+        .filter((item) => {
+          if (!input.quoteStatus || input.quoteStatus === 'all') return true;
+          return item.quoteLinkage.quotationStatus === input.quoteStatus;
+        })
+        .sort((a, b) => {
+          if (parsedQuery.hasCriteria && b.matchScore !== a.matchScore) {
+            return b.matchScore - a.matchScore;
+          }
+          return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+        })
+        .map(({ _matched: _ignore, ...rest }) => rest);
+
+      return {
+        items: filtered,
+        total: filtered.length,
+        stats,
+      };
+    });
+  }
+
+  async getJob(ws: string, rfqJobId: string, effectiveAudience: Projection, actor?: ConversationActorScope) {
     const row = await this.database.withTenant(ws, (tx) =>
       one<{
         id: string;
@@ -589,6 +1346,7 @@ export class RfqService {
         failed_count: number;
         manifest: Record<string, unknown>;
         summary_text: string | null;
+        created_by: string | null;
         created_at: string;
         updated_at: string;
         completed_at: string | null;
@@ -596,12 +1354,15 @@ export class RfqService {
         tx,
         sql`SELECT id, thread_id, turn_id, attachment_id, effective_audience, status, catalogue_revision,
                    total_regions, total_lines, processed_lines, verified_count, clarification_count,
-                   unmatched_count, failed_count, manifest, summary_text, created_at, updated_at, completed_at
+                   unmatched_count, failed_count, manifest, summary_text, created_by, created_at, updated_at, completed_at
             FROM rfq_jobs
             WHERE workspace_id = ${ws} AND id = ${rfqJobId}`,
       ),
     );
     if (!row) throw apiError(HttpStatus.NOT_FOUND, 'rfq_job_not_found', 'RFQ job not found.');
+    if (actor && !actor.canViewAll && row.created_by !== actor.userId) {
+      throw apiError(HttpStatus.NOT_FOUND, 'rfq_job_not_found', 'RFQ job not found.');
+    }
     if (effectiveAudience === 'buyer' && row.effective_audience === 'internal') {
       throw apiError(HttpStatus.FORBIDDEN, 'internal_rfq_denied', 'Your role cannot view an internal-scope RFQ ledger.');
     }
@@ -622,6 +1383,8 @@ export class RfqService {
       failedCount: row.failed_count,
       manifest: row.manifest,
       summaryText: row.summary_text,
+      createdBy: row.created_by,
+      isOwnJob: actor ? row.created_by === actor.userId : true,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       completedAt: row.completed_at,
@@ -633,8 +1396,9 @@ export class RfqService {
     rfqJobId: string,
     effectiveAudience: Projection,
     input: { status?: string; page: number; pageSize: number },
+    actor?: ConversationActorScope,
   ) {
-    await this.getJob(ws, rfqJobId, effectiveAudience);
+    await this.getJob(ws, rfqJobId, effectiveAudience, actor);
     const page = Math.max(1, input.page);
     const pageSize = Math.min(200, Math.max(1, input.pageSize));
     const offset = (page - 1) * pageSize;
@@ -732,7 +1496,28 @@ export class RfqService {
     });
   }
 
-  async cancel(ws: string, userId: string, rfqJobId: string) {
+  private async assertRfqWriteAccess(ws: string, userId: string, rfqJobId: string, canViewAll = false) {
+    const row = await this.database.withTenant(ws, (tx) =>
+      one<{ id: string; created_by: string | null }>(
+        tx,
+        sql`SELECT id, created_by FROM rfq_jobs WHERE workspace_id = ${ws} AND id = ${rfqJobId}`,
+      ),
+    );
+    if (!row) throw apiError(HttpStatus.NOT_FOUND, 'rfq_job_not_found', 'RFQ job not found.');
+    if (row.created_by !== userId) {
+      if (canViewAll) {
+        throw apiError(
+          HttpStatus.FORBIDDEN,
+          'rfq_read_only',
+          'You have read-only visibility into teammate RFQ jobs.',
+        );
+      }
+      throw apiError(HttpStatus.NOT_FOUND, 'rfq_job_not_found', 'RFQ job not found.');
+    }
+  }
+
+  async cancel(ws: string, userId: string, rfqJobId: string, canViewAll = false) {
+    await this.assertRfqWriteAccess(ws, userId, rfqJobId, canViewAll);
     await this.database.withTenant(
       ws,
       async (tx) => {
@@ -749,7 +1534,8 @@ export class RfqService {
     return { cancelled: true, rfqJobId };
   }
 
-  async retryFailed(ws: string, userId: string, rfqJobId: string) {
+  async retryFailed(ws: string, userId: string, rfqJobId: string, canViewAll = false) {
+    await this.assertRfqWriteAccess(ws, userId, rfqJobId, canViewAll);
     const nextRev = await this.database.withTenant(
       ws,
       async (tx) => {
@@ -788,8 +1574,13 @@ export class RfqService {
     return { retriedLines: nextRev, rfqJobId };
   }
 
-  async exportCsv(ws: string, rfqJobId: string, effectiveAudience: Projection): Promise<{ fileName: string; csv: string }> {
-    const job = await this.getJob(ws, rfqJobId, effectiveAudience);
+  async exportCsv(
+    ws: string,
+    rfqJobId: string,
+    effectiveAudience: Projection,
+    actor?: ConversationActorScope,
+  ): Promise<{ fileName: string; csv: string }> {
+    const job = await this.getJob(ws, rfqJobId, effectiveAudience, actor);
     const rows = await this.database.withTenant(ws, (tx) =>
       q<{
         line_ordinal: number;
@@ -872,5 +1663,222 @@ export class RfqService {
       fileName: `rfq-${job.id.slice(0, 8)}-ledger.csv`,
       csv: lines.join('\r\n'),
     };
+  }
+
+  async listAttachments(ws: string, rfqJobId: string, effectiveAudience: Projection, actor?: ConversationActorScope) {
+    await this.getJob(ws, rfqJobId, effectiveAudience, actor);
+    return this.database.withTenant(ws, (tx) =>
+      q<{
+        id: string;
+        attachment_id: string;
+        ordinal: number;
+        file_name: string;
+        format: string;
+        file_hash: string;
+        status: string;
+        regions_count: number;
+        lines_count: number;
+        unreadable_count: number;
+        ocr_status: string;
+        error_message: string | null;
+        manifest_json: Record<string, unknown>;
+        created_at: string;
+      }>(
+        tx,
+        sql`SELECT id, attachment_id, ordinal, file_name, format, file_hash, status,
+                   regions_count, lines_count, unreadable_count, ocr_status, error_message, manifest_json, created_at
+            FROM rfq_job_attachments
+            WHERE workspace_id = ${ws} AND rfq_job_id = ${rfqJobId}
+            ORDER BY ordinal ASC`,
+      ),
+    );
+  }
+
+  async patchLineDecision(
+    ws: string,
+    userId: string,
+    rfqJobId: string,
+    lineId: string,
+    effectiveAudience: Projection,
+    input: {
+      quantity?: string | null;
+      selectedEntityId?: string | null;
+      exclude?: boolean;
+      note?: string | null;
+    },
+    canViewAll = false,
+  ) {
+    await this.assertRfqWriteAccess(ws, userId, rfqJobId, canViewAll);
+    await this.getJob(ws, rfqJobId, effectiveAudience, { userId, canViewAll });
+    return this.database.withTenant(
+      ws,
+      async (tx) => {
+        const line = await one<{
+          id: string;
+          quantity: string | null;
+          unit: string | null;
+          requested_tier: string | null;
+          extracted_description: string;
+        }>(
+          tx,
+          sql`SELECT id, quantity, unit, requested_tier, extracted_description
+              FROM rfq_lines
+              WHERE workspace_id = ${ws} AND rfq_job_id = ${rfqJobId} AND id = ${lineId}
+              FOR UPDATE`,
+        );
+        if (!line) throw apiError(HttpStatus.NOT_FOUND, 'rfq_line_not_found', 'RFQ line not found.');
+
+        const nextQty = input.quantity !== undefined ? input.quantity : line.quantity;
+        if (input.quantity !== undefined) {
+          await tx.execute(
+            sql`UPDATE rfq_lines SET quantity = ${nextQty} WHERE workspace_id = ${ws} AND id = ${lineId}`,
+          );
+        }
+
+        const latest = await one<{
+          revision: number;
+          status: string;
+          route_used: string | null;
+          candidate_entity_id: string | null;
+          candidate_code: string | null;
+          candidate_title: string | null;
+          candidates: unknown[];
+          commercial_summary: Record<string, unknown>;
+          verdict: string;
+          missing_data: string[];
+          next_action: string | null;
+          evidence_refs: unknown[];
+        }>(
+          tx,
+          sql`SELECT revision, status, route_used, candidate_entity_id, candidate_code, candidate_title,
+                     candidates, commercial_summary, verdict, missing_data, next_action, evidence_refs
+              FROM rfq_line_results
+              WHERE workspace_id = ${ws} AND rfq_job_id = ${rfqJobId} AND rfq_line_id = ${lineId}
+              ORDER BY revision DESC LIMIT 1`,
+        );
+
+        const nextRev = (latest?.revision ?? 0) + 1;
+        let entityId = latest?.candidate_entity_id ?? null;
+        let entityCode = latest?.candidate_code ?? null;
+        let entityTitle = latest?.candidate_title ?? null;
+        let status = latest?.status ?? 'clarification_needed';
+        let verdict = latest?.verdict ?? 'human_updated';
+        const missingData = new Set<string>(latest?.missing_data ?? []);
+        let commercialSummary: Record<string, unknown> = { ...(latest?.commercial_summary ?? {}), quantity: nextQty };
+        let evidenceRefs: unknown[] = latest?.evidence_refs ?? [];
+
+        if (input.exclude) {
+          status = 'clarification_needed';
+          verdict = 'excluded_by_user';
+          commercialSummary = { ...commercialSummary, excluded: true, note: input.note ?? null };
+        } else if (input.selectedEntityId) {
+          const snap = await this.retrieval.getEntitySnapshot(ws, input.selectedEntityId, effectiveAudience);
+          if (!snap) {
+            throw apiError(HttpStatus.NOT_FOUND, 'entity_not_found', 'Selected catalog entity is not available in this scope.');
+          }
+          entityId = snap.entity.id;
+          entityCode = snap.entity.entity_key;
+          entityTitle = snap.entity.title;
+          const priceOutcome = selectEligiblePriceObservations(
+            snap.observations
+              .filter((o) => o.kind === 'price')
+              .map((o) => ({
+                valueState: o.valueState,
+                amount: o.amount,
+                currency: o.currency,
+                basis: o.basis,
+                priceListScope: o.scope,
+                minQuantity: o.minQuantity,
+                validFrom: o.validFrom,
+                validTo: o.validTo,
+                observedAt: o.observedAt,
+                evidenceId: o.evidenceId,
+              })),
+            {
+              asOfMs: Date.now(),
+              requestedQty: nextQty ? new Decimal(nextQty) : null,
+              buyerScope: line.requested_tier ?? null,
+            },
+          );
+          const chosenPrice = priceOutcome.status === 'resolved' ? priceOutcome.chosen : null;
+          const chosenAmount = priceOutcome.status === 'resolved' ? priceOutcome.effectiveAmount : null;
+          const lineTotal =
+            chosenAmount && nextQty
+              ? new Decimal(chosenAmount).times(new Decimal(nextQty)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2)
+              : null;
+          missingData.delete('candidate_disambiguation');
+          missingData.delete('catalog_match');
+          if (chosenPrice) {
+            missingData.delete('price_missing');
+            status = 'verified';
+            verdict = 'human_selected_verified';
+          } else {
+            missingData.add('price_missing');
+            status = 'clarification_needed';
+            verdict = 'human_selected_price_missing';
+          }
+          commercialSummary = {
+            ...commercialSummary,
+            unitPrice: chosenAmount,
+            currency: chosenPrice?.currency ?? null,
+            basis: chosenPrice?.basis ?? null,
+            scope: chosenPrice?.priceListScope ?? null,
+            quantity: nextQty,
+            lineTotal,
+            excluded: false,
+            note: input.note ?? null,
+          };
+          evidenceRefs = [
+            ...(chosenPrice?.evidenceId ? [{ evidenceId: chosenPrice.evidenceId, field: 'price' }] : []),
+            ...(snap.entity.evidence_id ? [{ evidenceId: snap.entity.evidence_id, field: 'entity' }] : []),
+          ];
+        } else if (input.quantity !== undefined && commercialSummary.unitPrice) {
+          const unitPrice = String(commercialSummary.unitPrice);
+          commercialSummary = {
+            ...commercialSummary,
+            quantity: nextQty,
+            lineTotal: nextQty
+              ? new Decimal(unitPrice).times(new Decimal(nextQty)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2)
+              : null,
+          };
+        }
+
+        await tx.execute(sql`
+          INSERT INTO rfq_line_results (
+            workspace_id, rfq_job_id, rfq_line_id, requirement_key, revision, status, route_used,
+            candidate_entity_id, candidate_code, candidate_title, candidates, commercial_summary,
+            verdict, missing_data, next_action, evidence_refs
+          ) VALUES (
+            ${ws}, ${rfqJobId}, ${lineId}, 'primary', ${nextRev}, ${status}, 'human_override',
+            ${entityId}, ${entityCode}, ${entityTitle}, ${JSON.stringify(latest?.candidates ?? [])}::jsonb,
+            ${JSON.stringify(commercialSummary)}::jsonb, ${verdict},
+            ${sql`ARRAY[${missingData.size ? sql.join([...missingData].map((m) => sql`${m}`), sql`, `) : sql``}]::text[]`}, ${status === 'verified' ? null : 'Confirm missing commercial fields'},
+            ${JSON.stringify(evidenceRefs)}::jsonb
+          )`);
+
+        await audit(tx, {
+          workspaceId: ws,
+          userId,
+          action: 'rfq.line.updated',
+          targetType: 'rfq_line',
+          targetId: lineId,
+          metadata: { rfqJobId, revision: nextRev, selectedEntityId: entityId, quantity: nextQty, exclude: Boolean(input.exclude) },
+        });
+
+        return {
+          rfqJobId,
+          lineId,
+          revision: nextRev,
+          status,
+          candidateEntityId: entityId,
+          candidateCode: entityCode,
+          candidateTitle: entityTitle,
+          commercialSummary,
+          verdict,
+          missingData: [...missingData],
+        };
+      },
+      { userId },
+    );
   }
 }

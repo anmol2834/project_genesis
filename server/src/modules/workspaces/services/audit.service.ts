@@ -5,7 +5,9 @@ import { auditEvents } from '../../../infrastructure/database/schema/core.schema
 export type AuditAction =
   | 'workspace.created'
   | 'workspace.updated'
+  | 'workspace.deleted'
   | 'invitation.created'
+  | 'invitation.resent'
   | 'invitation.revoked'
   | 'invitation.accepted'
   | 'member.role_changed'

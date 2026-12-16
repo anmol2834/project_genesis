@@ -3,6 +3,7 @@ import type { WorkspaceRole } from '../../infrastructure/database/schema/core.sc
 export const WORKSPACE_CAPABILITIES = [
   'workspace.read',
   'workspace.update',
+  'workspace.delete',
   'members.read',
   'members.manage',
   'invitations.read',
@@ -13,8 +14,19 @@ export const WORKSPACE_CAPABILITIES = [
   'diagnostics.run',
   'knowledge.read',
   'knowledge.read_internal',
+  'knowledge.manage',
   'knowledge.import',
   'knowledge.publish',
+  'stock.verify',
+  'quotes.review',
+  'quotes.generate_draft',
+  'quotes.approve',
+  'tax.manage',
+  'integrations.manage',
+  'usage.read',
+  'billing.read',
+  'billing.manage',
+  'conversations.view_all',
 ] as const;
 
 export type WorkspaceCapability = (typeof WORKSPACE_CAPABILITIES)[number];
@@ -37,17 +49,32 @@ export const ROLE_CAPABILITIES: Record<WorkspaceRole, readonly WorkspaceCapabili
     'diagnostics.run',
     'knowledge.read',
     'knowledge.read_internal',
+    'knowledge.manage',
     'knowledge.import',
     'knowledge.publish',
+    'stock.verify',
+    'quotes.review',
+    'quotes.generate_draft',
+    'quotes.approve',
+    'tax.manage',
+    'integrations.manage',
+    'usage.read',
+    'billing.read',
+    'billing.manage',
+    'conversations.view_all',
   ],
-  // Members add and review knowledge; publishing it is an owner/admin decision.
+  // Members can converse using buyer-safe knowledge, manage their own personal security/2FA,
+  // and prepare quotation drafts in their own isolated chat threads.
+  // Admin & Owner exclusively manage Knowledge & Catalog, Integrations, Tax & GST, Usage, Billing,
+  // and can inspect all members' conversation threads in read-only audit mode.
   member: [
     'workspace.read',
     'members.read',
     'diagnostics.read',
     'diagnostics.run',
     'knowledge.read',
-    'knowledge.import',
+    'quotes.review',
+    'quotes.generate_draft',
   ],
 };
 

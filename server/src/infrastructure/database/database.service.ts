@@ -203,20 +203,27 @@ export class DatabaseService implements OnApplicationBootstrap, OnModuleDestroy 
       if (production) throw new Error(message);
       this.logger.error({ pending: status.pending }, message);
     }
+    let unsafeRoleName: string | null = null;
     try {
       const role = await this.getPool().query<{ rolname: string; rolsuper: boolean; rolbypassrls: boolean }>(
         'SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user',
       );
       const current = role.rows[0];
       if (current && (current.rolsuper || current.rolbypassrls)) {
-        const message =
-          'DATABASE_URL connects as a superuser or BYPASSRLS role, so row-level security is NOT enforced. Use a dedicated least-privilege role (e.g. proxipilot_app) for the runtime connection.';
-        // A hard requirement for production; a reminder (not a failure) in local development.
-        if (production) this.logger.error({ role: current.rolname }, message);
-        else this.logger.warn({ role: current.rolname }, message);
+        unsafeRoleName = current.rolname;
       }
     } catch {
-      /* role inspection is advisory */
+      /* role inspection query failure is advisory when pg_roles is restricted */
+    }
+    if (unsafeRoleName) {
+      const message =
+        'DATABASE_URL connects as a superuser or BYPASSRLS role, so row-level security is NOT enforced. Use a dedicated least-privilege role (e.g. proxipilot_app) for the runtime connection.';
+      // Fail closed in production so tenant-serving traffic can never bypass RLS; warn in local dev.
+      if (production) {
+        this.logger.error({ role: unsafeRoleName }, message);
+        throw new Error(message);
+      }
+      this.logger.warn({ role: unsafeRoleName }, message);
     }
   }
 

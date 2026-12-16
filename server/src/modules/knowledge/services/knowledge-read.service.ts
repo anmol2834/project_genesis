@@ -202,6 +202,34 @@ export class KnowledgeReadService {
     };
   }
 
+  async readiness(ws: string) {
+    return this.database.withTenant(ws, async (tx) => {
+      const rows = await q<{ category_slug: KnowledgeCategorySlug; published: number }>(
+        tx,
+        sql`SELECT s.category_slug,
+                   count(*) FILTER (WHERE s.active_version_id IS NOT NULL)::int AS published
+            FROM knowledge_sources s
+            WHERE s.workspace_id = ${ws}
+              AND s.deleted_at IS NULL
+              AND s.category_slug IN ('company-info', 'products-services')
+            GROUP BY s.category_slug`,
+      );
+      const publishedMap = new Map(rows.map((r) => [r.category_slug, r.published > 0]));
+      const companyInfoCompleted = Boolean(publishedMap.get('company-info'));
+      const productsOrServicesCompleted = Boolean(publishedMap.get('products-services'));
+      const missingRequiredCategories = REQUIRED_CATEGORIES.filter((slug) =>
+        slug === 'company-info' ? !companyInfoCompleted : !productsOrServicesCompleted,
+      );
+      return {
+        workspaceId: ws,
+        companyInfoCompleted,
+        productsOrServicesCompleted,
+        isWorkspaceUnlocked: missingRequiredCategories.length === 0,
+        missingRequiredCategories,
+      };
+    });
+  }
+
   async overview(ws: string, userId: string) {
     return this.database.withTenant(
       ws,

@@ -10,20 +10,225 @@ export type Audience = Projection; // 'buyer' | 'internal'
 export type ConversationChannel = 'workspace_chat' | 'whatsapp' | 'email';
 export type AnswerLanguage = 'en' | 'hi' | 'hinglish';
 
+export interface ConversationActorScope {
+  userId: string;
+  canViewAll: boolean;
+}
+
 export type RequirementIntent =
   | 'acknowledgment'
+  | 'platform_help'
+  | 'workflow_clarify'
+  | 'compose_email'
+  | 'edit_draft'
+  | 'compare_options'
+  | 'quote_workflow'
+  | 'extreme_price_lookup'
+  | 'category_followup'
   | 'price_lookup'
   | 'availability_check'
   | 'variant_count_or_list'
   | 'service_rate_range'
+  | 'service_estimate'
+  | 'inclusion_check'
+  | 'pagination_next'
+  | 'rejection_followup'
   | 'measure_filter'
   | 'capability_discovery'
   | 'policy_or_sla'
   | 'support_troubleshooting'
   | 'company_info'
   | 'offer_eligibility'
+  | 'attachment_summary'
   | 'rfq_attachment'
   | 'general_lookup';
+
+export type TurnTask =
+  | 'platform_help'
+  | 'company_info'
+  | 'support_qa'
+  | 'compose_email'
+  | 'edit_draft'
+  | 'compare_options'
+  | 'catalog_browse'
+  | 'exact_lookup'
+  | 'start_or_resume_quote'
+  | 'attachment_summary'
+  | 'attachment_rfq'
+  | 'pagination'
+  | 'clarification'
+  | 'acknowledgment';
+
+export type PresentationFormatPreference =
+  | 'auto'
+  | 'paragraph'
+  | 'bullet_list'
+  | 'ordered_steps'
+  | 'table'
+  | 'email_draft'
+  | 'single_sentence';
+
+export interface ResponseFormatSpec {
+  format: PresentationFormatPreference;
+  forbidTables: boolean;
+  namesOnly: boolean;
+  onlyFields?: string[];
+  maxLines?: number | null;
+  targetItemCount?: number | null;
+  tone?: string | null;
+  recipientName?: string | null;
+  editOperations?: Array<'shorter' | 'warmer' | 'formal' | 'translate' | 'remove_table' | 'add_table' | 'no_prices' | 'add_prices'>;
+  includeTableInEmail?: boolean;
+  explicitNegatedQuote?: boolean;
+  explicitNegatedEmail?: boolean;
+}
+
+export type PresentationCatalogMode = 'none' | 'read_only' | 'select_for_quote';
+
+export interface PresentationTableData {
+  caption?: string | null;
+  headers: string[];
+  rows: string[][];
+  entityIds?: Array<string | null>;
+  evidenceIds?: Array<string | null>;
+}
+
+export type PresentationBlock =
+  | {
+      type: 'paragraph';
+      markdown: string;
+    }
+  | {
+      type: 'bullet_list';
+      title?: string | null;
+      items: string[];
+    }
+  | {
+      type: 'ordered_steps';
+      title?: string | null;
+      steps: string[];
+    }
+  | {
+      type: 'comparison_table';
+      title?: string | null;
+      headers: string[];
+      rows: string[][];
+      entityIds?: Array<string | null>;
+      evidenceIds?: Array<string | null>;
+    }
+  | {
+      type: 'email_draft';
+      recipient: string | null;
+      subject: string;
+      toneLabel?: string | null;
+      language: AnswerLanguage;
+      greeting: string;
+      paragraphs: string[];
+      inlineTable?: PresentationTableData | null;
+      closing: string;
+      signOff: string;
+      copyText: string;
+      referencedEntityIds?: string[];
+    }
+  | {
+      type: 'clarification';
+      question: string;
+      options?: string[];
+    }
+  | {
+      type: 'catalog_reference';
+      title?: string | null;
+      mode: PresentationCatalogMode;
+      entityIds: string[];
+    };
+
+export interface TurnPresentation {
+  version: 1;
+  task: TurnTask;
+  language: AnswerLanguage;
+  catalogMode: PresentationCatalogMode;
+  blocks: PresentationBlock[];
+}
+
+export interface WorkspaceHelpReadiness {
+  workspaceId: string;
+  companyName: string;
+  businessType: 'product' | 'service' | 'hybrid' | null;
+  companyInfoReady: boolean;
+  catalogReady: boolean;
+  policiesReady: boolean;
+  taxConfigured: boolean;
+  canReadKnowledge: boolean;
+  canReviewQuotes: boolean;
+  canApproveQuotes: boolean;
+  emailDeliveryConnected: boolean;
+  schedulesBackendActive: boolean;
+}
+
+export type WorkflowActionKind =
+  | 'select_items'
+  | 'enter_quantities'
+  | 'verify_stock'
+  | 'resolve_shortfall'
+  | 'provide_quote_details'
+  | 'upload_logo'
+  | 'review_quote'
+  | 'download_draft_pdf'
+  | 'recover_legacy_selection';
+
+export interface WorkflowNextAction {
+  id: string;
+  kind: WorkflowActionKind;
+  reason: string;
+  lineIds: string[];
+  allowedChoices: string[];
+  canSkip: boolean;
+  dependencyVersion: string;
+  payload: Record<string, unknown>;
+}
+
+export interface WorkflowInteractionContract {
+  workflowId: string;
+  reviewId: string | null;
+  draftId?: string | null;
+  revision: number;
+  state: 'idle' | 'needs_selection' | 'needs_quantities' | 'needs_decision' | 'review_ready' | 'draft_ready' | 'completed';
+  actionState: 'proposed' | 'committed' | 'skipped' | 'superseded';
+  nextAction: WorkflowNextAction | null;
+  receipt?: Record<string, unknown> | null;
+}
+
+export interface AggregateProofReceipt {
+  kind: 'min_price' | 'max_price' | 'count';
+  scopeLabel: string;
+  categoryFilter: string | null;
+  roleFilter: string | null;
+  verifiedCount: number;
+  missingPriceCount: number;
+  conflictingCount: number;
+  unclassifiedCount: number;
+  excludedSparesCount: number;
+  completeCoverage: boolean;
+  winnerEntityId: string | null;
+  winnerCode: string | null;
+  winnerPriceAmount: string | null;
+  currency: string | null;
+  asOf: string;
+}
+
+export interface BrowseCatalogItemView {
+  entityId: string;
+  code: string;
+  title: string;
+  entityKind: string;
+  unitPriceDisplay: string | null;
+  unitPriceNumeric: number | null;
+  currency: string | null;
+  unit: string | null;
+  basis: string | null;
+  evidenceId: string | null;
+  verdict: 'supported' | 'conditional';
+}
 
 export type QueryMode = 'no_retrieval' | 'exact' | 'exhaustive' | 'discovery' | 'rfq_batch';
 
@@ -67,7 +272,11 @@ export interface Requirement {
   normalizedQuery?: string | null;
   buyerScope?: string | null;
   quantity?: string | null;
+  unit?: string | null;
+  extremeDirection?: 'min' | 'max' | null;
   ambiguousReference?: string | null;
+  structuredSelection?: boolean;
+  ordinalEdit?: { ordinal: number; newQuantity: string; unit?: string | null } | null;
 }
 
 export interface TrustedScope {
@@ -107,6 +316,7 @@ export interface Claim {
   subjectId: string | null;
   subjectCode: string | null;
   subjectTitle: string | null;
+  entityKind?: string | null;
   field: string;
   typedValue: string;
   unit: string | null;
@@ -148,8 +358,10 @@ export interface SuggestedAction {
 export interface TurnResult {
   revision: number;
   status: 'completed' | 'partial' | 'failed' | 'cancelled';
+  task?: TurnTask;
   answerText: string;
   answerLanguage: AnswerLanguage;
+  presentation?: TurnPresentation;
   requirements: Requirement[];
   branchOutcomes: BranchOutcome[];
   supportedClaims: Claim[];
@@ -167,11 +379,26 @@ export interface TurnResult {
   displayedEntityIds: string[];
   rfqJobId: string | null;
   sourceVersions: string[];
+  resultSession?: {
+    sessionId: string;
+    pageNumber: number;
+    totalEligible: number;
+    shownCount: number;
+    remainingCount: number;
+    exhausted: boolean;
+    nextCursor: string | null;
+    revision: number;
+  } | null;
+  workflow?: WorkflowInteractionContract | null;
+  browseItems?: BrowseCatalogItemView[];
+  aggregateProofs?: AggregateProofReceipt[];
+  policyVersion?: string;
 }
 
 export interface DisplayedItemMemory {
   ordinal: number;
   entityId: string;
+  entityKind?: string;
   code: string;
   title: string;
   priceAmount?: string | null;
@@ -181,15 +408,73 @@ export interface DisplayedItemMemory {
   turnId: string;
 }
 
+export interface ThreadArtifactMemory {
+  kind: 'email_draft' | 'comparison' | 'summary' | 'explanation';
+  revision: number;
+  turnId: string;
+  title?: string | null;
+  subject?: string | null;
+  recipient?: string | null;
+  tone?: string | null;
+  language: AnswerLanguage;
+  hasTable?: boolean;
+  content: string;
+  emailDraft?: {
+    recipient: string | null;
+    subject: string;
+    toneLabel?: string | null;
+    greeting: string;
+    paragraphs: string[];
+    inlineTable?: PresentationTableData | null;
+    closing: string;
+    signOff: string;
+    copyText: string;
+  } | null;
+  referencedEntities: Array<{
+    entityId: string;
+    entityKind: string;
+    code: string;
+    title: string;
+    priceText?: string | null;
+    unit?: string | null;
+  }>;
+}
+
 export interface ThreadMemoryState {
   displayedLists?: Array<{
     turnId: string;
     label: string;
+    categoryLabel?: string | null;
     items: DisplayedItemMemory[];
+  }>;
+  /** Explicitly selected items (NEVER auto-populated merely from displaying a single browse result). */
+  explicitSelectedItems?: Array<{
+    entityId: string;
+    entityKind?: string;
+    code: string;
+    title: string;
+    quantity?: string | null;
+    unit?: string | null;
   }>;
   selectedEntityId?: string | null;
   selectedCode?: string | null;
   selectedTitle?: string | null;
+  activeCategoryLabel?: string | null;
+  activeResultSessionId?: string | null;
+  activeWorkflowId?: string | null;
+  activeReviewId?: string | null;
+  lastPendingActionId?: string | null;
+  lastPendingActionKind?: WorkflowActionKind | null;
+  lastTask?: TurnTask | null;
+  lastTopic?: string | null;
+  lastArtifact?: ThreadArtifactMemory | null;
+  recentTurns?: Array<{
+    turnId: string;
+    task?: TurnTask;
+    messageText: string;
+    answerSummary: string;
+    language: AnswerLanguage;
+  }>;
   activeConstraints?: {
     quantity?: string | null;
     priceCeiling?: string | null;
@@ -197,6 +482,8 @@ export interface ThreadMemoryState {
     exclusions?: string[];
     predicates?: HardPredicate[];
     language?: AnswerLanguage;
+    format?: PresentationFormatPreference;
+    forbidTables?: boolean;
   };
 }
 

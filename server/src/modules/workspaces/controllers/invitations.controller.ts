@@ -1,5 +1,5 @@
 import { Body, Controller, HttpCode, Inject, Post, Req } from '@nestjs/common';
-import { ApiTags } from '@nestjs/swagger';
+import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import type { FastifyRequest } from 'fastify';
 import { z } from 'zod';
@@ -29,14 +29,19 @@ export class InvitationsController {
   @Throttle(invitationThrottle())
   @Post('preview')
   @HttpCode(200)
-  preview(@Body({ schema: previewSchema }) body: z.infer<typeof previewSchema>) {
-    return this.invitations.preview(body.token);
+  @ApiOperation({ summary: 'Inspect invitation status without leaking target details to unverified callers' })
+  preview(
+    @Req() request: FastifyRequest,
+    @Body({ schema: previewSchema }) body: z.infer<typeof previewSchema>,
+  ) {
+    return this.invitations.preview(body.token, request.authUser ?? null);
   }
 
   @Authenticated()
   @Throttle(invitationThrottle())
   @Post('accept')
   @HttpCode(200)
+  @ApiOperation({ summary: 'Atomically join the workspace after Cognito/Google email verification' })
   accept(
     @CurrentUser() user: AuthContext,
     @Body({ schema: acceptSchema }) body: z.infer<typeof acceptSchema>,

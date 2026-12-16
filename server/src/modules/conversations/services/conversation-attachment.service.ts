@@ -18,6 +18,7 @@ import { StorageService } from '../../../infrastructure/storage/storage.service.
 import { formatFromFileName, type SourceFormat } from '../../knowledge/domain/categories.js';
 import { audit, jsonb, one } from '../../knowledge/knowledge.db.js';
 import { signatureMatches } from '../../knowledge/services/knowledge-upload.service.js';
+import { assertConversationThreadAccess } from '../thread-access.js';
 
 const GRANT_TTL_MINUTES = 15;
 const ALLOWED_ATTACHMENT_FORMATS = new Set<SourceFormat>(['xlsx', 'csv', 'pdf', 'docx', 'txt', 'md']);
@@ -66,9 +67,19 @@ export class ConversationAttachmentService {
       idempotencyKey: string;
     },
     requestId?: string,
+    canViewAll = false,
   ) {
     if (!this.storage.isConfigured) {
       throw apiError(HttpStatus.SERVICE_UNAVAILABLE, 'storage_unavailable', 'Attachment storage is not configured.');
+    }
+    if (input.threadId) {
+      await assertConversationThreadAccess(
+        this.database,
+        workspaceId,
+        input.threadId,
+        { userId, canViewAll },
+        'write',
+      );
     }
     const format = formatFromFileName(input.fileName);
     if (!format || !ALLOWED_ATTACHMENT_FORMATS.has(format)) {
@@ -97,6 +108,7 @@ export class ConversationAttachmentService {
       async (tx) => {
         const existing = await one<{
           id: string;
+          uploaded_by: string | null;
           request_hash: string;
           status: string;
           file_name: string;
@@ -104,11 +116,14 @@ export class ConversationAttachmentService {
           expires_at: string;
         }>(
           tx,
-          sql`SELECT id, request_hash, status, file_name, format, expires_at
+          sql`SELECT id, uploaded_by, request_hash, status, file_name, format, expires_at
               FROM conversation_attachments
               WHERE workspace_id = ${workspaceId} AND idempotency_key = ${input.idempotencyKey}`,
         );
         if (existing) {
+          if (existing.uploaded_by && existing.uploaded_by !== userId) {
+            throw apiError(HttpStatus.CONFLICT, 'idempotency_key_reused', 'Attachment upload key was reused by another user.');
+          }
           if (existing.request_hash !== requestHash) {
             throw apiError(HttpStatus.CONFLICT, 'idempotency_key_reused', 'Attachment upload key was reused with a different file.');
           }
@@ -162,6 +177,7 @@ export class ConversationAttachmentService {
     const row = await this.database.withTenant(workspaceId, (tx) =>
       one<{
         id: string;
+        uploaded_by: string | null;
         format: SourceFormat;
         content_type: string;
         object_key: string;
@@ -171,12 +187,14 @@ export class ConversationAttachmentService {
         expired: boolean;
       }>(
         tx,
-        sql`SELECT id, format, content_type, object_key, declared_size::text, declared_sha256, status, (expires_at < now()) AS expired
+        sql`SELECT id, uploaded_by, format, content_type, object_key, declared_size::text, declared_sha256, status, (expires_at < now()) AS expired
             FROM conversation_attachments
             WHERE workspace_id = ${workspaceId} AND id = ${attachmentId}`,
       ),
     );
-    if (!row) throw apiError(HttpStatus.NOT_FOUND, 'attachment_not_found', 'Attachment grant not found.');
+    if (!row || (row.uploaded_by && row.uploaded_by !== userId)) {
+      throw apiError(HttpStatus.NOT_FOUND, 'attachment_not_found', 'Attachment grant not found.');
+    }
     if (row.expired) throw apiError(HttpStatus.GONE, 'attachment_grant_expired', 'Attachment upload grant expired.');
     if (row.status !== 'granted' && row.status !== 'received') {
       throw apiError(HttpStatus.CONFLICT, 'attachment_already_finalized', `Attachment is already ${row.status}.`);
@@ -226,6 +244,7 @@ export class ConversationAttachmentService {
           id: string;
           workspace_id: string;
           thread_id: string | null;
+          uploaded_by: string | null;
           file_name: string;
           format: SourceFormat;
           content_type: string;
@@ -240,14 +259,16 @@ export class ConversationAttachmentService {
           created_at: string;
         }>(
           tx,
-          sql`SELECT id, workspace_id, thread_id, file_name, format, content_type, object_key,
+          sql`SELECT id, workspace_id, thread_id, uploaded_by, file_name, format, content_type, object_key,
                      declared_size::text, received_size::text, received_sha256, status, parsed_manifest,
                      error_code, error_message, created_at
               FROM conversation_attachments
               WHERE workspace_id = ${workspaceId} AND id = ${attachmentId}
               FOR UPDATE`,
         );
-        if (!row) throw apiError(HttpStatus.NOT_FOUND, 'attachment_not_found', 'Attachment not found.');
+        if (!row || (row.uploaded_by && row.uploaded_by !== userId)) {
+          throw apiError(HttpStatus.NOT_FOUND, 'attachment_not_found', 'Attachment not found.');
+        }
         if (row.status === 'ready') return this.toRecord(row);
         if (row.status !== 'received') {
           throw apiError(HttpStatus.CONFLICT, 'attachment_not_uploaded', 'Upload the attachment bytes before finalizing.');

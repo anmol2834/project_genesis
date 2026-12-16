@@ -144,6 +144,15 @@ export const workspaceInvitations = pgTable(
       .notNull()
       .defaultNow(),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    otpHash: text('otp_hash'),
+    otpExpiresAt: timestamp('otp_expires_at', { withTimezone: true }),
+    otpAttempts: integer('otp_attempts').notNull().default(0),
+    otpSentAt: timestamp('otp_sent_at', { withTimezone: true }),
+    otpVerifiedAt: timestamp('otp_verified_at', { withTimezone: true }),
+    lastSentAt: timestamp('last_sent_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    deliveryChannel: text('delivery_channel').notNull().default('email'),
     acceptedAt: timestamp('accepted_at', { withTimezone: true }),
     acceptedByUserId: uuid('accepted_by_user_id').references(() => users.id, {
       onDelete: 'set null',

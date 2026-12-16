@@ -8,6 +8,7 @@ import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AppModule } from '../src/app.module.js';
 import { configureApp, createFastifyAdapter } from '../src/app.setup.js';
+import { MailService } from '../src/infrastructure/mail/mail.service.js';
 import { DiagnosticsController } from '../src/infrastructure/queue/diagnostics.controller.js';
 import type { OidcTestIssuer, TestIdentity } from './support/oidc-test-issuer.mjs';
 
@@ -110,10 +111,15 @@ describe('Authentication and organization authorization (isolated DB + controlle
     return (res.json() as { workspace: { id: string; slug: string } }).workspace;
   };
   const invite = async (browser: Browser, workspaceId: string, email: string, role: 'admin' | 'member' = 'member') => {
+    const mail = app.get(MailService);
+    const beforeCount = mail.getTestOutbox(email).length;
     const res = await call(browser, 'POST', `/api/v1/workspaces/${workspaceId}/invitations`, { email, role });
     expect(res.statusCode).toBe(201);
-    const body = res.json() as { inviteUrl: string; invitation: { id: string } };
-    return { ...body, token: new URL(body.inviteUrl).hash.replace('#token=', '') };
+    const body = res.json() as { invitation: { id: string }; delivery: string; inviteUrl?: string };
+    expect(body.inviteUrl).toBeUndefined();
+    const sent = mail.getTestOutbox(email).slice(beforeCount).find((m) => m.kind === 'workspace_invitation');
+    expect(sent?.inviteUrl).toBeTruthy();
+    return { ...body, inviteUrl: sent!.inviteUrl!, token: new URL(sent!.inviteUrl!).hash.replace('#token=', '') };
   };
   const join = async (owner: Browser, workspaceId: string, identity: TestIdentity, role: 'admin' | 'member' = 'member') => {
     const { token } = await invite(owner, workspaceId, identity.email, role);
@@ -330,19 +336,26 @@ describe('Authentication and organization authorization (isolated DB + controlle
   });
 
   describe('scenario 2: invited colleague', () => {
-    it('invites are previewable, single-use, email-bound and never create a workspace', async () => {
+    it('invites are emailed directly, single-use, Cognito/email-bound, and block stolen-link attacks', async () => {
       const owner = await signIn(person('inviter'));
       const ws = await createWorkspace(owner, 'Invite Corp');
       const bobIdentity = person('bob-invite');
-      const { token, inviteUrl } = await invite(owner, ws.id, bobIdentity.email, 'member');
+      const { token, inviteUrl, invitation } = await invite(owner, ws.id, bobIdentity.email, 'member');
       expect(inviteUrl.startsWith(`${APP}/invite#token=`)).toBe(true);
       const stored = await migrator.query('SELECT token_hash FROM workspace_invitations WHERE email = $1', [bobIdentity.email]);
       expect(stored.rows[0].token_hash).not.toBe(token);
 
+      // Pending link preview returns invited workspace/role/email so the UI locks the email field,
+      // while verifiedEmail remains null until a matching Cognito/Google caller signs in.
       const preview = await app.inject({ method: 'POST', url: '/api/v1/invitations/preview', payload: { token } });
-      expect(preview.json()).toMatchObject({ status: 'pending', role: 'member', workspace: { name: 'Invite Corp' } });
-      const previewAgain = await app.inject({ method: 'POST', url: '/api/v1/invitations/preview', payload: { token } });
-      expect(previewAgain.json()).toMatchObject({ status: 'pending' }); // opening does not consume
+      expect(preview.statusCode).toBe(200);
+      expect(preview.json()).toMatchObject({
+        status: 'pending',
+        workspace: { name: 'Invite Corp', slug: ws.slug },
+        role: 'member',
+        invitedEmail: bobIdentity.email,
+        verifiedEmail: null,
+      });
 
       const mallory = await signIn(person('mallory'));
       const wrong = await call(mallory, 'POST', '/api/v1/invitations/accept', { token });
@@ -353,22 +366,49 @@ describe('Authentication and organization authorization (isolated DB + controlle
       const unv = await call(unverified, 'POST', '/api/v1/invitations/accept', { token });
       expect(unv.json()).toMatchObject({ code: 'email_unverified' });
 
+      // Resending rotates the token and invalidates the previous link immediately.
+      await migrator.query(`UPDATE workspace_invitations SET last_sent_at = now() - interval '2 minutes' WHERE id = $1`, [
+        invitation.id,
+      ]);
+      const mail = app.get(MailService);
+      const beforeResend = mail.getTestOutbox(bobIdentity.email).length;
+      const resendRes = await call(owner, 'POST', `/api/v1/workspaces/${ws.id}/invitations/${invitation.id}/resend`);
+      expect(resendRes.statusCode).toBe(200);
+      const rotatedMail = mail
+        .getTestOutbox(bobIdentity.email)
+        .slice(beforeResend)
+        .find((m) => m.kind === 'workspace_invitation');
+      expect(rotatedMail?.inviteUrl).toBeTruthy();
+      const freshToken = new URL(rotatedMail!.inviteUrl!).hash.replace('#token=', '');
+      expect(freshToken).not.toBe(token);
+      expect((await call(mallory, 'POST', '/api/v1/invitations/preview', { token })).statusCode).toBe(404);
+
       const bob = await signIn(bobIdentity);
+      const bobPreview = await call(bob, 'POST', '/api/v1/invitations/preview', { token: freshToken });
+      expect(bobPreview.json()).toMatchObject({
+        status: 'pending',
+        role: 'member',
+        verifiedEmail: bobIdentity.email,
+        workspace: { name: 'Invite Corp' },
+      });
+
       const pending = (await call(bob, 'GET', '/api/v1/me/invitations')).json() as Array<{ workspace: { slug: string } }>;
       expect(pending.map((p) => p.workspace.slug)).toEqual([ws.slug]);
       const [a, b] = await Promise.all([
-        call(bob, 'POST', '/api/v1/invitations/accept', { token }),
-        call(bob, 'POST', '/api/v1/invitations/accept', { token }),
+        call(bob, 'POST', '/api/v1/invitations/accept', { token: freshToken }),
+        call(bob, 'POST', '/api/v1/invitations/accept', { token: freshToken }),
       ]);
       expect([a.statusCode, b.statusCode]).toEqual([200, 200]);
       const bobs = (await call(bob, 'GET', '/api/v1/me/workspaces')).json() as { workspaces: Array<{ id: string; role: string }> };
       expect(bobs.workspaces).toEqual([expect.objectContaining({ id: ws.id, role: 'member' })]);
 
-      const used = await call(mallory, 'POST', '/api/v1/invitations/accept', { token });
+      const used = await call(mallory, 'POST', '/api/v1/invitations/accept', { token: freshToken });
       expect(used.statusCode).toBe(410);
-      expect((await app.inject({ method: 'POST', url: '/api/v1/invitations/preview', payload: { token } })).json()).toMatchObject({
+      expect((await app.inject({ method: 'POST', url: '/api/v1/invitations/preview', payload: { token: freshToken } })).json()).toMatchObject({
         status: 'accepted',
         workspace: null,
+        role: null,
+        invitedEmail: null,
       });
       const bogus = await app.inject({ method: 'POST', url: '/api/v1/invitations/preview', payload: { token: 'x'.repeat(43) } });
       expect(bogus.statusCode).toBe(404);
@@ -393,7 +433,13 @@ describe('Authentication and organization authorization (isolated DB + controlle
       expect(counts.rows[0].n).toBe(1);
       const audit = await migrator.query(`SELECT action FROM audit_events WHERE workspace_id = $1 ORDER BY created_at`, [ws.id]);
       expect(audit.rows.map((r) => r.action)).toEqual(
-        expect.arrayContaining(['workspace.created', 'invitation.created', 'invitation.accepted', 'invitation.revoked']),
+        expect.arrayContaining([
+          'workspace.created',
+          'invitation.created',
+          'invitation.resent',
+          'invitation.accepted',
+          'invitation.revoked',
+        ]),
       );
     });
   });
@@ -655,9 +701,14 @@ describe('Authentication and organization authorization (isolated DB + controlle
       const signup = await post(browser, 'signup', { email, password: 'Correct-Horse-9', name: 'Pat Password' });
       expect(signup.statusCode).toBe(200);
       expect(signup.json().status).toBe('confirmation_required');
-      // Same answer for an email that already exists: no account enumeration.
+      const firstCode = issuer.cognitoCode(email);
+      expect(firstCode).toBeTruthy();
+      // Retrying signup on an unconfirmed email automatically triggers Cognito resend while keeping zero-enumeration output.
       const again = await post(browser, 'signup', { email, password: 'Another-Pass-9', name: 'Mallory' });
       expect(again.json()).toEqual({ status: 'confirmation_required', delivery: null });
+      const resentCode = issuer.cognitoCode(email);
+      expect(resentCode).toBeTruthy();
+      expect(resentCode).not.toBe(firstCode);
 
       const unconfirmed = await post(browser, 'login', { email, password: 'Correct-Horse-9' });
       expect(unconfirmed.statusCode).toBe(403);
@@ -803,6 +854,37 @@ describe('Authentication and organization authorization (isolated DB + controlle
       } finally {
         issuer.setCognitoAliasPool(false);
       }
+    });
+  });
+
+  describe('scenario 8: permanent organization deletion', () => {
+    it('enforces owner-only authorization, confirmation match, RLS delete grant, and cascading cleanup', async () => {
+      const owner = await signIn(person('org-del-owner'));
+      const ws = await createWorkspace(owner, 'Delete Me Org');
+      const memberIdentity = person('org-del-member');
+      const member = await join(owner, ws.id, memberIdentity, 'admin');
+
+      // Admin cannot delete organization
+      const deniedAdmin = await call(member, 'DELETE', `/api/v1/workspaces/${ws.id}`, {
+        confirm: 'Delete Me Org',
+      });
+      expect(deniedAdmin.statusCode).toBe(403);
+
+      // Mismatched confirmation rejected cleanly
+      const badConfirm = await call(owner, 'DELETE', `/api/v1/workspaces/${ws.id}`, {
+        confirm: 'Wrong Organization Name',
+      });
+      expect(badConfirm.statusCode).toBe(400);
+
+      // Owner confirmation succeeds and cascades memberships & invitations
+      const deleted = await call(owner, 'DELETE', `/api/v1/workspaces/${ws.id}`, {
+        confirm: ws.slug,
+      });
+      expect(deleted.statusCode).toBe(200);
+      expect(deleted.json()).toMatchObject({ deleted: true, workspaceId: ws.id });
+
+      const remaining = await migrator.query(`SELECT id FROM workspaces WHERE id = $1`, [ws.id]);
+      expect(remaining.rows).toHaveLength(0);
     });
   });
 });

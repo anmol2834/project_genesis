@@ -123,6 +123,15 @@ export const envSchema = z
     SESSION_COOKIE_SECURE: z.stringbool().optional(),
     LOGIN_TRANSACTION_TTL_SECONDS: z.coerce.number().int().min(60).max(1800).default(600),
     INVITATION_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(168),
+
+    // Transactional Mail (SMTP for verification links & 6-digit invite OTPs)
+    MAIL_PROVIDER: z.enum(['smtp', 'console']).optional(),
+    MAIL_FROM: optionalString,
+    SMTP_HOST: optionalString,
+    SMTP_PORT: z.coerce.number().int().min(1).max(65535).default(587),
+    SMTP_SECURE: z.stringbool().default(false),
+    SMTP_USER: optionalString,
+    SMTP_PASS: optionalString,
     OIDC_SCOPES: optionalString,
     OIDC_SIGNUP_ENDPOINT: optionalString,
     OIDC_GOOGLE_IDENTITY_PROVIDER: optionalString,
@@ -282,7 +291,22 @@ export const envSchema = z
       }
     }
 
+    if (env.MAIL_PROVIDER === 'smtp' && isPlaceholder(env.SMTP_HOST)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['SMTP_HOST'],
+        message: 'SMTP_HOST is required when MAIL_PROVIDER=smtp',
+      });
+    }
+
     if (env.NODE_ENV === 'production') {
+      if (env.MAIL_PROVIDER === 'console' || (isPlaceholder(env.SMTP_HOST) && env.MAIL_PROVIDER !== 'smtp')) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['SMTP_HOST'],
+          message: 'Production requires MAIL_PROVIDER=smtp with a configured SMTP_HOST',
+        });
+      }
       if (!env.OIDC_ENABLED) {
         ctx.addIssue({
           code: 'custom',

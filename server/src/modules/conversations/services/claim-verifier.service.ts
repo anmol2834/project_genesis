@@ -21,7 +21,14 @@ import {
   KnowledgeRetrievalService,
   priceSubject,
 } from '../../knowledge/services/knowledge-retrieval.service.js';
+import { inferOfferingRole } from '../../knowledge/services/knowledge-capability.service.js';
+import {
+  type PriceObservationCandidate,
+  selectEligiblePriceObservations,
+} from '../../pricing/dto/pricing.contracts.js';
+import { CommercialPricingService } from '../../pricing/services/commercial-pricing.service.js';
 import type {
+  AggregateProofReceipt,
   BranchOutcome,
   Claim,
   DisplayedItemMemory,
@@ -32,6 +39,7 @@ import type {
   TrustedScope,
   TurnGap,
 } from '../dto/conversation.contracts.js';
+import type { StoredResultCandidate } from './result-session.service.js';
 
 export interface RequirementExecutionResult {
   requirement: Requirement;
@@ -43,6 +51,8 @@ export interface RequirementExecutionResult {
   clarification: string | null;
   actions: SuggestedAction[];
   displayedItems: Omit<DisplayedItemMemory, 'ordinal' | 'turnId'>[];
+  allEligibleCandidates?: StoredResultCandidate[];
+  aggregateProof?: AggregateProofReceipt | null;
   sourceVersions: string[];
   recoveryReason: string | null;
 }
@@ -67,9 +77,30 @@ function evRef(
 
 function formatMoney(amount: string | null, currency: string | null, basis?: string | null): string {
   if (amount === null) return 'Unknown';
+  let displayAmount = amount.trim();
+  const parsed = Number(displayAmount.replace(/,/g, ''));
+  if (Number.isFinite(parsed)) {
+    const isWhole = Math.abs(parsed - Math.round(parsed)) < 1e-6;
+    const locale = currency === 'INR' ? 'en-IN' : 'en-US';
+    displayAmount = new Intl.NumberFormat(locale, {
+      minimumFractionDigits: isWhole ? 0 : 2,
+      maximumFractionDigits: isWhole ? 0 : 4,
+    }).format(parsed);
+  }
   const cur = currency === 'INR' ? '₹' : currency ? `${currency} ` : '';
   const suffix = basis ? ` (${basis.replace(/_/g, ' ')})` : '';
-  return `${cur}${amount}${suffix}`;
+  return `${cur}${displayAmount}${suffix}`;
+}
+
+const SELECTABLE_CATALOG_KINDS = new Set([
+  'product_variant',
+  'service_offering',
+  'product_family',
+  'offer',
+]);
+
+export function isSelectableCatalogKind(entityKind: string | null | undefined): boolean {
+  return Boolean(entityKind && SELECTABLE_CATALOG_KINDS.has(entityKind));
 }
 
 @Injectable()
@@ -78,6 +109,7 @@ export class ClaimVerifierService {
 
   constructor(
     @Inject(KnowledgeRetrievalService) private readonly retrieval: KnowledgeRetrievalService,
+    @Inject(CommercialPricingService) private readonly pricing: CommercialPricingService,
   ) {}
 
   async executeRequirement(
@@ -115,6 +147,9 @@ export class ClaimVerifierService {
     try {
       switch (req.intent) {
         case 'acknowledgment':
+        case 'platform_help':
+        case 'attachment_summary':
+        case 'workflow_clarify':
           return {
             requirement: req,
             status: 'verified',
@@ -139,8 +174,107 @@ export class ClaimVerifierService {
             recoveryReason: null,
           };
 
+        case 'edit_draft':
+          if (req.queryMode === 'no_retrieval' || req.entityRefs.filter((e) => e.kind !== 'document_ref').length === 0) {
+            return {
+              requirement: req,
+              status: 'verified',
+              branchOutcomes: [
+                {
+                  requirementId: req.id,
+                  route: 'no_retrieval',
+                  status: 'ok',
+                  candidates: 0,
+                  coverage: 'complete',
+                  duration: 0,
+                  safeError: null,
+                },
+              ],
+              supportedClaims: [],
+              conditionalClaims: [],
+              gaps: [],
+              clarification: null,
+              actions: [],
+              displayedItems: [],
+              sourceVersions: [],
+              recoveryReason: null,
+            };
+          }
+          return await this.verifyMultiEntityLookupOrCompare(scope, req, onProgress, true);
+
+        case 'compose_email':
+          if (req.queryMode === 'no_retrieval') {
+            return {
+              requirement: req,
+              status: 'verified',
+              branchOutcomes: [
+                {
+                  requirementId: req.id,
+                  route: 'no_retrieval',
+                  status: 'ok',
+                  candidates: 0,
+                  coverage: 'complete',
+                  duration: 0,
+                  safeError: null,
+                },
+              ],
+              supportedClaims: [],
+              conditionalClaims: [],
+              gaps: [],
+              clarification: null,
+              actions: [],
+              displayedItems: [],
+              sourceVersions: [],
+              recoveryReason: null,
+            };
+          }
+          if (req.entityRefs.some((e) => e.kind !== 'document_ref')) {
+            return await this.verifyMultiEntityLookupOrCompare(scope, req, onProgress, true);
+          }
+          return await this.verifyEmailContext(scope, req, onProgress, options);
+
+        case 'compare_options':
+          if (req.entityRefs.filter((e) => e.kind !== 'document_ref').length > 0) {
+            return await this.verifyMultiEntityLookupOrCompare(scope, req, onProgress, false);
+          }
+          return await this.verifyDiscovery(scope, req, onProgress, options);
+
         case 'price_lookup':
-          return await this.verifyPriceLookup(scope, req, onProgress);
+        case 'quote_workflow': {
+          const nonDocRefs = req.entityRefs.filter((e) => e.kind !== 'document_ref');
+          if (nonDocRefs.length > 1) {
+            return await this.verifyMultiEntityLookupOrCompare(scope, req, onProgress, false);
+          }
+          if (nonDocRefs.length === 1) {
+            return await this.verifyPriceLookup(scope, req, onProgress);
+          }
+          return {
+            requirement: req,
+            status: 'verified',
+            branchOutcomes: [
+              {
+                requirementId: req.id,
+                route: 'no_retrieval',
+                status: 'ok',
+                candidates: 0,
+                coverage: 'complete',
+                duration: 0,
+                safeError: null,
+              },
+            ],
+            supportedClaims: [],
+            conditionalClaims: [],
+            gaps: [],
+            clarification: null,
+            actions: [],
+            displayedItems: [],
+            sourceVersions: [],
+            recoveryReason: null,
+          };
+        }
+
+        case 'extreme_price_lookup':
+          return await this.verifyExtremePrice(scope, req, onProgress);
 
         case 'availability_check':
           return await this.verifyAvailability(scope, req, onProgress);
@@ -150,6 +284,12 @@ export class ClaimVerifierService {
 
         case 'service_rate_range':
           return await this.verifyServiceRateRange(scope, req, onProgress);
+
+        case 'service_estimate':
+          return await this.verifyServiceEstimate(scope, req, onProgress);
+
+        case 'inclusion_check':
+          return await this.verifyInclusionCheck(scope, req, onProgress);
 
         case 'measure_filter':
           return await this.verifyMeasureAndDiscovery(scope, req, onProgress, options);
@@ -199,6 +339,403 @@ export class ClaimVerifierService {
         recoveryReason: null,
       };
     }
+  }
+
+  /* ------------------------------------ Multi-Entity Snapshot & Compare -- */
+
+  private async verifyMultiEntityLookupOrCompare(
+    scope: TrustedScope,
+    req: Requirement,
+    onProgress: ProgressCallback,
+    suppressDisplayedSelection: boolean,
+  ): Promise<RequirementExecutionResult> {
+    await onProgress(
+      req.intent === 'compare_options' ? 'Comparing verified item specifications & pricing' : 'Checking selected items',
+      { requirementId: req.id },
+    );
+    const started = Date.now();
+    const refs = req.entityRefs.filter((e) => e.kind !== 'document_ref');
+    const supportedClaims: Claim[] = [];
+    const conditionalClaims: Claim[] = [];
+    const gaps: TurnGap[] = [];
+    const displayedItems: Omit<DisplayedItemMemory, 'ordinal' | 'turnId'>[] = [];
+    const sourceVersions = new Set<string>();
+    const asOfMs = new Date(scope.currentTime).getTime();
+
+    for (const ref of refs) {
+      let snap = ref.resolvedEntityId
+        ? await this.retrieval.getEntitySnapshot(scope.workspaceId, ref.resolvedEntityId, scope.effectiveAudience)
+        : null;
+      if (!snap && ref.raw) {
+        const resolved = await this.retrieval.resolve(scope.workspaceId, ref.raw, scope.effectiveAudience);
+        const targetId = resolved[0]?.id ?? null;
+        if (targetId) {
+          snap = await this.retrieval.getEntitySnapshot(scope.workspaceId, targetId, scope.effectiveAudience);
+        }
+      }
+      if (!snap) {
+        gaps.push({
+          requirementId: req.id,
+          kind: 'scoped_exact_absence',
+          message: `No active item matched "${ref.raw}" in your ${scope.effectiveAudience} view.`,
+          retryable: false,
+        });
+        continue;
+      }
+
+      if (snap.entity.source_version_id) sourceVersions.add(snap.entity.source_version_id);
+      const entityKind = snap.entity.entity_kind;
+
+      // Resolve eligible price observation
+      const priceOutcome = selectEligiblePriceObservations(
+        snap.observations
+          .filter((o) => o.kind === 'price')
+          .map((o) => ({
+            valueState: o.valueState,
+            amount: o.amount,
+            currency: o.currency,
+            basis: o.basis,
+            priceListScope: o.scope,
+            minQuantity: o.minQuantity,
+            validFrom: o.validFrom,
+            validTo: o.validTo,
+            observedAt: o.observedAt,
+            evidenceId: o.evidenceId,
+          })),
+        {
+          asOfMs,
+          requestedQty: req.quantity ? new Decimal(req.quantity) : null,
+          buyerScope: req.buyerScope ?? null,
+        },
+      );
+      const resolvedPrice = priceOutcome.status === 'resolved' ? priceOutcome : null;
+
+      // Pick key descriptive facts for comparisons and structured projections
+      const keyFacts = snap.facts
+        .filter((f) => f.valueState === 'value' || f.valueState === 'zero')
+        .filter((f) => {
+          const val = (f.valueText ?? '').trim().toLowerCase();
+          return val !== snap!.entity.title.trim().toLowerCase() && val !== snap!.entity.entity_key.trim().toLowerCase();
+        })
+        .slice(0, 4);
+
+      for (const f of keyFacts) {
+        const typedValue = f.valueText ?? (f.valueState === 'zero' ? '0' : f.valueNumeric ?? `${f.rangeMin ?? ''}–${f.rangeMax ?? ''}`);
+        if (!typedValue) continue;
+        supportedClaims.push({
+          requirementId: req.id,
+          subjectId: snap.entity.id,
+          subjectCode: snap.entity.entity_key,
+          subjectTitle: snap.entity.title,
+          entityKind,
+          field: f.fieldKey,
+          typedValue: `${typedValue}${f.unit ? ` ${f.unit}` : ''}`,
+          unit: f.unit,
+          verdict: 'supported',
+          evidenceRefs: [
+            evRef(f.evidenceId, {
+              entityId: snap.entity.id,
+              factId: f.factId,
+              sourceId: snap.entity.owner_source_id,
+              sourceVersionId: snap.entity.source_version_id,
+              visibility: f.visibility,
+            }),
+          ],
+        });
+      }
+
+      if (resolvedPrice) {
+        supportedClaims.push({
+          requirementId: req.id,
+          subjectId: snap.entity.id,
+          subjectCode: snap.entity.entity_key,
+          subjectTitle: snap.entity.title,
+          entityKind,
+          field: entityKind === 'service_offering' ? 'service_rate' : 'price',
+          typedValue: formatMoney(resolvedPrice.effectiveAmount, resolvedPrice.chosen.currency, resolvedPrice.chosen.basis),
+          unit: resolvedPrice.chosen.basis,
+          currency: resolvedPrice.chosen.currency,
+          basis: resolvedPrice.chosen.basis,
+          verdict: 'supported',
+          evidenceRefs: [
+            evRef(resolvedPrice.chosen.evidenceId, {
+              entityId: snap.entity.id,
+              sourceId: snap.entity.owner_source_id,
+              sourceVersionId: snap.entity.source_version_id,
+              observedAt: resolvedPrice.chosen.observedAt,
+              visibility: snap.entity.visibility,
+            }),
+          ],
+        });
+      } else if (snap.entity.evidence_id && keyFacts.length === 0) {
+        supportedClaims.push({
+          requirementId: req.id,
+          subjectId: snap.entity.id,
+          subjectCode: snap.entity.entity_key,
+          subjectTitle: snap.entity.title,
+          entityKind,
+          field: 'summary',
+          typedValue: snap.entity.summary || snap.entity.title,
+          unit: null,
+          verdict: 'supported',
+          evidenceRefs: [
+            evRef(snap.entity.evidence_id, {
+              entityId: snap.entity.id,
+              sourceId: snap.entity.owner_source_id,
+              sourceVersionId: snap.entity.source_version_id,
+              visibility: snap.entity.visibility,
+            }),
+          ],
+        });
+      }
+
+      if (!suppressDisplayedSelection && isSelectableCatalogKind(entityKind)) {
+        displayedItems.push({
+          entityId: snap.entity.id,
+          entityKind,
+          code: snap.entity.entity_key,
+          title: snap.entity.title,
+          priceAmount: resolvedPrice?.effectiveAmount ?? null,
+          currency: resolvedPrice?.chosen.currency ?? null,
+          basis: resolvedPrice?.chosen.basis ?? null,
+          sourceVersionId: snap.entity.source_version_id,
+        });
+      }
+    }
+
+    return {
+      requirement: req,
+      status: supportedClaims.length > 0 && gaps.length === 0 ? 'verified' : supportedClaims.length > 0 ? 'partial' : 'unverified',
+      branchOutcomes: [
+        {
+          requirementId: req.id,
+          route: 'exact',
+          status: supportedClaims.length > 0 ? 'ok' : 'empty',
+          candidates: displayedItems.length || supportedClaims.length,
+          coverage: 'complete',
+          duration: Date.now() - started,
+          safeError: null,
+        },
+      ],
+      supportedClaims,
+      conditionalClaims,
+      gaps,
+      clarification: null,
+      actions: [],
+      displayedItems,
+      sourceVersions: [...sourceVersions],
+      recoveryReason: null,
+    };
+  }
+
+  /* ------------------------------------ Outreach Email Grounding Context -- */
+
+  private async verifyEmailContext(
+    scope: TrustedScope,
+    req: Requirement,
+    onProgress: ProgressCallback,
+    options?: { disableSemantic?: boolean; disableCapability?: boolean },
+  ): Promise<RequirementExecutionResult> {
+    await onProgress('Gathering company overview for email draft', { requirementId: req.id });
+    const started = Date.now();
+    const supportedClaims: Claim[] = [];
+    const sourceVersions = new Set<string>();
+    const branchOutcomes: BranchOutcome[] = [];
+
+    try {
+      const [companyDiscovery, catalogHighlights] = await Promise.all([
+        this.retrieval.discover(scope.workspaceId, {
+          query: 'company profile overview products services',
+          projection: scope.effectiveAudience,
+          categoryHint: 'company-info',
+          entityKinds: ['company_profile'],
+          k: 3,
+          disableSemantic: options?.disableSemantic,
+          disableCapability: true,
+          asOf: scope.currentTime,
+        }),
+        this.retrieval.discover(scope.workspaceId, {
+          query: 'product service catalog highlights',
+          projection: scope.effectiveAudience,
+          categoryHint: 'products-services',
+          entityKinds: ['product_variant', 'service_offering', 'product_family'],
+          k: 4,
+          disableSemantic: options?.disableSemantic,
+          disableCapability: true,
+          asOf: scope.currentTime,
+        }),
+      ]);
+
+      for (const r of companyDiscovery.routes) {
+        branchOutcomes.push({
+          requirementId: req.id,
+          route: r.route,
+          status: r.status,
+          candidates: r.hitCount,
+          coverage: 'partial',
+          duration: r.durationMs,
+          safeError: r.safeError,
+        });
+      }
+
+      const combinedCands = [
+        ...(companyDiscovery.candidates ?? []).slice(0, 1),
+        ...(catalogHighlights.candidates ?? []).slice(0, 3),
+      ];
+      for (const cand of combinedCands) {
+        if (cand.sourceVersionId) sourceVersions.add(cand.sourceVersionId);
+        const evalRes = this.evaluateCandidateAgainstPredicates(cand, req, undefined, scope.currentTime);
+        for (const cl of evalRes.claims.slice(0, 2)) {
+          supportedClaims.push({ ...cl, entityKind: cand.entityKind });
+        }
+      }
+    } catch {
+      branchOutcomes.push({
+        requirementId: req.id,
+        route: 'no_retrieval',
+        status: 'ok',
+        candidates: 0,
+        coverage: 'partial',
+        duration: Date.now() - started,
+        safeError: null,
+      });
+    }
+
+    // Never expose catalog pickers or store company_profile in displayedItems from an email draft request!
+    return {
+      requirement: req,
+      status: 'verified',
+      branchOutcomes: branchOutcomes.length
+        ? branchOutcomes
+        : [{ requirementId: req.id, route: 'no_retrieval', status: 'ok', candidates: 0, coverage: 'complete', duration: Date.now() - started, safeError: null }],
+      supportedClaims,
+      conditionalClaims: [],
+      gaps: [],
+      clarification: null,
+      actions: [],
+      displayedItems: [],
+      sourceVersions: [...sourceVersions],
+      recoveryReason: null,
+    };
+  }
+
+  /* -------------------------------------------- 1b. Exhaustive Min/Max -- */
+
+  private async verifyExtremePrice(
+    scope: TrustedScope,
+    req: Requirement,
+    onProgress: ProgressCallback,
+  ): Promise<RequirementExecutionResult> {
+    await onProgress('Comparing all eligible catalog prices', { requirementId: req.id });
+    const started = Date.now();
+    const direction = req.extremeDirection ?? 'min';
+    const wantsComplete = /\b(complete|finished|equipment|full\s+unit|machine|standalone)\b/i.test(req.rawText);
+    const wantsSpares = /\b(spare|replacement\s*part|accessory|accessories|component)\b/i.test(req.rawText);
+
+    const res = await this.retrieval.findExtremePriceInScope(scope.workspaceId, {
+      topicQuery: req.normalizedQuery?.trim() || req.rawText,
+      direction,
+      projection: scope.effectiveAudience,
+      requireCompleteEquipment: wantsComplete,
+      includeSpares: wantsSpares,
+      quantity: req.quantity ?? null,
+      buyerScope: req.buyerScope ?? null,
+      asOf: scope.currentTime,
+    });
+
+    const branch: BranchOutcome = {
+      requirementId: req.id,
+      route: 'typed_sql',
+      status: res.winners.length > 0 ? 'ok' : 'empty',
+      candidates: res.proof.verifiedCount,
+      coverage: res.proof.completeCoverage ? 'complete' : 'partial',
+      duration: Date.now() - started,
+      safeError: null,
+    };
+
+    const supportedClaims: Claim[] = [];
+    const gaps: TurnGap[] = [];
+    const displayedItems: Omit<DisplayedItemMemory, 'ordinal' | 'turnId'>[] = [];
+    const sourceVersions = new Set<string>();
+
+    const coverageSummary = res.proof.completeCoverage
+      ? `Verified across all ${res.proof.verifiedCount} eligible ${res.proof.scopeLabel} item(s)${res.proof.excludedSparesCount > 0 ? ` (${res.proof.excludedSparesCount} spare/accessory item(s) excluded)` : ''}.`
+      : `Lowest among the options I could verify (${res.proof.verifiedCount} verified; ${res.proof.missingPriceCount} missing price, ${res.proof.conflictingCount} conflicting, ${res.proof.unclassifiedCount} unclassified role).`;
+
+    for (const w of res.winners) {
+      if (w.sourceVersionId) sourceVersions.add(w.sourceVersionId);
+      supportedClaims.push({
+        requirementId: req.id,
+        subjectId: w.entityId,
+        subjectCode: w.code,
+        subjectTitle: w.title,
+        field: 'price',
+        typedValue: formatMoney(w.priceAmount, w.currency, w.basis),
+        unit: w.basis,
+        currency: w.currency,
+        basis: w.basis,
+        verdict: 'supported',
+        reason: `${direction === 'min' ? (res.proof.completeCoverage ? 'Lowest-priced verified match' : 'Lowest among the options I could verify') : 'Highest-priced verified match'} · ${coverageSummary}`,
+        evidenceRefs: [evRef(w.evidenceId, { entityId: w.entityId, observedAt: w.observedAt, sourceVersionId: w.sourceVersionId })],
+      });
+      displayedItems.push({
+        entityId: w.entityId,
+        entityKind: w.entityKind,
+        code: w.code,
+        title: w.title,
+        priceAmount: w.priceAmount,
+        currency: w.currency,
+        basis: w.basis,
+        sourceVersionId: w.sourceVersionId,
+      });
+    }
+
+    if (!res.proof.completeCoverage) {
+      gaps.push({
+        requirementId: req.id,
+        kind: 'incomplete_search',
+        message: coverageSummary,
+        retryable: false,
+      });
+    }
+
+    if (res.winners.length === 0) {
+      gaps.push({
+        requirementId: req.id,
+        kind: 'no_verified_fit',
+        message: `No eligible ${res.proof.scopeLabel} item with a verified price was found in the ${scope.effectiveAudience} catalog.`,
+        retryable: false,
+      });
+    }
+
+    return {
+      requirement: req,
+      status: res.winners.length > 0 ? (res.proof.completeCoverage ? 'verified' : 'partial') : 'unverified',
+      branchOutcomes: [branch],
+      supportedClaims,
+      conditionalClaims: [],
+      gaps,
+      clarification: null,
+      actions: [],
+      displayedItems,
+      allEligibleCandidates: res.allRanked.map((c) => ({
+        entityId: c.entityId,
+        code: c.code,
+        title: c.title,
+        entityKind: c.entityKind,
+        verified: true,
+        reason: null,
+        score: 1,
+        priceAmount: c.priceAmount,
+        currency: c.currency,
+        basis: c.basis,
+        evidenceId: c.evidenceId,
+        sourceVersionId: c.sourceVersionId,
+      })),
+      aggregateProof: res.proof,
+      sourceVersions: [...sourceVersions],
+      recoveryReason: null,
+    };
   }
 
   /* ------------------------------------------------ 1. Exact Price ---- */
@@ -286,7 +823,21 @@ export class ClaimVerifierService {
       });
       actions.push({ kind: 'clarify', label: 'Choose exact item' });
       for (const c of res.candidates.slice(0, 5)) {
-        displayedItems.push({ entityId: c.entityId, code: c.code, title: c.title });
+        const cKind = (c as { entityKind?: string }).entityKind ?? 'product_variant';
+        if (isSelectableCatalogKind(cKind)) {
+          displayedItems.push({ entityId: c.entityId, entityKind: cKind, code: c.code, title: c.title });
+        }
+      }
+    } else if (res.status === 'ineligible') {
+      gaps.push({
+        requirementId: req.id,
+        kind: 'no_verified_fit',
+        message: `${res.entity.code} (${res.entity.title}): ${res.reason}`,
+        retryable: false,
+      });
+      const eKind = (res.entity as { entityKind?: string }).entityKind ?? 'product_variant';
+      if (isSelectableCatalogKind(eKind)) {
+        displayedItems.push({ entityId: res.entity.entityId, entityKind: eKind, code: res.entity.code, title: res.entity.title });
       }
     } else if (res.status === 'unknown') {
       gaps.push({
@@ -295,14 +846,19 @@ export class ClaimVerifierService {
         message: `${res.entity.code} (${res.entity.title}) exists, but no current price is published for the ${scope.effectiveAudience} view.`,
         retryable: false,
       });
-      displayedItems.push({ entityId: res.entity.entityId, code: res.entity.code, title: res.entity.title });
+      const eKind = (res.entity as { entityKind?: string }).entityKind ?? 'product_variant';
+      if (isSelectableCatalogKind(eKind)) {
+        displayedItems.push({ entityId: res.entity.entityId, entityKind: eKind, code: res.entity.code, title: res.entity.title });
+      }
     } else if (res.status === 'conflicting') {
+      const eKind = (res.entity as { entityKind?: string }).entityKind ?? 'product_variant';
       for (const c of res.conflicts) {
         conditionalClaims.push({
           requirementId: req.id,
           subjectId: res.entity.entityId,
           subjectCode: res.entity.code,
           subjectTitle: res.entity.title,
+          entityKind: eKind,
           field: 'price',
           typedValue: formatMoney(c.amount, c.currency, c.basis),
           unit: c.basis,
@@ -321,13 +877,17 @@ export class ClaimVerifierService {
       });
       clarification = res.reason;
       actions.push({ kind: 'review_conflict', label: 'Escalate conflicting price to reviewer', requiresApproval: true });
-      displayedItems.push({ entityId: res.entity.entityId, code: res.entity.code, title: res.entity.title });
+      if (isSelectableCatalogKind(eKind)) {
+        displayedItems.push({ entityId: res.entity.entityId, entityKind: eKind, code: res.entity.code, title: res.entity.title });
+      }
     } else if (res.status === 'stale') {
+      const eKind = (res.entity as { entityKind?: string }).entityKind ?? 'product_variant';
       conditionalClaims.push({
         requirementId: req.id,
         subjectId: res.entity.entityId,
         subjectCode: res.entity.code,
         subjectTitle: res.entity.title,
+        entityKind: eKind,
         field: 'price',
         typedValue: formatMoney(res.price.amount, res.price.currency, res.price.basis),
         unit: res.price.basis,
@@ -343,21 +903,26 @@ export class ClaimVerifierService {
         message: `${res.entity.code} price is dated/expired (${res.staleReason}); confirm current pricing before quoting.`,
         retryable: false,
       });
-      displayedItems.push({
-        entityId: res.entity.entityId,
-        code: res.entity.code,
-        title: res.entity.title,
-        priceAmount: res.price.amount,
-        currency: res.price.currency,
-        basis: res.price.basis,
-      });
+      if (isSelectableCatalogKind(eKind)) {
+        displayedItems.push({
+          entityId: res.entity.entityId,
+          entityKind: eKind,
+          code: res.entity.code,
+          title: res.entity.title,
+          priceAmount: res.price.amount,
+          currency: res.price.currency,
+          basis: res.price.basis,
+        });
+      }
     } else {
+      const eKind = (res.entity as { entityKind?: string }).entityKind ?? 'product_variant';
       supportedClaims.push({
         requirementId: req.id,
         subjectId: res.entity.entityId,
         subjectCode: res.entity.code,
         subjectTitle: res.entity.title,
-        field: 'price',
+        entityKind: eKind,
+        field: eKind === 'service_offering' ? 'service_rate' : 'price',
         typedValue: formatMoney(res.price.amount, res.price.currency, res.price.basis),
         unit: res.price.basis,
         currency: res.price.currency,
@@ -370,14 +935,17 @@ export class ClaimVerifierService {
             : null,
         evidenceRefs: [evRef(res.price.evidenceId, { entityId: res.entity.entityId, observedAt: res.price.observedAt })],
       });
-      displayedItems.push({
-        entityId: res.entity.entityId,
-        code: res.entity.code,
-        title: res.entity.title,
-        priceAmount: res.price.amount,
-        currency: res.price.currency,
-        basis: res.price.basis,
-      });
+      if (isSelectableCatalogKind(eKind)) {
+        displayedItems.push({
+          entityId: res.entity.entityId,
+          entityKind: eKind,
+          code: res.entity.code,
+          title: res.entity.title,
+          priceAmount: res.price.amount,
+          currency: res.price.currency,
+          basis: res.price.basis,
+        });
+      }
     }
 
     // If user also asked for availability in the same clause, verify it independently
@@ -449,6 +1017,25 @@ export class ClaimVerifierService {
         reason: avail.location ? `Location: ${avail.location}` : null,
         evidenceRefs: [evRef(avail.evidenceId, { entityId: avail.entity.entityId, observedAt: avail.observedAt })],
       });
+    } else if (avail.status === 'stale') {
+      conditionalClaims.push({
+        requirementId: req.id,
+        subjectId: avail.entity.entityId,
+        subjectCode: avail.entity.code,
+        subjectTitle: avail.entity.title,
+        field: 'availability',
+        typedValue: `${avail.quantity ?? '0'} ${avail.unit ?? 'units'} (stale — last verified ${avail.observedAt})`,
+        unit: avail.unit,
+        verdict: 'stale',
+        reason: avail.caveat,
+        evidenceRefs: [evRef(avail.evidenceId, { entityId: avail.entity.entityId, observedAt: avail.observedAt })],
+      });
+      gaps.push({
+        requirementId: req.id,
+        kind: 'stale_data',
+        message: `${avail.entity.code}: ${avail.caveat ?? 'Stock verification is stale; confirm before committing.'}`,
+        retryable: false,
+      });
     } else if (avail.status === 'on_hand_only') {
       conditionalClaims.push({
         requirementId: req.id,
@@ -517,6 +1104,26 @@ export class ClaimVerifierService {
       for (const c of avail.candidates.slice(0, 5)) displayedItems.push({ entityId: c.entityId, code: c.code, title: c.title });
     } else if (avail.status === 'unknown') {
       gaps.push({ requirementId: req.id, kind: 'identity_found_fact_missing', message: avail.reason, retryable: false });
+      displayedItems.push({ entityId: avail.entity.entityId, code: avail.entity.code, title: avail.entity.title });
+    } else if (avail.status === 'stale') {
+      conditionalClaims.push({
+        requirementId: req.id,
+        subjectId: avail.entity.entityId,
+        subjectCode: avail.entity.code,
+        subjectTitle: avail.entity.title,
+        field: 'availability',
+        typedValue: `${avail.quantity ?? '0'} ${avail.unit ?? 'units'} (stale — last verified ${avail.observedAt})`,
+        unit: avail.unit,
+        verdict: 'stale',
+        reason: avail.caveat,
+        evidenceRefs: [evRef(avail.evidenceId, { entityId: avail.entity.entityId, observedAt: avail.observedAt })],
+      });
+      gaps.push({
+        requirementId: req.id,
+        kind: 'stale_data',
+        message: `${avail.entity.code}: ${avail.caveat ?? 'Stock verification is stale; confirm before committing.'}`,
+        retryable: false,
+      });
       displayedItems.push({ entityId: avail.entity.entityId, code: avail.entity.code, title: avail.entity.title });
     } else if (avail.status === 'on_hand_only') {
       conditionalClaims.push({
@@ -715,6 +1322,7 @@ export class ClaimVerifierService {
         });
         displayedItems.push({
           entityId: item.entityId,
+          entityKind: 'service_offering',
           code: item.code,
           title: item.title,
           priceAmount: item.amount,
@@ -757,9 +1365,18 @@ export class ClaimVerifierService {
     const displayedItems: Omit<DisplayedItemMemory, 'ordinal' | 'turnId'>[] = [];
 
     // Run discovery in parallel if there is also a need/capability phrase beyond just the measurement
-    const searchQuery = req.normalizedQuery?.trim() || req.rawText;
+    // Strip numeric budget/price-ceiling phrases from the lexical search query so
+    // FTS does not require "under" or "10,000" to appear literally in product chunks
+    // (the price ceiling is enforced authoritatively on retrieved candidates below).
+    const baseQuery = req.normalizedQuery?.trim() || req.rawText;
+    const strippedBudget = baseQuery
+      .replace(/\b(?:under|below|within|up\s*to|upto|max(?:imum)?|less\s+than|budget(?:\s+of)?)\s*(?:₹|rs\.?|inr|usd|\$|eur|€)?\s*[\d,]+(?:\.\d+)?\s*(?:k|lakh|lakhs|hazaar|hazar)?\b/gi, ' ')
+      .replace(/(?:₹|rs\.?|inr|usd|\$)\s*[\d,]+(?:\.\d+)?\s*(?:k|lakh|lakhs|hazaar|hazar)?\s*(?:tak|ke\s+andar|se\s+kam)\b/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const searchQuery = strippedBudget.length >= 2 ? strippedBudget : baseQuery;
     const extraSemanticQueries =
-      req.normalizedQuery && req.normalizedQuery.trim().toLowerCase() !== req.rawText.trim().toLowerCase()
+      searchQuery.toLowerCase() !== req.rawText.trim().toLowerCase()
         ? [req.rawText]
         : undefined;
 
@@ -894,6 +1511,7 @@ export class ClaimVerifierService {
       }
       displayedItems.push({
         entityId: snap.entity.id,
+        entityKind: snap.entity.entity_kind,
         code: snap.entity.entity_key,
         title: snap.entity.title,
         priceAmount: priceObs?.amount ?? null,
@@ -948,21 +1566,116 @@ export class ClaimVerifierService {
             : 'Searching catalog and capabilities';
     await onProgress(label, { requirementId: req.id });
 
-    const searchQuery = req.normalizedQuery?.trim() || req.rawText;
+    // Strip numeric budget/price-ceiling phrases from the lexical search query so
+    // FTS does not require "under" or "10,000" to appear literally in product chunks
+    // (the price ceiling is enforced authoritatively on retrieved candidates below).
+    const baseQuery = req.normalizedQuery?.trim() || req.rawText;
+    const strippedBudget = baseQuery
+      .replace(/\b(?:under|below|within|up\s*to|upto|max(?:imum)?|less\s+than|budget(?:\s+of)?)\s*(?:₹|rs\.?|inr|usd|\$|eur|€)?\s*[\d,]+(?:\.\d+)?\s*(?:k|lakh|lakhs|hazaar|hazar)?\b/gi, ' ')
+      .replace(/(?:₹|rs\.?|inr|usd|\$)\s*[\d,]+(?:\.\d+)?\s*(?:k|lakh|lakhs|hazaar|hazar)?\s*(?:tak|ke\s+andar|se\s+kam)\b/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const searchQuery = strippedBudget.length >= 2 ? strippedBudget : baseQuery;
     const extraSemanticQueries =
-      req.normalizedQuery && req.normalizedQuery.trim().toLowerCase() !== req.rawText.trim().toLowerCase()
+      searchQuery.toLowerCase() !== req.rawText.trim().toLowerCase()
         ? [req.rawText]
         : undefined;
 
-    const discovery = await this.retrieval.discover(scope.workspaceId, {
-      query: searchQuery,
-      semanticQueries: extraSemanticQueries,
-      projection: scope.effectiveAudience,
-      categoryHint: req.categoryHint,
-      disableSemantic: options?.disableSemantic,
-      disableCapability: options?.disableCapability,
-      asOf: scope.currentTime,
-    });
+    const wantsSpareOrAccessory = /\b(spare|replacement\s*part|refill|cartridge|gasket|o-?ring|seal\s*kit|accessory|accessories|bracket|component)\b/i.test(req.rawText);
+
+    const runDiscoveryAndFilter = async (kBudget: number, categoryHint: string | null) => {
+      const entityKinds =
+        req.intent === 'company_info'
+          ? ['company_profile', 'brand_block']
+          : req.intent === 'policy_or_sla' || req.intent === 'support_troubleshooting'
+            ? ['policy_clause', 'faq', 'playbook_step', 'reference_passage']
+            : req.intent === 'offer_eligibility'
+              ? ['offer', 'product_variant', 'service_offering']
+              : ['product_variant', 'service_offering', 'product_family', 'offer'];
+      const discovery = await this.retrieval.discover(scope.workspaceId, {
+        query: searchQuery,
+        semanticQueries: extraSemanticQueries,
+        projection: scope.effectiveAudience,
+        categoryHint,
+        entityKinds,
+        k: kBudget,
+        disableSemantic: options?.disableSemantic,
+        disableCapability: options?.disableCapability,
+        asOf: scope.currentTime,
+      });
+
+      const filtered = discovery.candidates.filter((c) => {
+        if (this.isExcluded(c.entityId ?? '', c.code ?? '', c.title ?? '', req.exclusions)) return false;
+        // Exclude offerings that explicitly exclude the matched capability!
+        if (c.capabilities.some((cap) => cap.polarity === 'excludes')) return false;
+        // Never recommend a spare part / component as a complete product unless explicitly requested (A04)!
+        if (!wantsSpareOrAccessory) {
+          const capRoles = c.capabilities.map((cap) => cap.role);
+          const inferredRole = inferOfferingRole(c.entityKind ?? 'product_variant', `${c.title ?? ''} ${c.contentSnippets.join(' ')}`);
+          const isSpareOnly =
+            (capRoles.length > 0 && capRoles.every((r) => r === 'spare_part' || r === 'component')) ||
+            (capRoles.length === 0 && (inferredRole === 'spare_part' || inferredRole === 'component'));
+          if (isSpareOnly) return false;
+        }
+        return true;
+      });
+
+      const priceCeiling = req.hardPredicates.find((p) => p.kind === 'price_ceiling');
+      const evaluatedAll: Array<{
+        cand: DiscoveryCandidate;
+        verified: boolean;
+        claims: Claim[];
+        priceAmount: string | null;
+        currency: string | null;
+        basis: string | null;
+        priceEvidenceId: string | null;
+      }> = [];
+
+      // Evaluate ALL candidates against hard predicates (e.g. priceCeiling) BEFORE slicing to page size 6!
+      for (const cand of filtered) {
+        const evaluated = this.evaluateCandidateAgainstPredicates(cand, req, priceCeiling, scope.currentTime);
+        if (evaluated.rejected) continue;
+        const pClaim = evaluated.claims.find((cl) => cl.field === 'price');
+        evaluatedAll.push({
+          cand,
+          verified: evaluated.verified,
+          claims: evaluated.claims,
+          priceAmount: evaluated.resolvedPriceAmount,
+          currency: pClaim?.currency ?? null,
+          basis: pClaim?.basis ?? null,
+          priceEvidenceId: pClaim?.evidenceRefs[0]?.evidenceId ?? cand.evidenceIds[0] ?? null,
+        });
+      }
+
+      // Rank verified matches first, then lower-cost preference if requested, preserving RRF order & stable entityId tie-break
+      const prefersLowerCost =
+        req.preferences.some((p) => p.kind === 'price' && p.value === 'lower') ||
+        /\b(budget\s+kam|cheaper|sasta|low\s+budget|affordable|economical)\b/i.test(req.rawText);
+      evaluatedAll.sort((a, b) => {
+        if (a.verified !== b.verified) return a.verified ? -1 : 1;
+        if (prefersLowerCost && a.priceAmount && b.priceAmount) {
+          const cmp = new Decimal(a.priceAmount).comparedTo(new Decimal(b.priceAmount));
+          if (cmp !== 0) return cmp;
+        }
+        if (b.cand.score !== a.cand.score) return b.cand.score - a.cand.score;
+        return (a.cand.entityId ?? '').localeCompare(b.cand.entityId ?? '');
+      });
+
+      return { discovery, evaluatedAll };
+    };
+
+    let { discovery, evaluatedAll } = await runDiscoveryAndFilter(50, req.categoryHint ?? null);
+    let recoveryReason = discovery.recoveryReason;
+
+    // Widened recovery pass: if pass 1 returned raw hits that all failed hard filters (e.g. price ceiling or spare exclusion), widen budget & relax category!
+    if (evaluatedAll.filter((e) => e.verified).length === 0 && (discovery.candidates.length > 0 || req.categoryHint)) {
+      const widened = await runDiscoveryAndFilter(80, null);
+      if (widened.evaluatedAll.length > evaluatedAll.length || widened.evaluatedAll.some((e) => e.verified)) {
+        discovery = widened.discovery;
+        evaluatedAll = widened.evaluatedAll;
+        recoveryReason = 'widened_after_constraint_filtering';
+      }
+    }
 
     const branchOutcomes: BranchOutcome[] = discovery.routes.map((r) => ({
       requirementId: req.id,
@@ -978,34 +1691,42 @@ export class ClaimVerifierService {
     const conditionalClaims: Claim[] = [];
     const gaps: TurnGap[] = [];
     const displayedItems: Omit<DisplayedItemMemory, 'ordinal' | 'turnId'>[] = [];
-    const priceCeiling = req.hardPredicates.find((p) => p.kind === 'price_ceiling');
+    const PAGE_SIZE = 6;
 
-    const filteredCandidates = discovery.candidates.filter((c) => {
-      if (this.isExcluded(c.entityId ?? '', c.code ?? '', c.title ?? '', req.exclusions)) return false;
-      // Exclude offerings that explicitly exclude the matched capability!
-      if (c.capabilities.some((cap) => cap.polarity === 'excludes')) return false;
-      return true;
-    });
+    // Build full eligible list ONLY from genuinely selectable catalog offerings (never company_profile / policy / FAQ!)
+    const allEligibleCandidates: StoredResultCandidate[] = evaluatedAll
+      .filter((e) => Boolean(e.cand.entityId && e.cand.code && e.cand.title && isSelectableCatalogKind(e.cand.entityKind)))
+      .map((e) => ({
+        entityId: e.cand.entityId!,
+        code: e.cand.code!,
+        title: e.cand.title!,
+        entityKind: e.cand.entityKind!,
+        verified: e.verified,
+        reason: e.claims[0]?.reason ?? null,
+        score: e.cand.score,
+        priceAmount: e.priceAmount,
+        currency: e.currency,
+        basis: e.basis,
+        evidenceId: e.priceEvidenceId,
+        sourceVersionId: e.cand.sourceVersionId,
+      }));
 
-    for (const cand of filteredCandidates.slice(0, 6)) {
-      const evaluated = this.evaluateCandidateAgainstPredicates(cand, req, priceCeiling);
-      if (evaluated.rejected) continue;
-
-      if (evaluated.verified) {
-        supportedClaims.push(...evaluated.claims);
+    for (const item of evaluatedAll.slice(0, PAGE_SIZE)) {
+      if (item.verified) {
+        supportedClaims.push(...item.claims);
       } else {
-        conditionalClaims.push(...evaluated.claims);
+        conditionalClaims.push(...item.claims);
       }
-      if (cand.entityId && cand.code && cand.title) {
-        const pObs = cand.observations.find((o) => o.kind === 'price' && (o.valueState === 'value' || o.valueState === 'zero'));
+      if (item.cand.entityId && item.cand.code && item.cand.title && isSelectableCatalogKind(item.cand.entityKind)) {
         displayedItems.push({
-          entityId: cand.entityId,
-          code: cand.code,
-          title: cand.title,
-          priceAmount: pObs?.amount ?? null,
-          currency: pObs?.currency ?? null,
-          basis: pObs?.basis ?? null,
-          sourceVersionId: cand.sourceVersionId,
+          entityId: item.cand.entityId,
+          entityKind: item.cand.entityKind ?? undefined,
+          code: item.cand.code,
+          title: item.cand.title,
+          priceAmount: item.priceAmount,
+          currency: item.currency,
+          basis: item.basis,
+          sourceVersionId: item.cand.sourceVersionId,
         });
       }
     }
@@ -1044,8 +1765,293 @@ export class ClaimVerifierService {
       clarification: null,
       actions: discovery.degraded ? [{ kind: 'retry_requirement', label: 'Retry semantic search', targetId: req.id }] : [],
       displayedItems,
+      allEligibleCandidates,
       sourceVersions: discovery.sourceVersions,
-      recoveryReason: discovery.recoveryReason,
+      recoveryReason,
+    };
+  }
+
+  /* ------------------------------ 7. Inclusion / Accessories Check (A06) */
+
+  private async verifyInclusionCheck(
+    scope: TrustedScope,
+    req: Requirement,
+    onProgress: ProgressCallback,
+  ): Promise<RequirementExecutionResult> {
+    await onProgress('Checking included accessories and box contents', { requirementId: req.id });
+    const started = Date.now();
+    const ref = req.entityRefs.find((e) => e.kind !== 'document_ref');
+    if (!ref) {
+      return this.verifyDiscovery(scope, req, onProgress);
+    }
+
+    let entityId = ref.resolvedEntityId ?? null;
+    if (!entityId) {
+      const resolved = await this.retrieval.resolve(scope.workspaceId, ref.raw, scope.effectiveAudience);
+      entityId = resolved[0]?.id ?? null;
+    }
+    const snap = entityId
+      ? await this.retrieval.getEntitySnapshot(scope.workspaceId, entityId, scope.effectiveAudience)
+      : null;
+
+    const branch: BranchOutcome = {
+      requirementId: req.id,
+      route: 'exact',
+      status: snap ? 'ok' : 'empty',
+      candidates: snap ? 1 : 0,
+      coverage: 'complete',
+      duration: Date.now() - started,
+      safeError: null,
+    };
+
+    if (!snap) {
+      return {
+        requirement: req,
+        status: 'unverified',
+        branchOutcomes: [branch],
+        supportedClaims: [],
+        conditionalClaims: [],
+        gaps: [
+          {
+            requirementId: req.id,
+            kind: 'scoped_exact_absence',
+            message: `Could not find active record "${ref.raw}" to verify included contents.`,
+            retryable: false,
+          },
+        ],
+        clarification: null,
+        actions: [],
+        displayedItems: [],
+        sourceVersions: [],
+        recoveryReason: null,
+      };
+    }
+
+    // Extract keywords from the inclusion question (e.g., "connecting hoses")
+    const stop = new Set(['are', 'is', 'the', 'and', 'aur', 'kya', 'hain', 'hai', 'included', 'include', 'comes', 'with', 'box', 'in']);
+    const keywords = req.rawText
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((w) => w.length >= 3 && !stop.has(w) && w !== snap.entity.entity_key.toLowerCase());
+
+    const matchingFacts = snap.facts.filter((f) => {
+      const hay = `${f.fieldKey} ${f.valueText ?? ''}`.toLowerCase();
+      return (
+        /(includ|accessor|box_content|package_content|hose|kit|scope|in_box)/i.test(hay) ||
+        (keywords.length > 0 && keywords.some((kw) => hay.includes(kw)))
+      );
+    });
+
+    if (matchingFacts.length > 0) {
+      return {
+        requirement: req,
+        status: 'verified',
+        branchOutcomes: [branch],
+        supportedClaims: matchingFacts.slice(0, 3).map((f) => ({
+          requirementId: req.id,
+          subjectId: snap.entity.id,
+          subjectCode: snap.entity.entity_key,
+          subjectTitle: snap.entity.title,
+          field: f.fieldKey,
+          typedValue: f.valueText ?? f.valueNumeric ?? 'Recorded',
+          unit: f.unit,
+          verdict: 'supported',
+          evidenceRefs: [evRef(f.evidenceId, { entityId: snap.entity.id, sourceVersionId: snap.entity.source_version_id })],
+        })),
+        conditionalClaims: [],
+        gaps: [],
+        clarification: null,
+        actions: [],
+        displayedItems: [{ entityId: snap.entity.id, code: snap.entity.entity_key, title: snap.entity.title }],
+        sourceVersions: [snap.entity.source_version_id],
+        recoveryReason: null,
+      };
+    }
+
+    const askedItem = keywords.length > 0 ? keywords.join(' ') : 'accessories / box contents';
+    return {
+      requirement: req,
+      status: 'unverified',
+      branchOutcomes: [branch],
+      supportedClaims: [],
+      conditionalClaims: [],
+      gaps: [
+        {
+          requirementId: req.id,
+          kind: 'identity_found_fact_missing',
+          message: `Published records for ${snap.entity.entity_key} (${snap.entity.title}) do not specify whether ${askedItem} are included.`,
+          retryable: false,
+        },
+      ],
+      clarification: `Would you like us to confirm whether ${askedItem} are included with ${snap.entity.entity_key}, or quote ${snap.entity.entity_key} on its own?`,
+      actions: [{ kind: 'clarify', label: 'Confirm inclusions' }],
+      displayedItems: [{ entityId: snap.entity.id, code: snap.entity.entity_key, title: snap.entity.title }],
+      sourceVersions: [snap.entity.source_version_id],
+      recoveryReason: null,
+    };
+  }
+
+  /* ------------------------------ 8. Service Subtotal & Unknown Tax (A11) */
+
+  private async verifyServiceEstimate(
+    scope: TrustedScope,
+    req: Requirement,
+    onProgress: ProgressCallback,
+  ): Promise<RequirementExecutionResult> {
+    await onProgress('Checking service rate cards, availability, and tax rules', { requirementId: req.id });
+    const started = Date.now();
+    const hours = req.quantity ? new Decimal(req.quantity) : null;
+
+    const [discovery, taxSettings] = await Promise.all([
+      this.retrieval.discover(scope.workspaceId, {
+        query: req.normalizedQuery?.trim() || req.rawText,
+        projection: scope.effectiveAudience,
+        categoryHint: 'products-services',
+        entityKinds: ['service_offering'],
+        k: 12,
+        asOf: scope.currentTime,
+      }),
+      this.pricing.getTaxSettings(scope.workspaceId),
+    ]);
+
+    const branchOutcomes: BranchOutcome[] = discovery.routes.map((r) => ({
+      requirementId: req.id,
+      route: r.route,
+      status: r.status,
+      candidates: r.hitCount,
+      coverage: r.status === 'ok' ? 'partial' : 'none',
+      duration: r.durationMs,
+      safeError: r.safeError,
+    }));
+
+    const supportedClaims: Claim[] = [];
+    const gaps: TurnGap[] = [];
+    const displayedItems: Omit<DisplayedItemMemory, 'ordinal' | 'turnId'>[] = [];
+
+    const serviceCand = discovery.candidates.find((c) => c.entityKind === 'service_offering') ?? discovery.candidates[0];
+    if (!serviceCand || !serviceCand.entityId) {
+      gaps.push({
+        requirementId: req.id,
+        kind: 'no_verified_fit',
+        message: 'No active service offering matched your request in the published catalog.',
+        retryable: false,
+      });
+      return {
+        requirement: req,
+        status: 'unverified',
+        branchOutcomes,
+        supportedClaims,
+        conditionalClaims: [],
+        gaps,
+        clarification: 'Which specific service from your rate card should be estimated?',
+        actions: [],
+        displayedItems,
+        sourceVersions: discovery.sourceVersions,
+        recoveryReason: null,
+      };
+    }
+
+    const pOutcome = selectEligiblePriceObservations(
+      serviceCand.observations
+        .filter((o) => o.kind === 'price')
+        .map((o) => ({
+          valueState: o.valueState,
+          amount: o.amount,
+          currency: o.currency,
+          basis: o.basis,
+          priceListScope: o.scope,
+          minQuantity: o.minQuantity,
+          validFrom: o.validFrom,
+          validTo: o.validTo,
+          observedAt: o.observedAt,
+          evidenceId: o.evidenceId,
+        })),
+      {
+        asOfMs: new Date(scope.currentTime).getTime(),
+        requestedQty: hours,
+        requestedBasis: 'hourly',
+      },
+    );
+
+    if (pOutcome.status === 'resolved') {
+      const unitRate = formatMoney(pOutcome.effectiveAmount, pOutcome.chosen.currency, pOutcome.chosen.basis);
+      const labourSubtotal =
+        hours && pOutcome.effectiveAmount
+          ? new Decimal(pOutcome.effectiveAmount).times(hours).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2)
+          : null;
+      supportedClaims.push({
+        requirementId: req.id,
+        subjectId: serviceCand.entityId,
+        subjectCode: serviceCand.code,
+        subjectTitle: serviceCand.title,
+        field: 'service_labour_subtotal',
+        typedValue: labourSubtotal
+          ? `${formatMoney(labourSubtotal, pOutcome.chosen.currency)} labour subtotal (${hours?.toString()} hrs × ${unitRate}, standard rate only)`
+          : unitRate,
+        unit: pOutcome.chosen.basis,
+        currency: pOutcome.chosen.currency,
+        basis: pOutcome.chosen.basis,
+        verdict: 'supported',
+        reason: 'Applies only if standard hourly rate covers the requested time window; excludes unconfirmed surcharges/tax.',
+        evidenceRefs: [evRef(pOutcome.chosen.evidenceId, { entityId: serviceCand.entityId, observedAt: pOutcome.chosen.observedAt })],
+      });
+      displayedItems.push({
+        entityId: serviceCand.entityId,
+        entityKind: 'service_offering',
+        code: serviceCand.code ?? serviceCand.entityId,
+        title: serviceCand.title ?? 'Service',
+        priceAmount: pOutcome.effectiveAmount,
+        currency: pOutcome.chosen.currency,
+        basis: pOutcome.chosen.basis,
+      });
+    } else {
+      gaps.push({
+        requirementId: req.id,
+        kind: 'identity_found_fact_missing',
+        message: `No eligible hourly rate is published for ${serviceCand.title ?? serviceCand.code}.`,
+        retryable: false,
+      });
+    }
+
+    const asksWeekend = /\b(weekend|saturday|sunday|holiday|after[\s-]?hours)\b/i.test(req.rawText);
+    if (asksWeekend) {
+      gaps.push({
+        requirementId: req.id,
+        kind: 'identity_found_fact_missing',
+        message: 'Weekend slot availability and any weekend surcharge are not verified in published schedules.',
+        retryable: false,
+      });
+    }
+    if (!taxSettings.configured || taxSettings.defaultRate === null) {
+      gaps.push({
+        requirementId: req.id,
+        kind: 'identity_found_fact_missing',
+        message: 'Workspace GST/tax rate is not configured, so tax and grand total remain unconfirmed.',
+        retryable: false,
+      });
+    }
+
+    const clarification = asksWeekend
+      ? 'Should we check weekday availability or confirm whether weekend rates and GST apply before preparing a quote review?'
+      : !taxSettings.configured
+        ? 'Please confirm the applicable tax/GST rule before generating a quote review.'
+        : null;
+
+    return {
+      requirement: req,
+      status: supportedClaims.length > 0 && gaps.length === 0 ? 'verified' : supportedClaims.length > 0 ? 'partial' : 'unverified',
+      branchOutcomes: [
+        ...branchOutcomes,
+        { requirementId: req.id, route: 'typed_sql', status: 'ok', candidates: supportedClaims.length, coverage: 'complete', duration: Date.now() - started, safeError: null },
+      ],
+      supportedClaims,
+      conditionalClaims: [],
+      gaps,
+      clarification,
+      actions: [],
+      displayedItems,
+      sourceVersions: discovery.sourceVersions,
+      recoveryReason: null,
     };
   }
 
@@ -1053,20 +2059,43 @@ export class ClaimVerifierService {
     cand: DiscoveryCandidate,
     req: Requirement,
     priceCeiling: HardPredicate | undefined,
-  ): { rejected: boolean; verified: boolean; claims: Claim[] } {
+    currentTime: string = new Date().toISOString(),
+  ): { rejected: boolean; verified: boolean; claims: Claim[]; resolvedPriceAmount: string | null } {
     const claims: Claim[] = [];
     let verified = true;
 
-    // Price ceiling check
-    const priceObs = cand.observations.find((o) => o.kind === 'price' && (o.valueState === 'value' || o.valueState === 'zero'));
+    // Resolve eligible price through the SINGLE authoritative commercial selector (A03)!
+    const priceCandidates: PriceObservationCandidate[] = cand.observations
+      .filter((o) => o.kind === 'price')
+      .map((o) => ({
+        valueState: o.valueState,
+        amount: o.amount,
+        currency: o.currency,
+        basis: o.basis,
+        priceListScope: o.scope,
+        minQuantity: o.minQuantity,
+        validFrom: o.validFrom,
+        validTo: o.validTo,
+        observedAt: o.observedAt,
+        evidenceId: o.evidenceId,
+      }));
+    const priceOutcome = selectEligiblePriceObservations(priceCandidates, {
+      asOfMs: new Date(currentTime).getTime(),
+      requestedQty: req.quantity ? new Decimal(req.quantity) : null,
+      buyerScope: req.buyerScope ?? null,
+    });
+    const resolvedPrice = priceOutcome.status === 'resolved' ? priceOutcome : null;
+    const resolvedPriceAmount = resolvedPrice?.effectiveAmount ?? null;
+
+    // Price ceiling check (applied to ALL eligible candidates before slicing to top 6!)
     if (priceCeiling) {
-      if (priceObs?.amount) {
-        const amt = new Decimal(priceObs.amount);
+      if (resolvedPriceAmount !== null) {
+        const amt = new Decimal(resolvedPriceAmount);
         const ceil = new Decimal(priceCeiling.value);
         const ok = priceCeiling.operator === '<' ? amt.lessThan(ceil) : amt.lessThanOrEqualTo(ceil);
-        if (!ok) return { rejected: true, verified: false, claims: [] };
+        if (!ok) return { rejected: true, verified: false, claims: [], resolvedPriceAmount };
       } else {
-        // Unknown price under an explicit ceiling -> conditional, not verified!
+        // Unknown or ineligible price under an explicit ceiling -> conditional, never verified!
         verified = false;
       }
     }
@@ -1079,6 +2108,7 @@ export class ClaimVerifierService {
         subjectId: cand.entityId,
         subjectCode: cand.code,
         subjectTitle: cand.title,
+        entityKind: cand.entityKind,
         field: 'capability',
         typedValue: `${approvedCap.conceptLabel} (${approvedCap.role.replace(/_/g, ' ')})`,
         unit: null,
@@ -1121,6 +2151,7 @@ export class ClaimVerifierService {
         subjectId: cand.entityId,
         subjectCode: cand.code,
         subjectTitle: cand.title,
+        entityKind: cand.entityKind,
         field: f.fieldKey,
         typedValue: `${val}${f.unit ? ` ${f.unit}` : ''}`,
         unit: f.unit,
@@ -1137,25 +2168,26 @@ export class ClaimVerifierService {
       });
     }
 
-    if (priceObs) {
+    if (resolvedPrice) {
       claims.push({
         requirementId: req.id,
         subjectId: cand.entityId,
         subjectCode: cand.code,
         subjectTitle: cand.title,
+        entityKind: cand.entityKind,
         field: 'price',
-        typedValue: formatMoney(priceObs.valueState === 'zero' ? '0' : priceObs.amount, priceObs.currency, priceObs.basis),
-        unit: priceObs.basis,
-        currency: priceObs.currency,
-        basis: priceObs.basis,
+        typedValue: formatMoney(resolvedPrice.effectiveAmount, resolvedPrice.chosen.currency, resolvedPrice.chosen.basis),
+        unit: resolvedPrice.chosen.basis,
+        currency: resolvedPrice.chosen.currency,
+        basis: resolvedPrice.chosen.basis,
         verdict: verified ? 'supported' : 'conditional',
         evidenceRefs: [
-          evRef(priceObs.evidenceId, {
+          evRef(resolvedPrice.chosen.evidenceId, {
             entityId: cand.entityId,
             sourceId: cand.sourceId,
             sourceVersionId: cand.sourceVersionId,
-            observedAt: priceObs.observedAt,
-            visibility: priceObs.visibility,
+            observedAt: resolvedPrice.chosen.observedAt,
+            visibility: cand.visibility ?? 'buyer_facing',
           }),
         ],
       });
@@ -1183,7 +2215,7 @@ export class ClaimVerifierService {
       });
     }
 
-    return { rejected: false, verified, claims };
+    return { rejected: false, verified, claims, resolvedPriceAmount };
   }
 
   private isExcluded(entityId: string, code: string, title: string, exclusions: string[]): boolean {

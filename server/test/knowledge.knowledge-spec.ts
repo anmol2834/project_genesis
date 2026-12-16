@@ -85,6 +85,7 @@ describe('Knowledge ingestion → publication → index (isolated PG + pgvector,
   /* ================================================================== */
   describe('service workspace: upload → review → publish → index → teammate after refresh', () => {
     let owner: Browser;
+    let admin: Browser;
     let member: Browser;
     let ws: string;
     let importId: string;
@@ -103,31 +104,44 @@ describe('Knowledge ingestion → publication → index (isolated PG + pgvector,
     beforeAll(async () => {
       owner = await d.signIn(person('svc-owner'));
       ws = (await d.createWorkspace(owner, 'Svc Co', 'service')).id;
+      admin = await d.join(owner, ws, person('svc-admin'), 'admin');
       member = await d.join(owner, ws, person('svc-member'), 'member');
     });
 
-    it('exposes the effective upload limit before any transfer', async () => {
-      const limits = await d.get<{ maxBytes: number; acceptedFormats: Record<string, string[]>; storageConfigured: boolean }>(member, ws, 'upload-limits');
+    it('restricts knowledge management & uploads to owner/admin while member can check readiness', async () => {
+      const deniedLimits = await d.call(member, 'GET', d.k(ws, 'upload-limits'));
+      expect(deniedLimits.statusCode).toBe(403);
+      const deniedOverview = await d.call(member, 'GET', d.k(ws, 'overview'));
+      expect(deniedOverview.statusCode).toBe(403);
+      const deniedUpload = await d.call(member, 'POST', d.k(ws, 'uploads'), {
+        categorySlug: 'products-services', fileName: 'denied.csv', sizeBytes: 120, visibility: 'buyer_facing', idempotencyKey: key(),
+      });
+      expect(deniedUpload.statusCode).toBe(403);
+      const readiness = await d.get<{ isWorkspaceUnlocked: boolean; missingRequiredCategories: string[] }>(member, ws, 'readiness');
+      expect(readiness.isWorkspaceUnlocked).toBe(false);
+      expect(readiness.missingRequiredCategories).toEqual(['company-info', 'products-services']);
+
+      const limits = await d.get<{ maxBytes: number; acceptedFormats: Record<string, string[]>; storageConfigured: boolean }>(admin, ws, 'upload-limits');
       expect(limits.maxBytes).toBe(2 * 1024 * 1024);
       expect(limits.storageConfigured).toBe(true);
-      const tooBig = await d.call(member, 'POST', d.k(ws, 'uploads'), {
+      const tooBig = await d.call(admin, 'POST', d.k(ws, 'uploads'), {
         categorySlug: 'products-services', fileName: 'big.csv', sizeBytes: limits.maxBytes + 1, visibility: 'buyer_facing', idempotencyKey: key(),
       });
       expect(tooBig.statusCode).toBe(413);
-      const wrongCategory = await d.call(member, 'POST', d.k(ws, 'uploads'), {
+      const wrongCategory = await d.call(admin, 'POST', d.k(ws, 'uploads'), {
         categorySlug: 'company-info', fileName: 'x.csv', sizeBytes: 10, visibility: 'buyer_facing', idempotencyKey: key(),
       });
       expect(wrongCategory.statusCode).toBeGreaterThanOrEqual(400);
     });
 
     it('stages the file, proposes mappings and asks only the smallest useful question', async () => {
-      const up = await d.upload(member, ws, { categorySlug: 'products-services', fileName: 'Rate_Card_Mar26.csv', content: RATE_CARD });
+      const up = await d.upload(admin, ws, { categorySlug: 'products-services', fileName: 'Rate_Card_Mar26.csv', content: RATE_CARD });
       importId = up.importId;
       sourceId = up.sourceId;
-      let v = await d.view(member, ws, importId);
+      let v = await d.view(admin, ws, importId);
       expect(v.importState).toBe('processing');
       await drain();
-      v = await d.view(member, ws, importId);
+      v = await d.view(admin, ws, importId);
       expect(v.importState, JSON.stringify(v.issues)).toBe('needs_review');
       expect(v.totalRowCount).toBe(6);
       const byHeader = Object.fromEntries(v.columns.map((c) => [c.sourceHeader, c]));
@@ -139,12 +153,19 @@ describe('Knowledge ingestion → publication → index (isolated PG + pgvector,
       expect(v.issues.some((i) => !i.resolved && i.severity === 'blocking_error')).toBe(true);
     });
 
-    it('a member cannot publish; stale revisions are refused', async () => {
-      const v = await d.view(member, ws, importId);
+    it('member cannot view/edit/publish imports; admin mapping updates handle optimistic concurrency conflicts', async () => {
+      const v = await d.view(admin, ws, importId);
+      const deniedView = await d.call(member, 'GET', d.k(ws, `imports/${importId}`));
+      expect(deniedView.statusCode).toBe(403);
       const denied = await d.publish(member, ws, importId, { expectedRevision: v.expectedVersion });
       expect(denied.statusCode).toBe(403);
       const rate = v.columns.find((c) => c.sourceHeader === 'Rate')!;
-      const ok = await d.call(member, 'PATCH', d.k(ws, `imports/${importId}/columns/${rate.columnId}`), {
+      const deniedPatch = await d.call(member, 'PATCH', d.k(ws, `imports/${importId}/columns/${rate.columnId}`), {
+        expectedRevision: v.expectedVersion, targetField: 'service.rate',
+      });
+      expect(deniedPatch.statusCode).toBe(403);
+
+      const ok = await d.call(admin, 'PATCH', d.k(ws, `imports/${importId}/columns/${rate.columnId}`), {
         expectedRevision: v.expectedVersion, targetField: 'service.rate',
       });
       expect(ok.statusCode, ok.body).toBe(200);
@@ -196,10 +217,16 @@ describe('Knowledge ingestion → publication → index (isolated PG + pgvector,
       expect(r.items.every((i) => i.evidenceId)).toBe(true);
     });
 
-    it('teammate after a refresh sees the same published version, records and evidence', async () => {
+    it('admin sees source details/evidence; member gets readiness + retrieval while raw knowledge source endpoints remain locked', async () => {
       await d.refresh(member);
+      await d.refresh(admin);
+      const memberSourceDenied = await d.call(member, 'GET', d.k(ws, `sources/${sourceId}?pageSize=50`));
+      expect(memberSourceDenied.statusCode).toBe(403);
+      const readiness = await d.get<{ productsOrServicesCompleted: boolean }>(member, ws, 'readiness');
+      expect(readiness.productsOrServicesCompleted).toBe(true);
+
       const detail = await d.get<{ source: { versions: Array<{ rawStatus: string; versionId: string }>; indexState: string }; records: Array<{ title: string; evidence: unknown; evidenceByField?: Record<string, unknown> }> }>(
-        member, ws, `sources/${sourceId}?pageSize=50`,
+        admin, ws, `sources/${sourceId}?pageSize=50`,
       );
       const ownerDetail = await d.get<typeof detail>(owner, ws, `sources/${sourceId}?pageSize=50`);
       expect(detail.records.length).toBe(6);
@@ -211,17 +238,20 @@ describe('Knowledge ingestion → publication → index (isolated PG + pgvector,
       expect(detail.records.every((r) => Boolean((r.evidence as { evidenceId?: string } | undefined)?.evidenceId))).toBe(true);
     });
 
-    it('a manual service entry from a member stays a reviewable draft; the admin publishes it', async () => {
+    it('member cannot call manual-entries; admin manual entry stays a reviewable draft until published', async () => {
       const body = {
         kind: 'service', idempotencyKey: key('man'), serviceCode: 'SVC-900', serviceName: 'Water tank cleaning',
         scopeSummary: 'Tank up to 2000 L', exclusions: '', billingBasis: 'per_visit', durationMinutes: 120,
         serviceAreas: 'Pune', requiredSkill: '', rateAmount: 2200, currency: 'INR', dailyCapacitySlots: 5, visibility: 'buyer_facing',
       };
-      const res = await d.call(member, 'POST', d.k(ws, 'manual-entries'), body);
+      const memberDenied = await d.call(member, 'POST', d.k(ws, 'manual-entries'), body);
+      expect(memberDenied.statusCode).toBe(403);
+
+      const res = await d.call(admin, 'POST', d.k(ws, 'manual-entries'), body);
       expect(res.statusCode, res.body).toBe(201);
       const out = res.json() as { importId: string; published: boolean };
       expect(out.published).toBe(false);
-      const replay = await d.call(member, 'POST', d.k(ws, 'manual-entries'), body);
+      const replay = await d.call(admin, 'POST', d.k(ws, 'manual-entries'), body);
       expect((replay.json() as { replayed: boolean }).replayed).toBe(true);
       const v = await d.view(owner, ws, out.importId);
       const pub = await d.publish(owner, ws, out.importId, { expectedRevision: v.expectedVersion });

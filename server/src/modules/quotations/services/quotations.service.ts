@@ -1,0 +1,3363 @@
+import { createHash } from 'node:crypto';
+import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
+import { Decimal } from 'decimal.js';
+import { sql } from 'drizzle-orm';
+import type { z } from 'zod';
+import { apiError } from '../../../common/utils/api-error.js';
+import { DatabaseService } from '../../../infrastructure/database/database.service.js';
+import { PdfService } from '../../../infrastructure/pdf/pdf.service.js';
+import { StorageService } from '../../../infrastructure/storage/storage.service.js';
+import { audit, one, q, uuidArray } from '../../knowledge/knowledge.db.js';
+import { KnowledgeRetrievalService, type Projection } from '../../knowledge/services/knowledge-retrieval.service.js';
+import { computeCommercialTotals } from '../../pricing/dto/pricing.contracts.js';
+import { CommercialPricingService, type WorkspaceTaxSettingsView } from '../../pricing/services/commercial-pricing.service.js';
+import type { ConversationActorScope } from '../../conversations/dto/conversation.contracts.js';
+import { assertConversationThreadAccess } from '../../conversations/thread-access.js';
+import { parseCommercialSearchQuery, evaluateCommercialSearch } from '../../conversations/commercial-file-search.js';
+import { coerceRfqDocumentIntelligence } from '../../rfq/rfq-document-intelligence.js';
+import {
+  computeSnapshotDigest,
+  type confirmDraftGenerationSchema,
+  type createQuoteReviewSchema,
+  type DependencyChangeDiff,
+  type patchQuoteReviewSchema,
+  type prepareConfirmationSchema,
+  type QuoteLineStatus,
+  type QuoteReviewStatus,
+  type UnresolvedDecisionItem,
+} from '../dto/quotations.contracts.js';
+import {
+  computeCanonicalLineAmounts,
+  normalizeCanonicalTotals,
+  type QuoteDocument,
+  type QuotePartyBlock,
+  type QuoteTemplateId,
+} from '../templates/quote-document.model.js';
+import { buildRunningHeaderFooterTemplates } from '../templates/template-primitives.js';
+import {
+  getQuoteTemplate,
+  renderQuoteDocumentHtml,
+  selectQuoteTemplate,
+} from '../templates/template-registry.js';
+import { BrandAssetsService } from './brand-assets.service.js';
+
+const CHALLENGE_TTL_MS = 10 * 60 * 1000;
+const TITLE_MEASURE_UNIT_RE = /\b(rft|running\s*feet|sq\.?\s*ft|sqft|sq\.?\s*m|sqm|mtrs?|meters?|metres?|kg|kgs|litres?|liters?)\b/i;
+
+function detectTitleBasisUnitConflict(title: string | null, basis: string | null, explicitUnit: string | null): string | null {
+  if (!title || !basis) return null;
+  if (explicitUnit && explicitUnit.trim().length > 0 && !/^(unit|units|pc|pcs|piece|pieces|nos|no)$/i.test(explicitUnit.trim())) {
+    return null; // User explicitly confirmed the non-unit measure
+  }
+  const m = TITLE_MEASURE_UNIT_RE.exec(title);
+  if (!m?.[1]) return null;
+  const titleUnit = m[1].toUpperCase();
+  if (/^per[_\s]?unit$/i.test(basis.trim())) {
+    return `Title specifies "${titleUnit}" while structured price basis is "${basis.replace(/_/g, ' ')}". Confirm billing unit for this line.`;
+  }
+  return null;
+}
+
+interface ComputedLineRecord {
+  id?: string;
+  ordinal: number;
+  requirementText: string;
+  rfqLineId: string | null;
+  entityId: string | null;
+  itemCode: string | null;
+  itemTitle: string | null;
+  itemKind: string;
+  requestedQuantity: string | null;
+  quotedQuantity: string | null;
+  unit: string | null;
+  billingBasis: string | null;
+  unitPrice: string | null;
+  currency: string | null;
+  discountPct: string;
+  lineSubtotal: string | null;
+  stockStatus: string;
+  stockQuantity: string | null;
+  stockObservationId: string | null;
+  stockBasis: string | null;
+  stockIsStale: boolean;
+  stockVerifiedAt: string | null;
+  location: string;
+  siteName: string | null;
+  shortfallResolution: string | null;
+  unitConflictReason: string | null;
+  priceEvidenceId: string | null;
+  sourceVersionId: string | null;
+  excluded: boolean;
+  excludedAcknowledged: boolean;
+  overrideReason: string | null;
+  gapReason: string | null;
+  status: QuoteLineStatus;
+  metadataJson: Record<string, unknown>;
+}
+
+@Injectable()
+export class QuotationsService {
+  private readonly logger = new Logger(QuotationsService.name);
+
+  constructor(
+    @Inject(DatabaseService) private readonly database: DatabaseService,
+    @Inject(CommercialPricingService) private readonly pricing: CommercialPricingService,
+    @Inject(KnowledgeRetrievalService) private readonly retrieval: KnowledgeRetrievalService,
+    @Inject(PdfService) private readonly pdf: PdfService,
+    @Inject(StorageService) private readonly storage: StorageService,
+    @Inject(BrandAssetsService) private readonly brandAssets: BrandAssetsService,
+  ) {}
+
+  /* ------------------- Trusted Seller Profile (Company Info) ------------- */
+
+  async resolveSellerProfile(ws: string): Promise<QuotePartyBlock> {
+    return this.database.withTenant(ws, async (tx) => {
+      const wsRow = await one<{ name: string }>(tx, sql`SELECT name FROM workspaces WHERE id = ${ws}`);
+      const companyFacts = await q<{ field_key: string; value_text: string | null }>(
+        tx,
+        sql`SELECT f.field_key, f.value_text
+            FROM knowledge_facts f
+            JOIN knowledge_entities e ON e.workspace_id = f.workspace_id AND e.id = f.entity_id
+            JOIN knowledge_sources s ON s.workspace_id = e.workspace_id AND s.id = e.owner_source_id
+            WHERE f.workspace_id = ${ws}
+              AND f.is_current
+              AND e.status = 'active'
+              AND s.deleted_at IS NULL
+              AND (e.category_slug = 'company-info' OR s.category_slug = 'company-info')
+              AND f.visibility <> 'internal_only'`,
+      );
+
+      const byKey = new Map<string, string>();
+      for (const f of companyFacts) {
+        if (f.value_text && f.value_text.trim()) {
+          const key = f.field_key.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+          if (!byKey.has(key)) byKey.set(key, f.value_text.trim());
+        }
+      }
+
+      const pick = (...keys: string[]) => {
+        for (const k of keys) {
+          for (const [fk, fv] of byKey.entries()) {
+            // Match exact key or underscore-bounded suffix only — NEVER blind substring (e.g. "pan" inside "company_overview"!)
+            if (fk === k || fk.endsWith(`_${k}`) || fk === `company_${k}`) return fv;
+          }
+        }
+        return null;
+      };
+
+      const rawTaxId = pick('gstin', 'tax_id', 'taxid', 'vat_number', 'vat_id', 'tin_number', 'pan_number');
+      // Guard against accidentally treating multi-word prose/bio as a statutory Tax ID
+      const sanitizedTaxId =
+        rawTaxId && rawTaxId.length <= 48 && !/[.!?\n]/.test(rawTaxId) && rawTaxId.split(/\s+/).length <= 4
+          ? rawTaxId
+          : null;
+
+      return {
+        legalName: pick('legal_name', 'legalname', 'company_legal_name', 'company_name') ?? wsRow?.name ?? 'Workspace',
+        tradingName: pick('trading_name', 'brand_name', 'dba'),
+        address: pick('registered_address', 'registeredaddress', 'office_address', 'address'),
+        cityStateZip: [pick('city'), pick('state'), pick('postal_code', 'pincode', 'zip')].filter(Boolean).join(', ') || null,
+        country: pick('country'),
+        email: pick('sales_email', 'salesemail', 'support_email', 'email'),
+        phone: pick('sales_phone', 'primary_phone', 'primaryphone', 'support_phone', 'phone', 'telephone'),
+        website: pick('website_url', 'websiteurl', 'website', 'url'),
+        taxId: sanitizedTaxId,
+        registrationLabel: pick('gstin') ? 'GSTIN' : pick('vat_number', 'vat_id') ? 'VAT' : 'Tax ID',
+      };
+    });
+  }
+
+  /* ------------------- Authoritative Line & Review Evaluation ------------ */
+
+  private async evaluateLines(
+    ws: string,
+    effectiveAudience: Projection,
+    buyerScope: string | null,
+    currencyHint: string | null,
+    rawLines: Array<{
+      id?: string;
+      ordinal: number;
+      requirementText: string;
+      rfqLineId: string | null;
+      entityId: string | null;
+      itemCode: string | null;
+      itemTitle: string | null;
+      itemKind: string;
+      requestedQuantity: string | null;
+      quotedQuantity: string | null;
+      unit: string | null;
+      billingBasis: string | null;
+      location?: string | null;
+      siteName?: string | null;
+      shortfallResolution?: string | null;
+      discountPct: number | string;
+      excluded: boolean;
+      excludedAcknowledged: boolean;
+      overrideReason: string | null;
+    }>,
+    taxSettings: WorkspaceTaxSettingsView,
+    extraDeps?: { templateId?: string; templateVersion?: string; logoAssetHash?: string | null },
+  ) {
+    const computed: ComputedLineRecord[] = [];
+    const unresolved: UnresolvedDecisionItem[] = [];
+    const dependencyVersions: Record<string, unknown> = {
+      taxRevision: taxSettings.revision,
+      taxConfigured: taxSettings.configured,
+      taxRate: taxSettings.defaultRate,
+      taxMode: taxSettings.taxMode,
+      templateId: extraDeps?.templateId ?? null,
+      templateVersion: extraDeps?.templateVersion ?? null,
+      logoAssetHash: extraDeps?.logoAssetHash ?? null,
+      lines: {} as Record<string, unknown>,
+    };
+    const lineDeps = dependencyVersions.lines as Record<string, unknown>;
+    let detectedCurrency: string | null = currencyHint ?? taxSettings.defaultCurrency ?? null;
+    const currenciesSeen = new Set<string>();
+
+    // Pre-sum shared inventory pool demand across all non-excluded lines sharing (entityId, location)
+    const pooledDemandByEntityLoc = new Map<string, Decimal>();
+    for (const raw of rawLines) {
+      if (raw.excluded || !raw.entityId) continue;
+      const qtyStr = raw.quotedQuantity ?? raw.requestedQuantity ?? null;
+      if (!qtyStr) continue;
+      try {
+        const qDec = new Decimal(qtyStr);
+        if (qDec.gt(0)) {
+          const loc = (raw.location ?? 'default').trim() || 'default';
+          const poolKey = `${raw.entityId}|${loc}`;
+          pooledDemandByEntityLoc.set(poolKey, (pooledDemandByEntityLoc.get(poolKey) ?? new Decimal(0)).plus(qDec));
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // Batch-fetch stock snapshots for all active lines with entityIds (eliminates N+1 loop)
+    const bulkStockItems = rawLines
+      .filter((r) => !r.excluded && Boolean(r.entityId))
+      .map((r) => {
+        const loc = (r.location ?? 'default').trim() || 'default';
+        const poolKey = `${r.entityId}|${loc}`;
+        return {
+          entityId: r.entityId!,
+          location: loc,
+          requestedQuantity: pooledDemandByEntityLoc.get(poolKey)?.toString() ?? r.quotedQuantity ?? r.requestedQuantity ?? null,
+        };
+      });
+    const stockByPoolKey = new Map<string, Awaited<ReturnType<CommercialPricingService['getStockSnapshot']>>>();
+    if (bulkStockItems.length > 0) {
+      const snaps = await this.pricing.getStockSnapshotsBulk(ws, {
+        projection: effectiveAudience,
+        items: bulkStockItems,
+      });
+      for (const s of snaps) {
+        stockByPoolKey.set(`${s.entityId}|${s.location}`, s);
+      }
+    }
+
+    for (const raw of rawLines) {
+      const qtyStr = raw.quotedQuantity ?? raw.requestedQuantity ?? null;
+      const qtyDec = qtyStr !== null && qtyStr !== '' ? new Decimal(qtyStr) : null;
+      const discountPct = new Decimal(raw.discountPct ?? 0).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2);
+
+      const lineLoc = (raw.location ?? 'default').trim() || 'default';
+      if (raw.excluded) {
+        computed.push({
+          id: raw.id,
+          ordinal: raw.ordinal,
+          requirementText: raw.requirementText,
+          rfqLineId: raw.rfqLineId,
+          entityId: raw.entityId,
+          itemCode: raw.itemCode,
+          itemTitle: raw.itemTitle,
+          itemKind: raw.itemKind,
+          requestedQuantity: raw.requestedQuantity,
+          quotedQuantity: qtyStr,
+          unit: raw.unit,
+          billingBasis: raw.billingBasis,
+          unitPrice: null,
+          currency: detectedCurrency,
+          discountPct,
+          lineSubtotal: null,
+          stockStatus: 'excluded',
+          stockQuantity: null,
+          stockObservationId: null,
+          stockBasis: null,
+          stockIsStale: false,
+          stockVerifiedAt: null,
+          location: lineLoc,
+          siteName: raw.siteName ?? null,
+          shortfallResolution: raw.shortfallResolution ?? null,
+          unitConflictReason: null,
+          priceEvidenceId: null,
+          sourceVersionId: null,
+          excluded: true,
+          excludedAcknowledged: raw.excludedAcknowledged,
+          overrideReason: raw.overrideReason,
+          gapReason: raw.overrideReason || 'Excluded from quote by reviewer',
+          status: 'excluded',
+          metadataJson: {},
+        });
+        if (!raw.excludedAcknowledged) {
+          unresolved.push({
+            lineId: raw.id ?? `ordinal:${raw.ordinal}`,
+            ordinal: raw.ordinal,
+            code: 'exclusion_unacknowledged',
+            severity: 'warning',
+            message: `Line #${raw.ordinal} is excluded; acknowledge excluded items during confirmation.`,
+          });
+        }
+        continue;
+      }
+
+      if (!raw.entityId) {
+        computed.push({
+          id: raw.id,
+          ordinal: raw.ordinal,
+          requirementText: raw.requirementText,
+          rfqLineId: raw.rfqLineId,
+          entityId: null,
+          itemCode: raw.itemCode,
+          itemTitle: raw.itemTitle,
+          itemKind: raw.itemKind,
+          requestedQuantity: raw.requestedQuantity,
+          quotedQuantity: qtyStr,
+          unit: raw.unit,
+          billingBasis: raw.billingBasis,
+          unitPrice: null,
+          currency: null,
+          discountPct,
+          lineSubtotal: null,
+          stockStatus: 'unknown',
+          stockQuantity: null,
+          stockObservationId: null,
+          stockBasis: null,
+          stockIsStale: false,
+          stockVerifiedAt: null,
+          location: lineLoc,
+          siteName: raw.siteName ?? null,
+          shortfallResolution: raw.shortfallResolution ?? null,
+          unitConflictReason: null,
+          priceEvidenceId: null,
+          sourceVersionId: null,
+          excluded: false,
+          excludedAcknowledged: false,
+          overrideReason: raw.overrideReason,
+          gapReason: 'No verified catalog offering selected for this line.',
+          status: 'unresolved',
+          metadataJson: {},
+        });
+        unresolved.push({
+          lineId: raw.id ?? `ordinal:${raw.ordinal}`,
+          ordinal: raw.ordinal,
+          code: 'offering_unmatched',
+          severity: 'blocking',
+          message: `Line #${raw.ordinal} ("${raw.requirementText.slice(0, 60)}") has no matched offering. Select an offering or exclude it.`,
+        });
+        continue;
+      }
+
+      const priceRes = await this.pricing.resolveEntityPrice(ws, {
+        entityId: raw.entityId,
+        projection: effectiveAudience,
+        quantity: qtyStr,
+        buyerScope,
+      });
+      const stockSnap = stockByPoolKey.get(`${raw.entityId}|${lineLoc}`) ?? null;
+
+      if (!priceRes.entity) {
+        computed.push({
+          id: raw.id,
+          ordinal: raw.ordinal,
+          requirementText: raw.requirementText,
+          rfqLineId: raw.rfqLineId,
+          entityId: raw.entityId,
+          itemCode: raw.itemCode,
+          itemTitle: raw.itemTitle,
+          itemKind: raw.itemKind,
+          requestedQuantity: raw.requestedQuantity,
+          quotedQuantity: qtyStr,
+          unit: raw.unit,
+          billingBasis: raw.billingBasis,
+          unitPrice: null,
+          currency: null,
+          discountPct,
+          lineSubtotal: null,
+          stockStatus: 'unknown',
+          stockQuantity: null,
+          stockObservationId: null,
+          stockBasis: null,
+          stockIsStale: false,
+          stockVerifiedAt: null,
+          location: lineLoc,
+          siteName: raw.siteName ?? null,
+          shortfallResolution: raw.shortfallResolution ?? null,
+          unitConflictReason: null,
+          priceEvidenceId: null,
+          sourceVersionId: null,
+          excluded: false,
+          excludedAcknowledged: false,
+          overrideReason: raw.overrideReason,
+          gapReason: 'Offering is no longer active or visible in the selected audience scope.',
+          status: 'unresolved',
+          metadataJson: { visibilityRevoked: true },
+        });
+        unresolved.push({
+          lineId: raw.id ?? `ordinal:${raw.ordinal}`,
+          ordinal: raw.ordinal,
+          code: 'visibility_revoked',
+          severity: 'blocking',
+          message: `Line #${raw.ordinal} offering is no longer available in ${effectiveAudience} scope.`,
+        });
+        continue;
+      }
+
+      const entity = priceRes.entity;
+      let unitPrice: string | null = null;
+      let currency: string | null = null;
+      let billingBasis: string | null = raw.billingBasis ?? null;
+      let priceEvidenceId: string | null = null;
+      let gapReason: string | null = null;
+      let status: QuoteLineStatus = 'verified';
+
+      if (priceRes.status === 'resolved') {
+        unitPrice = priceRes.effectiveAmount;
+        currency = priceRes.chosen.currency;
+        billingBasis = priceRes.chosen.basis ?? billingBasis;
+        priceEvidenceId = priceRes.chosen.evidenceId;
+        if (currency) {
+          currenciesSeen.add(currency);
+          if (!detectedCurrency) detectedCurrency = currency;
+        }
+      } else if (priceRes.status === 'stale') {
+        gapReason = priceRes.reason ?? 'Published price is stale and must be refreshed before quoting.';
+        status = 'needs_decision';
+        unresolved.push({
+          lineId: raw.id ?? `ordinal:${raw.ordinal}`,
+          ordinal: raw.ordinal,
+          code: 'price_stale',
+          severity: 'blocking',
+          message: `Line #${raw.ordinal} (${entity.code}): ${gapReason}`,
+        });
+      } else if (priceRes.status === 'ineligible') {
+        gapReason = priceRes.reason ?? 'No eligible price for this buyer scope / quantity / date.';
+        status = 'needs_decision';
+        unresolved.push({
+          lineId: raw.id ?? `ordinal:${raw.ordinal}`,
+          ordinal: raw.ordinal,
+          code: `price_${priceRes.reasonCode ?? 'ineligible'}`,
+          severity: 'blocking',
+          message: `Line #${raw.ordinal} (${entity.code}): ${gapReason}`,
+        });
+      } else if (priceRes.status === 'conflicting') {
+        gapReason = priceRes.reason ?? 'Multiple conflicting published prices exist.';
+        status = 'needs_decision';
+        unresolved.push({
+          lineId: raw.id ?? `ordinal:${raw.ordinal}`,
+          ordinal: raw.ordinal,
+          code: 'price_conflicting',
+          severity: 'blocking',
+          message: `Line #${raw.ordinal} (${entity.code}): ${gapReason}`,
+        });
+      } else {
+        gapReason = 'No published price found for this offering.';
+        status = 'needs_decision';
+        unresolved.push({
+          lineId: raw.id ?? `ordinal:${raw.ordinal}`,
+          ordinal: raw.ordinal,
+          code: 'price_missing',
+          severity: 'blocking',
+          message: `Line #${raw.ordinal} (${entity.code}): No published price is available.`,
+        });
+      }
+
+      if (!qtyDec || qtyDec.lte(0)) {
+        status = 'needs_decision';
+        gapReason = gapReason ?? 'Quantity must be greater than zero to quote this line.';
+        unresolved.push({
+          lineId: raw.id ?? `ordinal:${raw.ordinal}`,
+          ordinal: raw.ordinal,
+          code: 'quantity_missing',
+          severity: 'blocking',
+          message: `Line #${raw.ordinal} (${entity.code}): Specify a positive quantity or exclude the line.`,
+        });
+      }
+
+      // Detect title vs structured price basis unit conflict (e.g. RFT in title vs per_unit price basis)
+      const unitConflictReason = detectTitleBasisUnitConflict(entity.title, billingBasis, raw.unit);
+      if (unitConflictReason) {
+        status = 'needs_decision';
+        gapReason = gapReason ?? unitConflictReason;
+        unresolved.push({
+          lineId: raw.id ?? `ordinal:${raw.ordinal}`,
+          ordinal: raw.ordinal,
+          code: 'unit_conflict',
+          severity: 'blocking',
+          message: `Line #${raw.ordinal} (${entity.code}): ${unitConflictReason}`,
+        });
+      }
+
+      // Evaluate stock status against POOLED demand & freshness policy (Section 2, 4, 10):
+      // A stale snapshot MUST NEVER yield `verified_sufficient`!
+      const pooledDemand = pooledDemandByEntityLoc.get(`${entity.entityId}|${lineLoc}`) ?? qtyDec;
+      let stockStatus = 'unknown';
+      let stockQuantity: string | null = null;
+      let stockObservationId: string | null = null;
+      const stockBasis = stockSnap?.basis ?? null;
+      const stockIsStale = Boolean(stockSnap?.isStale);
+      const stockVerifiedAt = stockSnap?.verifiedAt ?? null;
+
+      if (stockSnap && stockSnap.availableQuantity !== null) {
+        stockQuantity = stockSnap.availableQuantity;
+        stockObservationId = stockSnap.observationId;
+        const have = new Decimal(stockSnap.availableQuantity);
+        if (stockSnap.erpConflictFlagged) {
+          stockStatus = 'conflict_erp';
+          if (status === 'verified') status = 'conditional';
+          unresolved.push({
+            lineId: raw.id ?? `ordinal:${raw.ordinal}`,
+            ordinal: raw.ordinal,
+            code: 'stock_erp_conflict',
+            severity: 'warning',
+            message: `Line #${raw.ordinal} (${entity.code}): Manual stock (${stockSnap.availableQuantity}) conflicts with ERP stock (${stockSnap.erpAuthoritativeQuantity ?? 'unknown'}).`,
+          });
+        } else if (stockSnap.isStale) {
+          stockStatus = 'stale';
+          if (status === 'verified') status = 'conditional';
+          unresolved.push({
+            lineId: raw.id ?? `ordinal:${raw.ordinal}`,
+            ordinal: raw.ordinal,
+            code: 'stock_stale',
+            severity: 'warning',
+            message: `Line #${raw.ordinal} (${entity.code}): Stock verification (${stockSnap.availableQuantity} ${stockSnap.unit}) is stale (older than ${stockSnap.freshnessHours}h); re-verify or proceed conditionally.`,
+          });
+        } else if (stockSnap.basis === 'physical_on_hand') {
+          stockStatus = 'on_hand_only';
+          if (status === 'verified') status = 'conditional';
+          unresolved.push({
+            lineId: raw.id ?? `ordinal:${raw.ordinal}`,
+            ordinal: raw.ordinal,
+            code: 'stock_on_hand_only',
+            severity: 'warning',
+            message: `Line #${raw.ordinal} (${entity.code}): Only physical on-hand stock (${stockSnap.availableQuantity}) is recorded; verify sellable stock.`,
+          });
+        } else if (pooledDemand && have.lt(pooledDemand)) {
+          stockStatus = 'insufficient';
+          if (status === 'verified') status = 'conditional';
+          const shortBy = pooledDemand.minus(have).toString();
+          unresolved.push({
+            lineId: raw.id ?? `ordinal:${raw.ordinal}`,
+            ordinal: raw.ordinal,
+            code: 'stock_insufficient',
+            severity: 'warning',
+            message: `Line #${raw.ordinal} (${entity.code}): ${pooledDemand.toString()} requested across pool, ${stockSnap.availableQuantity} available (${shortBy} short).`,
+          });
+        } else {
+          stockStatus = 'verified_sufficient';
+        }
+      } else {
+        stockStatus = 'unverified';
+        if (entity.kind === 'product_variant' && status === 'verified') {
+          status = 'conditional';
+          unresolved.push({
+            lineId: raw.id ?? `ordinal:${raw.ordinal}`,
+            ordinal: raw.ordinal,
+            code: 'stock_unverified',
+            severity: 'warning',
+            message: `Line #${raw.ordinal} (${entity.code}): Stock is unverified; record stock verification or proceed conditionally.`,
+          });
+        }
+      }
+
+      const canonicalAmt = computeCanonicalLineAmounts({
+        unitPrice,
+        quotedQuantity: qtyStr,
+        discountPct,
+      });
+      const lineSubtotal = canonicalAmt.lineSubtotal;
+      const resolvedUnit = raw.unit ?? (stockSnap ? stockSnap.unit : null);
+
+      const depKey = `ordinal:${raw.ordinal}`;
+      lineDeps[depKey] = {
+        entityId: entity.entityId,
+        code: entity.code,
+        unitPrice,
+        currency,
+        unit: resolvedUnit,
+        location: lineLoc,
+        priceEvidenceId,
+        stockQuantity,
+        stockStatus,
+        stockBasis,
+        stockIsStale,
+        stockVerifiedAt,
+        stockObservationId,
+        stockRevision: stockSnap ? stockSnap.revision : null,
+      };
+
+      computed.push({
+        id: raw.id,
+        ordinal: raw.ordinal,
+        requirementText: raw.requirementText,
+        rfqLineId: raw.rfqLineId,
+        entityId: entity.entityId,
+        itemCode: entity.code,
+        itemTitle: entity.title,
+        itemKind: entity.kind,
+        requestedQuantity: raw.requestedQuantity,
+        quotedQuantity: qtyStr,
+        unit: resolvedUnit,
+        billingBasis,
+        unitPrice,
+        currency,
+        discountPct,
+        lineSubtotal,
+        stockStatus,
+        stockQuantity,
+        stockObservationId,
+        stockBasis,
+        stockIsStale,
+        stockVerifiedAt,
+        location: lineLoc,
+        siteName: raw.siteName ?? null,
+        shortfallResolution: raw.shortfallResolution ?? null,
+        unitConflictReason,
+        priceEvidenceId,
+        sourceVersionId: entity.sourceVersionId,
+        excluded: false,
+        excludedAcknowledged: false,
+        overrideReason: raw.overrideReason,
+        gapReason,
+        status,
+        metadataJson: {
+          stockSourceKind: stockSnap ? stockSnap.sourceKind : null,
+          stockVerifiedAt,
+          stockIsStale,
+          stockBasis,
+          pooledDemand: pooledDemand ? pooledDemand.toString() : null,
+        },
+      });
+    }
+
+    if (currenciesSeen.size > 1) {
+      unresolved.push({
+        lineId: 'review',
+        ordinal: 0,
+        code: 'mixed_currencies',
+        severity: 'blocking',
+        message: `Lines contain multiple currencies (${[...currenciesSeen].join(', ')}). Quote each currency separately or exclude mismatched lines.`,
+      });
+    }
+
+    const includedPriced = computed.filter((l) => !l.excluded && l.unitPrice !== null && l.quotedQuantity !== null && Number(l.quotedQuantity) > 0);
+    const totals = computeCommercialTotals(
+      includedPriced.map((l) => ({
+        lineId: l.id ?? `ordinal:${l.ordinal}`,
+        quantity: l.quotedQuantity,
+        unitPrice: l.unitPrice,
+        discountPct: l.discountPct,
+        currency: l.currency ?? detectedCurrency,
+        excluded: false,
+      })),
+      {
+        configured: taxSettings.configured,
+        defaultRate: taxSettings.defaultRate,
+        taxLabel: taxSettings.taxLabel,
+        taxInclusive: taxSettings.taxInclusive,
+      },
+    );
+
+    const hasBlocking = unresolved.some((u) => u.severity === 'blocking');
+    const reviewStatus: QuoteReviewStatus =
+      computed.filter((l) => !l.excluded).length === 0 || hasBlocking ? 'AWAITING_DECISIONS' : 'READY_FOR_REVIEW';
+
+    return {
+      lines: computed,
+      unresolved,
+      totals,
+      currency: detectedCurrency,
+      dependencyVersions,
+      reviewStatus,
+    };
+  }
+
+  /* ------------------- Create Quote Review ------------------------------- */
+
+  async createReview(
+    ws: string,
+    userId: string,
+    effectiveAudience: Projection,
+    input: z.infer<typeof createQuoteReviewSchema>,
+    canViewAll = false,
+  ) {
+    if (input.threadId) {
+      await assertConversationThreadAccess(this.database, ws, input.threadId, { userId, canViewAll }, 'write');
+    }
+    if (input.rfqJobId) {
+      const rfqOwner = await this.database.withTenant(ws, (tx) =>
+        one<{ created_by: string | null }>(
+          tx,
+          sql`SELECT created_by FROM rfq_jobs WHERE workspace_id = ${ws} AND id = ${input.rfqJobId}`,
+        ),
+      );
+      if (!rfqOwner) throw apiError(HttpStatus.NOT_FOUND, 'rfq_job_not_found', 'RFQ job not found.');
+      if (rfqOwner.created_by !== userId) {
+        if (canViewAll) {
+          throw apiError(
+            HttpStatus.FORBIDDEN,
+            'rfq_read_only',
+            'You have read-only visibility into teammate RFQ jobs.',
+          );
+        }
+        throw apiError(HttpStatus.NOT_FOUND, 'rfq_job_not_found', 'RFQ job not found.');
+      }
+    }
+    const taxSettings = await this.pricing.getTaxSettings(ws);
+    const seedLines: Array<{
+      ordinal: number;
+      requirementText: string;
+      rfqLineId: string | null;
+      entityId: string | null;
+      itemCode: string | null;
+      itemTitle: string | null;
+      itemKind: string;
+      requestedQuantity: string | null;
+      quotedQuantity: string | null;
+      unit: string | null;
+      billingBasis: string | null;
+      location: string;
+      siteName: string | null;
+      shortfallResolution: string | null;
+      discountPct: number;
+      excluded: boolean;
+      excludedAcknowledged: boolean;
+      overrideReason: string | null;
+    }> = [];
+
+    if (input.rfqJobId) {
+      const rfqLines = await this.database.withTenant(ws, (tx) =>
+        q<{
+          line_id: string;
+          line_ordinal: number;
+          raw_text: string;
+          extracted_code: string | null;
+          extracted_description: string;
+          quantity: string | null;
+          unit: string | null;
+          candidate_entity_id: string | null;
+          candidate_code: string | null;
+          candidate_title: string | null;
+          entity_kind: string | null;
+          commercial_summary: Record<string, unknown> | null;
+        }>(
+          tx,
+          sql`WITH latest AS (
+                SELECT DISTINCT ON (rfq_line_id) *
+                FROM rfq_line_results
+                WHERE workspace_id = ${ws} AND rfq_job_id = ${input.rfqJobId}
+                ORDER BY rfq_line_id, revision DESC
+              )
+              SELECT l.id AS line_id, l.line_ordinal, l.raw_text, l.extracted_code, l.extracted_description,
+                     l.quantity, l.unit, r.candidate_entity_id, r.candidate_code, r.candidate_title,
+                     e.entity_kind, r.commercial_summary
+              FROM rfq_lines l
+              LEFT JOIN latest r ON r.rfq_line_id = l.id
+              LEFT JOIN knowledge_entities e ON e.workspace_id = l.workspace_id AND e.id = r.candidate_entity_id
+              WHERE l.workspace_id = ${ws} AND l.rfq_job_id = ${input.rfqJobId}
+              ORDER BY l.line_ordinal ASC`,
+        ),
+      );
+      for (const r of rfqLines) {
+        const excluded = Boolean(r.commercial_summary?.excluded);
+        seedLines.push({
+          ordinal: r.line_ordinal,
+          requirementText: r.extracted_description || r.raw_text,
+          rfqLineId: r.line_id,
+          entityId: r.candidate_entity_id,
+          itemCode: r.candidate_code ?? r.extracted_code,
+          itemTitle: r.candidate_title,
+          itemKind: r.entity_kind ?? 'product_variant',
+          requestedQuantity: r.quantity,
+          quotedQuantity: r.quantity,
+          unit: r.unit,
+          billingBasis: typeof r.commercial_summary?.basis === 'string' ? r.commercial_summary.basis : null,
+          location: 'default',
+          siteName: typeof r.commercial_summary?.siteName === 'string' ? r.commercial_summary.siteName : null,
+          shortfallResolution: null,
+          discountPct: 0,
+          excluded,
+          excludedAcknowledged: excluded,
+          overrideReason: excluded ? 'Excluded during RFQ review' : null,
+        });
+      }
+    }
+
+    if (input.lines?.length) {
+      const startOrd = seedLines.length;
+      input.lines.forEach((l, idx) => {
+        seedLines.push({
+          ordinal: startOrd + idx + 1,
+          requirementText: l.requirementText,
+          rfqLineId: l.rfqLineId ?? null,
+          entityId: l.entityId ?? null,
+          itemCode: l.itemCode ?? null,
+          itemTitle: l.itemTitle ?? null,
+          itemKind: l.itemKind ?? 'product_variant',
+          requestedQuantity: l.requestedQuantity ?? null,
+          quotedQuantity: l.quotedQuantity ?? l.requestedQuantity ?? null,
+          unit: l.unit ?? null,
+          billingBasis: l.billingBasis ?? null,
+          location: l.location ?? 'default',
+          siteName: l.siteName ?? null,
+          shortfallResolution: l.shortfallResolution ?? null,
+          discountPct: l.discountPct ?? 0,
+          excluded: l.excluded ?? false,
+          excludedAcknowledged: l.excludedAcknowledged ?? false,
+          overrideReason: l.overrideReason ?? null,
+        });
+      });
+    }
+
+    const activeLogo = await this.brandAssets.resolveSellerLogo(ws);
+    const activeLogoId = activeLogo.status === 'present' ? activeLogo.metadata.id : null;
+    const activeLogoHash = activeLogo.status === 'present' ? activeLogo.metadata.sha256 : null;
+
+    const evaluatedInitial = await this.evaluateLines(
+      ws,
+      effectiveAudience,
+      input.buyerScope ?? null,
+      input.currency ?? null,
+      seedLines,
+      taxSettings,
+    );
+
+    // Deterministic intelligent template selection (Section 8)
+    const templatePick = selectQuoteTemplate(
+      {
+        includedLines: evaluatedInitial.lines
+          .filter((l) => !l.excluded)
+          .map((l) => ({
+            ordinal: l.ordinal,
+            itemCode: l.itemCode,
+            itemTitle: l.itemTitle || l.requirementText,
+            itemKind: l.itemKind,
+            requirementText: l.requirementText,
+            requestedQuantity: l.requestedQuantity,
+            quotedQuantity: l.quotedQuantity,
+            unit: l.unit,
+            billingBasis: l.billingBasis,
+            unitPrice: l.unitPrice,
+            currency: l.currency,
+            discountPct: l.discountPct,
+            lineGross: null,
+            lineDiscount: null,
+            lineSubtotal: l.lineSubtotal,
+            stockStatus: l.stockStatus,
+            siteName: l.siteName,
+            location: l.location,
+          })),
+        excludedLines: evaluatedInitial.lines
+          .filter((l) => l.excluded)
+          .map((l) => ({ ordinal: l.ordinal, requirementText: l.requirementText, reason: l.gapReason || 'Excluded' })),
+        totals: evaluatedInitial.totals,
+        buyer: {
+          legalName: input.buyerName || 'Buyer',
+          country: input.buyerDetails?.country ?? null,
+        },
+        referenceNumber: input.buyerDetails?.referenceNumber ?? null,
+      },
+      { requestedTemplateId: input.templateId, fromRfq: Boolean(input.rfqJobId) },
+    );
+
+    const evaluated = {
+      ...evaluatedInitial,
+      dependencyVersions: {
+        ...evaluatedInitial.dependencyVersions,
+        templateId: templatePick.selectedId,
+        templateVersion: templatePick.version,
+        logoAssetHash: activeLogoHash,
+      },
+    };
+
+    const reviewId = await this.database.withTenant(
+      ws,
+      async (tx) => {
+        const review = await one<{ id: string }>(
+          tx,
+          sql`INSERT INTO quote_reviews (
+                workspace_id, thread_id, rfq_job_id, buyer_name, buyer_scope, effective_audience,
+                currency, status, revision, tax_settings_snapshot, terms_json,
+                unresolved_decisions, totals_json, dependency_versions,
+                template_id, template_version, template_selection_reason, template_selection_mode,
+                seller_logo_asset_id, seller_logo_skipped, buyer_details_json, locale,
+                created_by, updated_by
+              ) VALUES (
+                ${ws}, ${input.threadId ?? null}, ${input.rfqJobId ?? null}, ${input.buyerName ?? null},
+                ${input.buyerScope ?? null}, ${effectiveAudience}, ${evaluated.currency}, ${evaluated.reviewStatus},
+                1, ${JSON.stringify(taxSettings)}::jsonb, ${JSON.stringify(input.terms ?? {})}::jsonb,
+                ${JSON.stringify(evaluated.unresolved)}::jsonb, ${JSON.stringify(evaluated.totals)}::jsonb,
+                ${JSON.stringify(evaluated.dependencyVersions)}::jsonb,
+                ${templatePick.selectedId}, ${templatePick.version}, ${templatePick.reason}, ${templatePick.mode},
+                ${activeLogoId}, false, ${JSON.stringify(input.buyerDetails ?? {})}::jsonb, ${input.locale ?? 'en-IN'},
+                ${userId}, ${userId}
+              ) RETURNING id`,
+        );
+
+        for (const l of evaluated.lines) {
+          await tx.execute(sql`
+            INSERT INTO quote_review_lines (
+              workspace_id, review_id, ordinal, requirement_text, rfq_line_id, entity_id,
+              item_code, item_title, item_kind, requested_quantity, quoted_quantity, unit,
+              billing_basis, unit_price, currency, discount_pct, line_subtotal,
+              stock_status, stock_observation_id, stock_basis, stock_is_stale, stock_verified_at,
+              location, site_name, shortfall_resolution, unit_conflict_reason,
+              price_evidence_id, source_version_id,
+              excluded, excluded_acknowledged, override_reason, gap_reason, status, metadata_json
+            ) VALUES (
+              ${ws}, ${review!.id}, ${l.ordinal}, ${l.requirementText}, ${l.rfqLineId}, ${l.entityId},
+              ${l.itemCode}, ${l.itemTitle}, ${l.itemKind}, ${l.requestedQuantity}, ${l.quotedQuantity}, ${l.unit},
+              ${l.billingBasis}, ${l.unitPrice}, ${l.currency}, ${l.discountPct}, ${l.lineSubtotal},
+              ${l.stockStatus}, ${l.stockObservationId}, ${l.stockBasis}, ${l.stockIsStale},
+              ${l.stockVerifiedAt ? sql`${l.stockVerifiedAt}::timestamptz` : sql`NULL`},
+              ${l.location}, ${l.siteName}, ${l.shortfallResolution}, ${l.unitConflictReason},
+              ${l.priceEvidenceId}, ${l.sourceVersionId},
+              ${l.excluded}, ${l.excludedAcknowledged}, ${l.overrideReason}, ${l.gapReason}, ${l.status},
+              ${JSON.stringify(l.metadataJson)}::jsonb
+            )`);
+        }
+
+        await audit(tx, {
+          workspaceId: ws,
+          userId,
+          action: 'quote.review.created',
+          targetType: 'quote_review',
+          targetId: review!.id,
+          metadata: {
+            lineCount: evaluated.lines.length,
+            status: evaluated.reviewStatus,
+            rfqJobId: input.rfqJobId ?? null,
+            effectiveAudience,
+          },
+        });
+
+        return review!.id;
+      },
+      { userId },
+    );
+
+    return this.getReview(ws, reviewId, effectiveAudience);
+  }
+
+  /* ------------------- Read Reviews -------------------------------------- */
+
+  async listReviews(ws: string, effectiveAudience: Projection, limit = 30, actor?: ConversationActorScope) {
+    return this.database.withTenant(ws, (tx) =>
+      q<{
+        id: string;
+        thread_id: string | null;
+        rfq_job_id: string | null;
+        buyer_name: string | null;
+        buyer_scope: string | null;
+        effective_audience: string;
+        currency: string | null;
+        status: string;
+        revision: number;
+        totals_json: Record<string, unknown>;
+        unresolved_decisions: unknown[];
+        line_count: number;
+        draft_count: number;
+        created_by: string | null;
+        created_by_name: string | null;
+        created_by_role: string | null;
+        is_own_review: boolean;
+        updated_at: string;
+        created_at: string;
+      }>(
+        tx,
+        sql`SELECT r.id, r.thread_id, r.rfq_job_id, r.buyer_name, r.buyer_scope, r.effective_audience,
+                   r.currency, r.status, r.revision, r.totals_json, r.unresolved_decisions,
+                   r.created_by,
+                   COALESCE(NULLIF(trim(u.display_name), ''), split_part(u.email, '@', 1), 'Team member') AS created_by_name,
+                   COALESCE(m.role, 'member') AS created_by_role,
+                   ${actor ? sql`(r.created_by = ${actor.userId})` : sql`true`} AS is_own_review,
+                   (SELECT count(*)::int FROM quote_review_lines l WHERE l.workspace_id = r.workspace_id AND l.review_id = r.id) AS line_count,
+                   (SELECT count(*)::int FROM quote_draft_versions d WHERE d.workspace_id = r.workspace_id AND d.review_id = r.id) AS draft_count,
+                   r.updated_at, r.created_at
+            FROM quote_reviews r
+            LEFT JOIN users u ON u.id = r.created_by
+            LEFT JOIN memberships m ON m.workspace_id = r.workspace_id AND m.user_id = r.created_by
+            WHERE r.workspace_id = ${ws}
+              ${effectiveAudience === 'buyer' ? sql`AND r.effective_audience = 'buyer'` : sql``}
+              ${actor && !actor.canViewAll ? sql`AND r.created_by = ${actor.userId}` : sql``}
+            ORDER BY r.updated_at DESC
+            LIMIT ${Math.min(100, Math.max(1, limit))}`,
+      ),
+    );
+  }
+
+  async getReview(ws: string, reviewId: string, effectiveAudience: Projection, actor?: ConversationActorScope) {
+    const sellerProfile = await this.resolveSellerProfile(ws);
+    return this.database.withTenant(ws, async (tx) => {
+      const review = await one<{
+        id: string;
+        thread_id: string | null;
+        rfq_job_id: string | null;
+        buyer_name: string | null;
+        buyer_scope: string | null;
+        effective_audience: Projection;
+        currency: string | null;
+        status: QuoteReviewStatus;
+        revision: number;
+        tax_settings_snapshot: Record<string, unknown>;
+        terms_json: Record<string, unknown>;
+        unresolved_decisions: UnresolvedDecisionItem[];
+        totals_json: Record<string, unknown>;
+        dependency_versions: Record<string, unknown>;
+        template_id: QuoteTemplateId;
+        template_version: string;
+        template_selection_reason: string | null;
+        template_selection_mode: 'auto' | 'user_selected';
+        seller_logo_asset_id: string | null;
+        seller_logo_skipped: boolean;
+        buyer_details_json: Record<string, unknown>;
+        locale: string;
+        created_by: string | null;
+        updated_by: string | null;
+        cancelled_at: string | null;
+        created_at: string;
+        updated_at: string;
+      }>(
+        tx,
+        sql`SELECT * FROM quote_reviews WHERE workspace_id = ${ws} AND id = ${reviewId}`,
+      );
+      if (!review) throw apiError(HttpStatus.NOT_FOUND, 'quote_review_not_found', 'Quote review not found.');
+      if (actor && !actor.canViewAll && review.created_by !== actor.userId) {
+        throw apiError(HttpStatus.NOT_FOUND, 'quote_review_not_found', 'Quote review not found.');
+      }
+      if (review.effective_audience === 'internal' && effectiveAudience === 'buyer') {
+        throw apiError(HttpStatus.FORBIDDEN, 'internal_review_denied', 'This internal quote review cannot be accessed in buyer scope.');
+      }
+
+      const lines = await q<{
+        id: string;
+        ordinal: number;
+        requirement_text: string;
+        rfq_line_id: string | null;
+        entity_id: string | null;
+        item_code: string | null;
+        item_title: string | null;
+        item_kind: string;
+        requested_quantity: string | null;
+        quoted_quantity: string | null;
+        unit: string | null;
+        billing_basis: string | null;
+        unit_price: string | null;
+        currency: string | null;
+        discount_pct: string;
+        line_subtotal: string | null;
+        stock_status: string;
+        stock_observation_id: string | null;
+        stock_basis: string | null;
+        stock_is_stale: boolean;
+        stock_verified_at: string | null;
+        location: string;
+        site_name: string | null;
+        shortfall_resolution: string | null;
+        unit_conflict_reason: string | null;
+        price_evidence_id: string | null;
+        source_version_id: string | null;
+        excluded: boolean;
+        excluded_acknowledged: boolean;
+        override_reason: string | null;
+        gap_reason: string | null;
+        status: QuoteLineStatus;
+        metadata_json: Record<string, unknown>;
+      }>(
+        tx,
+        sql`SELECT id, ordinal, requirement_text, rfq_line_id, entity_id, item_code, item_title, item_kind,
+                   requested_quantity::text, quoted_quantity::text, unit, billing_basis, unit_price::text,
+                   currency, discount_pct::text, line_subtotal::text, stock_status, stock_observation_id,
+                   stock_basis, stock_is_stale, stock_verified_at, location, site_name,
+                   shortfall_resolution, unit_conflict_reason,
+                   price_evidence_id, source_version_id, excluded, excluded_acknowledged, override_reason,
+                   gap_reason, status, metadata_json
+            FROM quote_review_lines
+            WHERE workspace_id = ${ws} AND review_id = ${reviewId}
+            ORDER BY ordinal ASC`,
+      );
+
+      const drafts = await q<{
+        id: string;
+        version_number: number;
+        draft_code: string;
+        approval_status: string;
+        snapshot_digest: string;
+        totals_json: Record<string, unknown>;
+        template_id: QuoteTemplateId;
+        template_version: string;
+        pdf_status: string;
+        pdf_page_count: number | null;
+        pdf_size_bytes: number | null;
+        pdf_render_ms: number | null;
+        pdf_error: string | null;
+        created_by: string | null;
+        created_at: string;
+      }>(
+        tx,
+        sql`SELECT id, version_number, draft_code, approval_status, snapshot_digest, totals_json,
+                   template_id, template_version, pdf_status, pdf_page_count, pdf_size_bytes,
+                   pdf_render_ms, pdf_error, created_by, created_at
+            FROM quote_draft_versions
+            WHERE workspace_id = ${ws} AND review_id = ${reviewId}
+            ORDER BY version_number DESC`,
+      );
+
+      return {
+        id: review.id,
+        threadId: review.thread_id,
+        rfqJobId: review.rfq_job_id,
+        buyerName: review.buyer_name,
+        buyerScope: review.buyer_scope,
+        buyerDetails: review.buyer_details_json ?? {},
+        sellerProfile,
+        effectiveAudience: review.effective_audience,
+        currency: review.currency,
+        locale: review.locale ?? 'en-IN',
+        templateId: review.template_id ?? '01-executive-letter',
+        templateVersion: review.template_version ?? '1.0.0',
+        templateSelectionReason: review.template_selection_reason,
+        templateSelectionMode: review.template_selection_mode ?? 'auto',
+        sellerLogoAssetId: review.seller_logo_asset_id,
+        sellerLogoSkipped: Boolean(review.seller_logo_skipped),
+        status: review.status,
+        revision: review.revision,
+        taxSettingsSnapshot: review.tax_settings_snapshot,
+        terms: review.terms_json,
+        unresolvedDecisions: review.unresolved_decisions ?? [],
+        totals: normalizeCanonicalTotals(review.totals_json),
+        dependencyVersions: review.dependency_versions,
+        createdBy: review.created_by,
+        updatedBy: review.updated_by,
+        cancelledAt: review.cancelled_at,
+        createdAt: review.created_at,
+        updatedAt: review.updated_at,
+        lines: lines.map((l) => ({
+          id: l.id,
+          ordinal: l.ordinal,
+          requirementText: l.requirement_text,
+          rfqLineId: l.rfq_line_id,
+          entityId: l.entity_id,
+          itemCode: l.item_code,
+          itemTitle: l.item_title,
+          itemKind: l.item_kind,
+          requestedQuantity: l.requested_quantity,
+          quotedQuantity: l.quoted_quantity,
+          unit: l.unit,
+          billingBasis: l.billing_basis,
+          unitPrice: l.unit_price,
+          currency: l.currency,
+          discountPct: l.discount_pct,
+          lineSubtotal: l.line_subtotal,
+          stockStatus: l.stock_status,
+          stockObservationId: l.stock_observation_id,
+          stockBasis: l.stock_basis,
+          stockIsStale: Boolean(l.stock_is_stale),
+          stockVerifiedAt: l.stock_verified_at,
+          location: l.location ?? 'default',
+          siteName: l.site_name,
+          shortfallResolution: l.shortfall_resolution,
+          unitConflictReason: l.unit_conflict_reason,
+          priceEvidenceId: l.price_evidence_id,
+          sourceVersionId: l.source_version_id,
+          excluded: l.excluded,
+          excludedAcknowledged: l.excluded_acknowledged,
+          overrideReason: l.override_reason,
+          gapReason: l.gap_reason,
+          status: l.status,
+          metadata: l.metadata_json ?? {},
+        })),
+        drafts: drafts.map((d) => ({
+          id: d.id,
+          versionNumber: d.version_number,
+          draftCode: d.draft_code,
+          approvalStatus: d.approval_status,
+          snapshotDigest: d.snapshot_digest,
+          totals: normalizeCanonicalTotals(d.totals_json),
+          templateId: d.template_id ?? '01-executive-letter',
+          templateVersion: d.template_version ?? '1.0.0',
+          pdfStatus: d.pdf_status ?? 'ready',
+          pdfPageCount: d.pdf_page_count,
+          pdfSizeBytes: d.pdf_size_bytes,
+          pdfRenderMs: d.pdf_render_ms,
+          pdfError: d.pdf_error,
+          createdBy: d.created_by,
+          createdAt: d.created_at,
+        })),
+      };
+    });
+  }
+
+  /* ------------------- Collaborative Edit (Increments Revision) ---------- */
+
+  async patchReview(
+    ws: string,
+    userId: string,
+    effectiveAudience: Projection,
+    reviewId: string,
+    input: z.infer<typeof patchQuoteReviewSchema>,
+    canViewAll = false,
+  ) {
+    const existing = await this.getReview(ws, reviewId, effectiveAudience, { userId, canViewAll });
+    if (existing.createdBy && existing.createdBy !== userId) {
+      if (canViewAll) {
+        throw apiError(
+          HttpStatus.FORBIDDEN,
+          'quote_read_only',
+          'You have read-only visibility into teammate quote reviews.',
+        );
+      }
+      throw apiError(HttpStatus.NOT_FOUND, 'quote_review_not_found', 'Quote review not found.');
+    }
+    if (existing.revision !== input.expectedRevision) {
+      throw apiError(
+        HttpStatus.CONFLICT,
+        'review_revision_conflict',
+        `Quote review has changed (current revision ${existing.revision}, expected ${input.expectedRevision}). Refresh before saving.`,
+        { currentRevision: existing.revision },
+      );
+    }
+
+    if (input.cancel) {
+      await this.database.withTenant(
+        ws,
+        async (tx) => {
+          await tx.execute(sql`
+            UPDATE quote_reviews
+            SET status = 'CANCELLED', cancelled_at = now(), revision = revision + 1, updated_by = ${userId}, updated_at = now()
+            WHERE workspace_id = ${ws} AND id = ${reviewId} AND revision = ${input.expectedRevision}`);
+          await audit(tx, { workspaceId: ws, userId, action: 'quote.review.cancelled', targetType: 'quote_review', targetId: reviewId });
+        },
+        { userId },
+      );
+      return this.getReview(ws, reviewId, effectiveAudience);
+    }
+
+    const updateByLineId = new Map((input.lineUpdates ?? []).map((u) => [u.lineId, u]));
+    const mergedRawLines: Array<{
+      id?: string;
+      ordinal: number;
+      requirementText: string;
+      rfqLineId: string | null;
+      entityId: string | null;
+      itemCode: string | null;
+      itemTitle: string | null;
+      itemKind: string;
+      requestedQuantity: string | null;
+      quotedQuantity: string | null;
+      unit: string | null;
+      billingBasis: string | null;
+      location: string;
+      siteName: string | null;
+      shortfallResolution: string | null;
+      discountPct: number;
+      excluded: boolean;
+      excludedAcknowledged: boolean;
+      overrideReason: string | null;
+    }> = existing.lines.map((l) => {
+      const patch = updateByLineId.get(l.id);
+      return {
+        id: l.id,
+        ordinal: l.ordinal,
+        requirementText: l.requirementText,
+        rfqLineId: l.rfqLineId,
+        entityId: patch && patch.entityId !== undefined ? patch.entityId : l.entityId,
+        itemCode: l.itemCode,
+        itemTitle: l.itemTitle,
+        itemKind: l.itemKind,
+        requestedQuantity: l.requestedQuantity,
+        quotedQuantity: patch && patch.quotedQuantity !== undefined ? patch.quotedQuantity : l.quotedQuantity,
+        unit: patch && patch.unit !== undefined ? patch.unit : l.unit,
+        billingBasis: l.billingBasis,
+        location: patch && patch.location !== undefined ? patch.location : l.location,
+        siteName: patch && patch.siteName !== undefined ? patch.siteName : l.siteName,
+        shortfallResolution: patch && patch.shortfallResolution !== undefined ? patch.shortfallResolution : l.shortfallResolution,
+        discountPct: patch && patch.discountPct !== undefined ? patch.discountPct : Number(l.discountPct),
+        excluded: patch && patch.excluded !== undefined ? patch.excluded : l.excluded,
+        excludedAcknowledged:
+          patch && patch.excludedAcknowledged !== undefined ? patch.excludedAcknowledged : l.excludedAcknowledged,
+        overrideReason: patch && patch.overrideReason !== undefined ? patch.overrideReason : l.overrideReason,
+      };
+    });
+
+    if (input.addLines?.length) {
+      let maxOrd = mergedRawLines.reduce((m, l) => Math.max(m, l.ordinal), 0);
+      for (const add of input.addLines) {
+        maxOrd += 1;
+        mergedRawLines.push({
+          id: undefined,
+          ordinal: maxOrd,
+          requirementText: add.requirementText,
+          rfqLineId: add.rfqLineId ?? null,
+          entityId: add.entityId ?? null,
+          itemCode: add.itemCode ?? null,
+          itemTitle: add.itemTitle ?? null,
+          itemKind: add.itemKind ?? 'product_variant',
+          requestedQuantity: add.requestedQuantity ?? null,
+          quotedQuantity: add.quotedQuantity ?? add.requestedQuantity ?? null,
+          unit: add.unit ?? null,
+          billingBasis: add.billingBasis ?? null,
+          location: add.location ?? 'default',
+          siteName: add.siteName ?? null,
+          shortfallResolution: add.shortfallResolution ?? null,
+          discountPct: add.discountPct ?? 0,
+          excluded: add.excluded ?? false,
+          excludedAcknowledged: add.excludedAcknowledged ?? false,
+          overrideReason: add.overrideReason ?? null,
+        });
+      }
+    }
+
+    const taxSettings = await this.pricing.getTaxSettings(ws);
+    const nextBuyerScope = input.buyerScope !== undefined ? input.buyerScope : existing.buyerScope;
+    const nextCurrency = input.currency !== undefined ? input.currency : existing.currency;
+    const nextTemplateId: QuoteTemplateId = input.templateId ?? existing.templateId ?? '01-executive-letter';
+    const nextTplDef = getQuoteTemplate(nextTemplateId);
+    const nextTemplateMode = input.templateId ? 'user_selected' : existing.templateSelectionMode;
+    const nextTemplateReason = input.templateId
+      ? `Selected explicitly by reviewer (${nextTplDef.name}).`
+      : existing.templateSelectionReason;
+    const nextLogoSkipped =
+      input.sellerLogoSkipped !== undefined ? input.sellerLogoSkipped : existing.sellerLogoSkipped;
+    const nextLogoAssetId =
+      input.sellerLogoAssetId !== undefined ? input.sellerLogoAssetId : existing.sellerLogoAssetId;
+    const resolvedLogo = !nextLogoSkipped
+      ? await this.brandAssets.resolveSellerLogo(ws, nextLogoAssetId)
+      : { status: 'absent' as const };
+    const effectiveLogoId = resolvedLogo.status === 'present' ? resolvedLogo.metadata.id : nextLogoAssetId;
+    const effectiveLogoHash = resolvedLogo.status === 'present' ? resolvedLogo.metadata.sha256 : null;
+
+    const evaluated = await this.evaluateLines(
+      ws,
+      existing.effectiveAudience,
+      nextBuyerScope,
+      nextCurrency,
+      mergedRawLines,
+      taxSettings,
+      {
+        templateId: nextTemplateId,
+        templateVersion: nextTplDef.version,
+        logoAssetHash: effectiveLogoHash,
+      },
+    );
+
+    const nextTerms = input.terms ? { ...existing.terms, ...input.terms } : existing.terms;
+    const nextBuyerName = input.buyerName !== undefined ? input.buyerName : existing.buyerName;
+    const nextBuyerDetails = input.buyerDetails
+      ? { ...(existing.buyerDetails as Record<string, unknown>), ...input.buyerDetails }
+      : existing.buyerDetails;
+    const nextLocale = input.locale ?? existing.locale ?? 'en-IN';
+
+    await this.database.withTenant(
+      ws,
+      async (tx) => {
+        const locked = await one<{ revision: number }>(
+          tx,
+          sql`SELECT revision FROM quote_reviews WHERE workspace_id = ${ws} AND id = ${reviewId} FOR UPDATE`,
+        );
+        if (!locked || locked.revision !== input.expectedRevision) {
+          throw apiError(HttpStatus.CONFLICT, 'review_revision_conflict', 'Quote review was updated concurrently. Refresh and retry.');
+        }
+
+        const nextRev = locked.revision + 1;
+        await tx.execute(sql`
+          UPDATE quote_reviews
+          SET buyer_name = ${nextBuyerName},
+              buyer_scope = ${nextBuyerScope},
+              buyer_details_json = ${JSON.stringify(nextBuyerDetails ?? {})}::jsonb,
+              currency = ${evaluated.currency},
+              locale = ${nextLocale},
+              template_id = ${nextTemplateId},
+              template_version = ${nextTplDef.version},
+              template_selection_mode = ${nextTemplateMode},
+              template_selection_reason = ${nextTemplateReason},
+              seller_logo_asset_id = ${effectiveLogoId},
+              seller_logo_skipped = ${nextLogoSkipped},
+              status = ${evaluated.reviewStatus},
+              revision = ${nextRev},
+              tax_settings_snapshot = ${JSON.stringify(taxSettings)}::jsonb,
+              terms_json = ${JSON.stringify(nextTerms)}::jsonb,
+              unresolved_decisions = ${JSON.stringify(evaluated.unresolved)}::jsonb,
+              totals_json = ${JSON.stringify(evaluated.totals)}::jsonb,
+              dependency_versions = ${JSON.stringify(evaluated.dependencyVersions)}::jsonb,
+              updated_by = ${userId},
+              updated_at = now()
+          WHERE workspace_id = ${ws} AND id = ${reviewId}`);
+
+        for (const l of evaluated.lines) {
+          if (l.id) {
+            await tx.execute(sql`
+              UPDATE quote_review_lines
+              SET entity_id = ${l.entityId},
+                  item_code = ${l.itemCode},
+                  item_title = ${l.itemTitle},
+                  item_kind = ${l.itemKind},
+                  quoted_quantity = ${l.quotedQuantity},
+                  unit = ${l.unit},
+                  billing_basis = ${l.billingBasis},
+                  location = ${l.location},
+                  site_name = ${l.siteName},
+                  shortfall_resolution = ${l.shortfallResolution},
+                  unit_conflict_reason = ${l.unitConflictReason},
+                  unit_price = ${l.unitPrice},
+                  currency = ${l.currency},
+                  discount_pct = ${l.discountPct},
+                  line_subtotal = ${l.lineSubtotal},
+                  stock_status = ${l.stockStatus},
+                  stock_observation_id = ${l.stockObservationId},
+                  stock_basis = ${l.stockBasis},
+                  stock_is_stale = ${l.stockIsStale},
+                  stock_verified_at = ${l.stockVerifiedAt ? sql`${l.stockVerifiedAt}::timestamptz` : sql`NULL`},
+                  price_evidence_id = ${l.priceEvidenceId},
+                  excluded = ${l.excluded},
+                  excluded_acknowledged = ${l.excludedAcknowledged},
+                  override_reason = ${l.overrideReason},
+                  gap_reason = ${l.gapReason},
+                  status = ${l.status},
+                  metadata_json = ${JSON.stringify(l.metadataJson)}::jsonb,
+                  updated_at = now()
+              WHERE workspace_id = ${ws} AND review_id = ${reviewId} AND id = ${l.id}`);
+          } else {
+            await tx.execute(sql`
+              INSERT INTO quote_review_lines (
+                workspace_id, review_id, ordinal, requirement_text, rfq_line_id, entity_id,
+                item_code, item_title, item_kind, requested_quantity, quoted_quantity, unit,
+                billing_basis, location, site_name, shortfall_resolution, unit_conflict_reason,
+                unit_price, currency, discount_pct, line_subtotal,
+                stock_status, stock_observation_id, stock_basis, stock_is_stale, stock_verified_at,
+                price_evidence_id,
+                excluded, excluded_acknowledged, override_reason, gap_reason, status, metadata_json
+              ) VALUES (
+                ${ws}, ${reviewId}, ${l.ordinal}, ${l.requirementText}, ${l.rfqLineId}, ${l.entityId},
+                ${l.itemCode}, ${l.itemTitle}, ${l.itemKind}, ${l.requestedQuantity}, ${l.quotedQuantity}, ${l.unit},
+                ${l.billingBasis}, ${l.location}, ${l.siteName}, ${l.shortfallResolution}, ${l.unitConflictReason},
+                ${l.unitPrice}, ${l.currency}, ${l.discountPct}, ${l.lineSubtotal},
+                ${l.stockStatus}, ${l.stockObservationId}, ${l.stockBasis}, ${l.stockIsStale},
+                ${l.stockVerifiedAt ? sql`${l.stockVerifiedAt}::timestamptz` : sql`NULL`},
+                ${l.priceEvidenceId},
+                ${l.excluded}, ${l.excludedAcknowledged}, ${l.overrideReason}, ${l.gapReason}, ${l.status},
+                ${JSON.stringify(l.metadataJson)}::jsonb
+              )`);
+          }
+        }
+
+        await audit(tx, {
+          workspaceId: ws,
+          userId,
+          action: 'quote.review.updated',
+          targetType: 'quote_review',
+          targetId: reviewId,
+          metadata: { revision: nextRev, status: evaluated.reviewStatus },
+        });
+      },
+      { userId },
+    );
+
+    return this.getReview(ws, reviewId, effectiveAudience);
+  }
+
+  /* ------------------- Dependency Drift Check ---------------------------- */
+
+  private diffDependencies(
+    savedDeps: Record<string, unknown>,
+    freshDeps: Record<string, unknown>,
+  ): DependencyChangeDiff[] {
+    const diffs: DependencyChangeDiff[] = [];
+    if (savedDeps.taxRevision !== freshDeps.taxRevision || savedDeps.taxRate !== freshDeps.taxRate) {
+      diffs.push({
+        kind: 'tax',
+        field: 'taxSettings',
+        previous: { revision: savedDeps.taxRevision, rate: savedDeps.taxRate },
+        current: { revision: freshDeps.taxRevision, rate: freshDeps.taxRate },
+        message: 'Workspace tax settings changed since this review was prepared.',
+      });
+    }
+    const savedLines = (savedDeps.lines as Record<string, Record<string, unknown>>) ?? {};
+    const freshLines = (freshDeps.lines as Record<string, Record<string, unknown>>) ?? {};
+    for (const [lineKey, prev] of Object.entries(savedLines)) {
+      const cur = freshLines[lineKey];
+      if (!cur) {
+        diffs.push({
+          kind: 'visibility',
+          lineId: lineKey,
+          itemCode: (prev.code as string) ?? null,
+          field: 'visibility',
+          previous: 'visible',
+          current: 'revoked_or_missing',
+          message: `Offering ${prev.code ?? lineKey} is no longer available in this scope.`,
+        });
+        continue;
+      }
+      if (prev.unitPrice !== cur.unitPrice || prev.currency !== cur.currency || prev.priceEvidenceId !== cur.priceEvidenceId) {
+        diffs.push({
+          kind: 'price',
+          lineId: lineKey,
+          itemCode: (cur.code as string) ?? null,
+          field: 'unitPrice',
+          previous: `${prev.currency ?? ''} ${prev.unitPrice ?? 'none'}`.trim(),
+          current: `${cur.currency ?? ''} ${cur.unitPrice ?? 'none'}`.trim(),
+          message: `Published price or source for ${cur.code ?? lineKey} changed (${prev.unitPrice ?? 'none'} → ${cur.unitPrice ?? 'none'}).`,
+        });
+      }
+      if (
+        prev.stockQuantity !== cur.stockQuantity ||
+        prev.stockStatus !== cur.stockStatus ||
+        prev.stockRevision !== cur.stockRevision ||
+        prev.stockIsStale !== cur.stockIsStale ||
+        prev.location !== cur.location ||
+        prev.unit !== cur.unit
+      ) {
+        diffs.push({
+          kind: 'stock',
+          lineId: lineKey,
+          itemCode: (cur.code as string) ?? null,
+          field: 'stock',
+          previous: { qty: prev.stockQuantity, status: prev.stockStatus, rev: prev.stockRevision, stale: prev.stockIsStale },
+          current: { qty: cur.stockQuantity, status: cur.stockStatus, rev: cur.stockRevision, stale: cur.stockIsStale },
+          message: `Stock verification, freshness, unit, or location for ${cur.code ?? lineKey} changed (${prev.stockStatus} → ${cur.stockStatus}).`,
+        });
+      }
+    }
+    if (savedDeps.templateId && freshDeps.templateId && (savedDeps.templateId !== freshDeps.templateId || savedDeps.templateVersion !== freshDeps.templateVersion)) {
+      diffs.push({
+        kind: 'template',
+        field: 'templateId',
+        previous: savedDeps.templateId,
+        current: freshDeps.templateId,
+        message: 'Selected PDF template changed since confirmation was prepared.',
+      });
+    }
+    if (savedDeps.logoAssetHash !== undefined && freshDeps.logoAssetHash !== undefined && savedDeps.logoAssetHash !== freshDeps.logoAssetHash) {
+      diffs.push({
+        kind: 'branding',
+        field: 'logoAssetHash',
+        previous: savedDeps.logoAssetHash,
+        current: freshDeps.logoAssetHash,
+        message: 'Company logo asset changed since confirmation was prepared.',
+      });
+    }
+    return diffs;
+  }
+
+  /* ------------------- Step 1 of Generation: Prepare Confirmation -------- */
+
+  async prepareConfirmation(
+    ws: string,
+    userId: string,
+    effectiveAudience: Projection,
+    reviewId: string,
+    input: z.infer<typeof prepareConfirmationSchema>,
+    canViewAll = false,
+  ) {
+    const review = await this.getReview(ws, reviewId, effectiveAudience, { userId, canViewAll });
+    if (review.createdBy && review.createdBy !== userId) {
+      if (canViewAll) {
+        throw apiError(
+          HttpStatus.FORBIDDEN,
+          'quote_read_only',
+          'You have read-only visibility into teammate quote reviews.',
+        );
+      }
+      throw apiError(HttpStatus.NOT_FOUND, 'quote_review_not_found', 'Quote review not found.');
+    }
+    if (review.status === 'CANCELLED') {
+      throw apiError(HttpStatus.CONFLICT, 'review_cancelled', 'Cancelled quote reviews cannot generate a draft.');
+    }
+    if (review.revision !== input.expectedRevision) {
+      throw apiError(
+        HttpStatus.CONFLICT,
+        'review_revision_conflict',
+        `Quote review revision changed (current ${review.revision}, expected ${input.expectedRevision}). Refresh before confirming.`,
+        { currentRevision: review.revision },
+      );
+    }
+
+    // Re-evaluate live prices, stock, visibility, tax, template & logo hash right now
+    const taxSettings = await this.pricing.getTaxSettings(ws);
+    const resolvedLogo = !review.sellerLogoSkipped
+      ? await this.brandAssets.resolveSellerLogo(ws, review.sellerLogoAssetId)
+      : { status: 'absent' as const };
+    const logoAssetHash = resolvedLogo.status === 'present' ? resolvedLogo.metadata.sha256 : null;
+    const sellerProfile = await this.resolveSellerProfile(ws);
+
+    const fresh = await this.evaluateLines(
+      ws,
+      review.effectiveAudience,
+      review.buyerScope,
+      review.currency,
+      review.lines.map((l) => ({
+        id: l.id,
+        ordinal: l.ordinal,
+        requirementText: l.requirementText,
+        rfqLineId: l.rfqLineId,
+        entityId: l.entityId,
+        itemCode: l.itemCode,
+        itemTitle: l.itemTitle,
+        itemKind: l.itemKind,
+        requestedQuantity: l.requestedQuantity,
+        quotedQuantity: l.quotedQuantity,
+        unit: l.unit,
+        billingBasis: l.billingBasis,
+        location: l.location,
+        siteName: l.siteName,
+        shortfallResolution: l.shortfallResolution,
+        discountPct: Number(l.discountPct),
+        excluded: l.excluded,
+        excludedAcknowledged: input.acknowledgeUnresolvedExclusions ? true : l.excludedAcknowledged,
+        overrideReason: l.overrideReason,
+      })),
+      taxSettings,
+      {
+        templateId: review.templateId,
+        templateVersion: review.templateVersion,
+        logoAssetHash,
+      },
+    );
+
+    const blocking = fresh.unresolved.filter((u) => u.severity === 'blocking');
+    const includedLines = fresh.lines.filter((l) => !l.excluded);
+    if (!includedLines.length) {
+      throw apiError(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'quote_no_included_lines',
+        'At least one verified line must be included to generate a draft quotation.',
+      );
+    }
+    if (blocking.length > 0) {
+      throw apiError(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'quote_blocking_decisions_remaining',
+        'Resolve or explicitly exclude all blocking items before confirming draft generation.',
+        { blocking },
+      );
+    }
+
+    const excludedLines = fresh.lines.filter((l) => l.excluded);
+    if (excludedLines.some((l) => !l.excludedAcknowledged) && !input.acknowledgeUnresolvedExclusions) {
+      throw apiError(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'quote_exclusions_unacknowledged',
+        'Excluded lines must be explicitly acknowledged before preparing confirmation.',
+        { excludedCount: excludedLines.length },
+      );
+    }
+
+    const diffs = this.diffDependencies(review.dependencyVersions, fresh.dependencyVersions).filter(
+      // Logo uploads/removals performed on the review right before opening confirmation are captured into this fresh confirmation snapshot
+      (d) => d.kind !== 'branding' && d.kind !== 'template',
+    );
+    if (diffs.length > 0) {
+      // Update the review to the latest live data with incremented revision and return 409 so human inspects changes!
+      await this.database.withTenant(
+        ws,
+        async (tx) => {
+          await tx.execute(sql`
+            UPDATE quote_reviews
+            SET revision = revision + 1,
+                status = ${fresh.reviewStatus},
+                tax_settings_snapshot = ${JSON.stringify(taxSettings)}::jsonb,
+                unresolved_decisions = ${JSON.stringify(fresh.unresolved)}::jsonb,
+                totals_json = ${JSON.stringify(fresh.totals)}::jsonb,
+                dependency_versions = ${JSON.stringify(fresh.dependencyVersions)}::jsonb,
+                updated_at = now()
+            WHERE workspace_id = ${ws} AND id = ${reviewId}`);
+          for (const l of fresh.lines) {
+            if (!l.id) continue;
+            await tx.execute(sql`
+              UPDATE quote_review_lines
+              SET unit_price = ${l.unitPrice}, line_subtotal = ${l.lineSubtotal},
+                  stock_status = ${l.stockStatus}, stock_observation_id = ${l.stockObservationId},
+                  price_evidence_id = ${l.priceEvidenceId}, status = ${l.status}, gap_reason = ${l.gapReason},
+                  updated_at = now()
+              WHERE workspace_id = ${ws} AND review_id = ${reviewId} AND id = ${l.id}`);
+          }
+        },
+        { userId },
+      );
+      throw apiError(
+        HttpStatus.CONFLICT,
+        'review_dependencies_changed',
+        'Underlying price, stock, tax, or visibility data changed since your last view. Review the updated totals before confirming.',
+        { changes: diffs, newRevision: review.revision + 1 },
+      );
+    }
+
+    const snapshotPayload = {
+      reviewId,
+      revision: review.revision,
+      effectiveAudience: review.effectiveAudience,
+      buyerName: review.buyerName,
+      buyerScope: review.buyerScope,
+      buyerDetails: review.buyerDetails ?? {},
+      seller: sellerProfile,
+      sellerLogoAssetId: resolvedLogo.status === 'present' ? resolvedLogo.metadata.id : null,
+      logoAssetHash,
+      templateId: review.templateId,
+      templateVersion: review.templateVersion,
+      locale: review.locale ?? 'en-IN',
+      currency: fresh.currency,
+      terms: review.terms,
+      taxSettings: {
+        configured: taxSettings.configured,
+        taxMode: taxSettings.taxMode,
+        defaultRate: taxSettings.defaultRate,
+        taxLabel: taxSettings.taxLabel,
+        taxInclusive: taxSettings.taxInclusive,
+        revision: taxSettings.revision,
+      },
+      includedLines: includedLines.map((l) => ({
+        id: l.id,
+        ordinal: l.ordinal,
+        entityId: l.entityId,
+        itemCode: l.itemCode,
+        itemTitle: l.itemTitle,
+        itemKind: l.itemKind,
+        requirementText: l.requirementText,
+        quotedQuantity: l.quotedQuantity,
+        unit: l.unit,
+        billingBasis: l.billingBasis,
+        location: l.location,
+        siteName: l.siteName,
+        unitPrice: l.unitPrice,
+        currency: l.currency,
+        discountPct: l.discountPct,
+        lineSubtotal: l.lineSubtotal,
+        stockStatus: l.stockStatus,
+        stockObservationId: l.stockObservationId,
+        priceEvidenceId: l.priceEvidenceId,
+      })),
+      excludedLines: excludedLines.map((l) => ({
+        id: l.id,
+        ordinal: l.ordinal,
+        requirementText: l.requirementText,
+        reason: l.gapReason ?? l.overrideReason ?? 'Excluded by reviewer',
+      })),
+      totals: fresh.totals,
+    };
+
+    const snapshotDigest = computeSnapshotDigest(snapshotPayload);
+    const expiresAt = new Date(Date.now() + CHALLENGE_TTL_MS).toISOString();
+
+    const requiresApproval = this.evaluateApprovalRequirement(taxSettings, fresh.totals.grandTotal);
+
+    const challenge = await this.database.withTenant(
+      ws,
+      async (tx) => {
+        const row = await one<{ id: string }>(
+          tx,
+          sql`INSERT INTO quote_confirmation_challenges (
+                workspace_id, review_id, actor_user_id, action, expected_revision,
+                snapshot_digest, dependency_versions, snapshot_payload, expires_at
+              ) VALUES (
+                ${ws}, ${reviewId}, ${userId}, 'generate_draft', ${review.revision},
+                ${snapshotDigest}, ${JSON.stringify(fresh.dependencyVersions)}::jsonb,
+                ${JSON.stringify(snapshotPayload)}::jsonb, ${expiresAt}::timestamptz
+              ) RETURNING id`,
+        );
+
+        await tx.execute(sql`
+          UPDATE quote_reviews
+          SET status = 'AWAITING_EXPLICIT_CONFIRMATION', updated_by = ${userId}, updated_at = now()
+          WHERE workspace_id = ${ws} AND id = ${reviewId}`);
+
+        await audit(tx, {
+          workspaceId: ws,
+          userId,
+          action: 'quote.confirmation.prepared',
+          targetType: 'quote_review',
+          targetId: reviewId,
+          metadata: { challengeId: row!.id, revision: review.revision, snapshotDigest },
+        });
+
+        return row!;
+      },
+      { userId },
+    );
+
+    return {
+      challengeId: challenge.id,
+      reviewId,
+      expectedRevision: review.revision,
+      snapshotDigest,
+      expiresAt,
+      requiresExplicitConfirmation: true,
+      approvalPolicy: requiresApproval,
+      warnings: fresh.unresolved.filter((u) => u.severity === 'warning'),
+      snapshot: snapshotPayload,
+    };
+  }
+
+  private evaluateApprovalRequirement(
+    taxSettings: WorkspaceTaxSettingsView,
+    grandTotalStr: string | null,
+  ): { required: boolean; reason: string } {
+    if (taxSettings.requireManagerApproval) {
+      return { required: true, reason: 'Workspace policy requires manager approval for all quotation drafts.' };
+    }
+    if (taxSettings.approvalThresholdAmount !== null && grandTotalStr !== null) {
+      const total = new Decimal(grandTotalStr);
+      const threshold = new Decimal(taxSettings.approvalThresholdAmount);
+      if (total.gte(threshold)) {
+        return {
+          required: true,
+          reason: `Draft total (${grandTotalStr}) meets or exceeds configured workspace approval threshold (${taxSettings.approvalThresholdAmount}).`,
+        };
+      }
+    }
+    return { required: false, reason: 'Workspace approval threshold not triggered.' };
+  }
+
+  /* ------------------- Step 2: Explicit Human Confirmation → Draft ------- */
+
+  async confirmDraftGeneration(
+    ws: string,
+    userId: string,
+    effectiveAudience: Projection,
+    reviewId: string,
+    input: z.infer<typeof confirmDraftGenerationSchema>,
+    canViewAll = false,
+  ) {
+    if (input.explicitConfirmation !== true) {
+      throw apiError(
+        HttpStatus.BAD_REQUEST,
+        'explicit_confirmation_required',
+        'Draft quotation generation requires explicit human confirmation.',
+      );
+    }
+
+    // Pre-fetch workspace tax, branding, & review lines with IDENTICAL evaluation inputs to prepareConfirmation
+    const reviewForCheck = await this.getReview(ws, reviewId, effectiveAudience, { userId, canViewAll });
+    if (reviewForCheck.createdBy && reviewForCheck.createdBy !== userId) {
+      if (canViewAll) {
+        throw apiError(
+          HttpStatus.FORBIDDEN,
+          'quote_read_only',
+          'You have read-only visibility into teammate quote reviews.',
+        );
+      }
+      throw apiError(HttpStatus.NOT_FOUND, 'quote_review_not_found', 'Quote review not found.');
+    }
+    const liveTaxSettings = await this.pricing.getTaxSettings(ws);
+    const liveLogoRes = !reviewForCheck.sellerLogoSkipped
+      ? await this.brandAssets.resolveSellerLogo(ws, reviewForCheck.sellerLogoAssetId)
+      : { status: 'absent' as const };
+    const liveLogoAssetHash = liveLogoRes.status === 'present' ? liveLogoRes.metadata.sha256 : null;
+    const liveEval = await this.evaluateLines(
+      ws,
+      reviewForCheck.effectiveAudience,
+      reviewForCheck.buyerScope,
+      reviewForCheck.currency,
+      reviewForCheck.lines.map((l) => ({
+        id: l.id,
+        ordinal: l.ordinal,
+        requirementText: l.requirementText,
+        rfqLineId: l.rfqLineId,
+        entityId: l.entityId,
+        itemCode: l.itemCode,
+        itemTitle: l.itemTitle,
+        itemKind: l.itemKind,
+        requestedQuantity: l.requestedQuantity,
+        quotedQuantity: l.quotedQuantity,
+        unit: l.unit,
+        billingBasis: l.billingBasis,
+        location: l.location,
+        siteName: l.siteName,
+        shortfallResolution: l.shortfallResolution,
+        discountPct: Number(l.discountPct),
+        excluded: l.excluded,
+        excludedAcknowledged: true,
+        overrideReason: l.overrideReason,
+      })),
+      liveTaxSettings,
+      {
+        templateId: reviewForCheck.templateId,
+        templateVersion: reviewForCheck.templateVersion,
+        logoAssetHash: liveLogoAssetHash,
+      },
+    );
+
+    return this.database.withTenant(
+      ws,
+      async (tx) => {
+        // 1) Idempotent double-click replay check
+        const existingDraft = await one<{
+          id: string;
+          review_id: string;
+          confirmation_challenge_id: string;
+          version_number: number;
+          draft_code: string;
+          template_id: QuoteTemplateId | null;
+          template_version: string | null;
+          approval_status: string;
+          snapshot_digest: string;
+          snapshot_payload: Record<string, unknown>;
+          totals_json: Record<string, unknown>;
+          pdf_status: 'queued' | 'rendering' | 'ready' | 'failed' | null;
+          pdf_page_count: number | null;
+          pdf_size_bytes: number | null;
+          pdf_render_ms: number | null;
+          pdf_error: string | null;
+          created_at: string;
+        }>(
+          tx,
+          sql`SELECT id, review_id, confirmation_challenge_id, version_number, draft_code,
+                     template_id, template_version, approval_status, snapshot_digest,
+                     snapshot_payload, totals_json, pdf_status, pdf_page_count,
+                     pdf_size_bytes, pdf_render_ms, pdf_error, created_at
+              FROM quote_draft_versions
+              WHERE workspace_id = ${ws} AND idempotency_key = ${input.idempotencyKey}`,
+        );
+        if (existingDraft) {
+          if (
+            existingDraft.review_id === reviewId &&
+            existingDraft.confirmation_challenge_id === input.challengeId
+          ) {
+            return {
+              idempotentReplay: true,
+              draft: {
+                id: existingDraft.id,
+                reviewId: existingDraft.review_id,
+                versionNumber: existingDraft.version_number,
+                draftCode: existingDraft.draft_code,
+                templateId: existingDraft.template_id ?? '01-executive-letter',
+                templateVersion: existingDraft.template_version ?? '1.0.0',
+                approvalStatus: existingDraft.approval_status,
+                snapshotDigest: existingDraft.snapshot_digest,
+                snapshot: existingDraft.snapshot_payload,
+                totals: normalizeCanonicalTotals(existingDraft.totals_json),
+                pdfStatus: existingDraft.pdf_status ?? 'ready',
+                pdfPageCount: existingDraft.pdf_page_count,
+                pdfSizeBytes: existingDraft.pdf_size_bytes,
+                pdfRenderMs: existingDraft.pdf_render_ms,
+                pdfError: existingDraft.pdf_error,
+                createdAt: existingDraft.created_at,
+              },
+            };
+          }
+          throw apiError(
+            HttpStatus.CONFLICT,
+            'idempotency_conflict',
+            'Idempotency key was already used for a different draft confirmation.',
+          );
+        }
+
+        // 2) Lock challenge + review rows
+        const challenge = await one<{
+          id: string;
+          review_id: string;
+          actor_user_id: string;
+          expected_revision: number;
+          snapshot_digest: string;
+          dependency_versions: Record<string, unknown>;
+          snapshot_payload: Record<string, unknown>;
+          expires_at: string;
+          consumed_at: string | null;
+        }>(
+          tx,
+          sql`SELECT id, review_id, actor_user_id, expected_revision, snapshot_digest,
+                     dependency_versions, snapshot_payload, expires_at, consumed_at
+              FROM quote_confirmation_challenges
+              WHERE workspace_id = ${ws} AND id = ${input.challengeId}
+              FOR UPDATE`,
+        );
+
+        if (!challenge || challenge.review_id !== reviewId) {
+          throw apiError(HttpStatus.NOT_FOUND, 'confirmation_challenge_not_found', 'Confirmation challenge not found for this review.');
+        }
+        if (challenge.actor_user_id !== userId) {
+          throw apiError(
+            HttpStatus.FORBIDDEN,
+            'confirmation_actor_mismatch',
+            'A confirmation challenge can only be confirmed by the user who prepared it.',
+          );
+        }
+        if (challenge.consumed_at !== null) {
+          throw apiError(
+            HttpStatus.CONFLICT,
+            'challenge_already_consumed',
+            'This confirmation challenge has already been used. Prepare a fresh confirmation to generate another draft version.',
+          );
+        }
+        if (new Date(challenge.expires_at).getTime() <= Date.now()) {
+          throw apiError(
+            HttpStatus.GONE,
+            'challenge_expired',
+            'This confirmation challenge has expired. Review the latest totals and confirm again.',
+          );
+        }
+
+        const review = await one<{
+          id: string;
+          revision: number;
+          status: QuoteReviewStatus;
+          effective_audience: Projection;
+          buyer_name: string | null;
+          currency: string | null;
+        }>(
+          tx,
+          sql`SELECT id, revision, status, effective_audience, buyer_name, currency
+              FROM quote_reviews
+              WHERE workspace_id = ${ws} AND id = ${reviewId}
+              FOR UPDATE`,
+        );
+        if (!review || review.status === 'CANCELLED') {
+          throw apiError(HttpStatus.CONFLICT, 'review_unavailable', 'Quote review is no longer active.');
+        }
+        if (review.revision !== challenge.expected_revision || review.revision !== input.expectedRevision) {
+          throw apiError(
+            HttpStatus.CONFLICT,
+            'review_revision_conflict',
+            'Quote review was modified after confirmation was prepared. Review the updated version and confirm again.',
+            { currentRevision: review.revision, expectedRevision: input.expectedRevision },
+          );
+        }
+        if (challenge.snapshot_digest !== input.snapshotDigest) {
+          throw apiError(
+            HttpStatus.CONFLICT,
+            'snapshot_digest_mismatch',
+            'Confirmed snapshot digest does not match the prepared review.',
+          );
+        }
+
+        // 3) Revalidate live dependencies (price/stock/tax/visibility) at confirmation time!
+        const diffs = this.diffDependencies(challenge.dependency_versions, liveEval.dependencyVersions);
+        if (diffs.length > 0) {
+          throw apiError(
+            HttpStatus.CONFLICT,
+            'review_dependencies_changed',
+            'Underlying price, stock, tax, or visibility changed after you opened confirmation. Refresh and confirm the updated snapshot.',
+            { changes: diffs },
+          );
+        }
+
+        // 4) Compute version number, draft code, approval policy
+        const verRow = await one<{ max_ver: number }>(
+          tx,
+          sql`SELECT COALESCE(max(version_number), 0)::int AS max_ver
+              FROM quote_draft_versions
+              WHERE workspace_id = ${ws} AND review_id = ${reviewId}`,
+        );
+        const versionNumber = (verRow?.max_ver ?? 0) + 1;
+        const draftCode = `QT-${reviewId.slice(0, 6).toUpperCase()}-V${versionNumber}`;
+
+        const snapshot = challenge.snapshot_payload as {
+          totals?: { grandTotal?: string | null };
+          templateId?: QuoteTemplateId;
+          templateVersion?: string;
+          logoAssetHash?: string | null;
+          locale?: string;
+          includedLines?: Array<{ priceEvidenceId?: string | null; stockObservationId?: string | null }>;
+        };
+        const approvalPolicy = this.evaluateApprovalRequirement(
+          liveTaxSettings,
+          snapshot.totals?.grandTotal ?? null,
+        );
+        const approvalStatus = approvalPolicy.required ? 'pending_approval' : 'not_required';
+        const evidenceRefs = (snapshot.includedLines ?? []).flatMap((l) => [
+          ...(l.priceEvidenceId ? [{ evidenceId: l.priceEvidenceId, kind: 'price' }] : []),
+          ...(l.stockObservationId ? [{ observationId: l.stockObservationId, kind: 'stock' }] : []),
+        ]);
+
+        const tplId: QuoteTemplateId = snapshot.templateId ?? '01-executive-letter';
+        const tplVer = snapshot.templateVersion ?? '1.0.0';
+        const logoHash = snapshot.logoAssetHash ?? null;
+        const locale = snapshot.locale ?? 'en-IN';
+        const pdfCacheKey = createHash('sha256')
+          .update(
+            JSON.stringify([
+              ws,
+              reviewId,
+              versionNumber,
+              review.effective_audience,
+              challenge.snapshot_digest,
+              tplId,
+              tplVer,
+              logoHash,
+              locale,
+            ]),
+          )
+          .digest('hex');
+
+        const draft = await one<{ id: string; created_at: string }>(
+          tx,
+          sql`INSERT INTO quote_draft_versions (
+                workspace_id, review_id, version_number, draft_code, confirmation_challenge_id,
+                idempotency_key, effective_audience, buyer_name, currency, snapshot_digest,
+                snapshot_payload, totals_json, source_versions, evidence_refs, created_by, approval_status,
+                template_id, template_version, logo_asset_hash, locale, pdf_status, pdf_cache_key
+              ) VALUES (
+                ${ws}, ${reviewId}, ${versionNumber}, ${draftCode}, ${challenge.id},
+                ${input.idempotencyKey}, ${review.effective_audience}, ${review.buyer_name},
+                ${review.currency}, ${challenge.snapshot_digest},
+                ${JSON.stringify(challenge.snapshot_payload)}::jsonb,
+                ${JSON.stringify(snapshot.totals ?? {})}::jsonb,
+                '[]'::jsonb, ${JSON.stringify(evidenceRefs)}::jsonb, ${userId}, ${approvalStatus},
+                ${tplId}, ${tplVer}, ${logoHash}, ${locale}, 'queued', ${pdfCacheKey}
+              ) RETURNING id, created_at`,
+        );
+
+        await tx.execute(sql`
+          UPDATE quote_confirmation_challenges
+          SET consumed_at = now(), idempotency_key = ${input.idempotencyKey}, draft_version_id = ${draft!.id}
+          WHERE workspace_id = ${ws} AND id = ${challenge.id}`);
+
+        await tx.execute(sql`
+          UPDATE quote_reviews
+          SET status = 'DRAFT_CREATED', updated_by = ${userId}, updated_at = now()
+          WHERE workspace_id = ${ws} AND id = ${reviewId}`);
+
+        let approvalId: string | null = null;
+        if (approvalPolicy.required) {
+          const ap = await one<{ id: string }>(
+            tx,
+            sql`INSERT INTO quote_approvals (
+                  workspace_id, draft_version_id, requested_by, status, policy_reason
+                ) VALUES (
+                  ${ws}, ${draft!.id}, ${userId}, 'pending', ${approvalPolicy.reason}
+                ) RETURNING id`,
+          );
+          approvalId = ap?.id ?? null;
+        }
+
+        await audit(tx, {
+          workspaceId: ws,
+          userId,
+          action: 'quote.draft.created',
+          targetType: 'quote_draft_version',
+          targetId: draft!.id,
+          metadata: {
+            reviewId,
+            draftCode,
+            versionNumber,
+            templateId: tplId,
+            challengeId: challenge.id,
+            snapshotDigest: challenge.snapshot_digest,
+            approvalStatus,
+            approvalId,
+          },
+        });
+
+        return {
+          idempotentReplay: false,
+          draft: {
+            id: draft!.id,
+            reviewId,
+            versionNumber,
+            draftCode,
+            templateId: tplId,
+            templateVersion: tplVer,
+            approvalStatus,
+            approvalId,
+            approvalPolicyReason: approvalPolicy.reason,
+            snapshotDigest: challenge.snapshot_digest,
+            snapshot: challenge.snapshot_payload,
+            totals: normalizeCanonicalTotals(snapshot.totals as Record<string, unknown> | undefined),
+            pdfStatus: 'queued' as 'queued' | 'rendering' | 'ready' | 'failed',
+            pdfPageCount: null as number | null,
+            pdfSizeBytes: null as number | null,
+            pdfRenderMs: null as number | null,
+            pdfError: null as string | null,
+            createdAt: draft!.created_at,
+          },
+        };
+      },
+      { userId },
+    ).then(async (committed) => {
+      // Automatically render & cache the immutable PDF immediately after draft commit (Section 1 & 7).
+      // If rendering fails, the committed draft is RETAINED intact with pdfStatus='failed' for retry!
+      if (!committed.idempotentReplay) {
+        const rendered = await this.renderDraftPdfArtifact(ws, userId, committed.draft.id, effectiveAudience);
+        committed.draft.pdfStatus = rendered.pdfStatus;
+        committed.draft.pdfPageCount = rendered.pageCount;
+        committed.draft.pdfSizeBytes = rendered.sizeBytes;
+        committed.draft.pdfRenderMs = rendered.renderMs;
+        committed.draft.pdfError = rendered.error;
+
+        // Advance active chat workflow action from review_quote -> download_draft_pdf so chatbox shows Download PDF immediately and across reloads
+        await this.database.withTenant(
+          ws,
+          async (tx) => {
+            await tx.execute(sql`
+              UPDATE conversation_workflow_actions
+              SET state = 'committed',
+                  receipt_json = ${JSON.stringify({
+                    summary: `Confirmed and generated Quotation PDF ${committed.draft.draftCode} (v${committed.draft.versionNumber}).`,
+                    draftId: committed.draft.id,
+                    draftCode: committed.draft.draftCode,
+                  })}::jsonb,
+                  settled_by = ${userId},
+                  settled_at = now(),
+                  updated_at = now()
+              WHERE workspace_id = ${ws}
+                AND review_id = ${reviewId}
+                AND action_kind = 'review_quote'
+                AND state = 'proposed'`);
+          },
+          { userId },
+        );
+      }
+      return committed;
+    });
+  }
+
+  /* ------------------- List Drafts & DRAFT-Watermarked PDF Export -------- */
+
+  async listDrafts(ws: string, effectiveAudience: Projection, limit = 30, actor?: ConversationActorScope) {
+    return this.database.withTenant(ws, (tx) =>
+      q<{
+        id: string;
+        review_id: string;
+        version_number: number;
+        draft_code: string;
+        effective_audience: string;
+        buyer_name: string | null;
+        currency: string | null;
+        approval_status: string;
+        snapshot_digest: string;
+        totals_json: Record<string, unknown>;
+        created_by: string | null;
+        created_by_name: string | null;
+        created_by_role: string | null;
+        is_own_draft: boolean;
+        created_at: string;
+      }>(
+        tx,
+        sql`SELECT d.id, d.review_id, d.version_number, d.draft_code, d.effective_audience, d.buyer_name,
+                   d.currency, d.approval_status, d.snapshot_digest, d.totals_json, d.created_by,
+                   COALESCE(NULLIF(trim(u.display_name), ''), split_part(u.email, '@', 1), 'Team member') AS created_by_name,
+                   COALESCE(m.role, 'member') AS created_by_role,
+                   ${actor ? sql`(d.created_by = ${actor.userId})` : sql`true`} AS is_own_draft,
+                   d.created_at
+            FROM quote_draft_versions d
+            LEFT JOIN users u ON u.id = d.created_by
+            LEFT JOIN memberships m ON m.workspace_id = d.workspace_id AND m.user_id = d.created_by
+            WHERE d.workspace_id = ${ws}
+              ${effectiveAudience === 'buyer' ? sql`AND d.effective_audience = 'buyer'` : sql``}
+              ${actor && !actor.canViewAll ? sql`AND d.created_by = ${actor.userId}` : sql``}
+            ORDER BY d.created_at DESC
+            LIMIT ${Math.min(100, Math.max(1, limit))}`,
+      ),
+    );
+  }
+
+  /**
+   * Enriched, strictly separated Quotation & Review File Manager with precision search:
+   *  - Draft Quotations stay strictly separate from RFQs, while supporting cross-search
+   *    via linked `rfq_job_id` / RFQ filename ONLY when a quotation was actually generated.
+   *  - If a query matches uploaded RFQ(s) that have NO quotation generated yet, surfaces
+   *    them honestly in `unmatchedRfqHints` without polluting quotation results.
+   */
+  async listLibrary(
+    ws: string,
+    effectiveAudience: Projection,
+    input: {
+      q?: string;
+      threadId?: string;
+      rfqJobId?: string;
+      approvalStatus?: string;
+      linkedToRfq?: 'all' | 'rfq_only' | 'direct_only';
+      dateFrom?: string;
+      dateTo?: string;
+      limit?: number;
+    },
+    actor?: ConversationActorScope,
+  ) {
+    const parsedQuery = parseCommercialSearchQuery(input.q ?? '');
+    const fetchLimit = parsedQuery.hasCriteria ? 200 : Math.min(150, Math.max(1, input.limit ?? 80));
+
+    return this.database.withTenant(ws, async (tx) => {
+      const [draftRows, reviewRows] = await Promise.all([
+        q<{
+          id: string;
+          review_id: string;
+          thread_id: string | null;
+          thread_title: string | null;
+          rfq_job_id: string | null;
+          version_number: number;
+          draft_code: string;
+          effective_audience: string;
+          buyer_name: string | null;
+          buyer_details_json: Record<string, unknown>;
+          currency: string | null;
+          approval_status: string;
+          snapshot_digest: string;
+          snapshot_payload: Record<string, unknown>;
+          totals_json: Record<string, unknown>;
+          template_id: string;
+          pdf_status: string;
+          pdf_page_count: number | null;
+          pdf_size_bytes: number | null;
+          created_by: string | null;
+          created_by_name: string | null;
+          created_by_role: string | null;
+          is_own_draft: boolean;
+          created_at: string;
+        }>(
+          tx,
+          sql`SELECT d.id, d.review_id, qr.thread_id, th.title AS thread_title, qr.rfq_job_id,
+                     d.version_number, d.draft_code, d.effective_audience, d.buyer_name,
+                     qr.buyer_details_json, d.currency, d.approval_status, d.snapshot_digest,
+                     d.snapshot_payload, d.totals_json, d.template_id, d.pdf_status,
+                     d.pdf_page_count, d.pdf_size_bytes, d.created_by,
+                     COALESCE(NULLIF(trim(u.display_name), ''), split_part(u.email, '@', 1), 'Team member') AS created_by_name,
+                     COALESCE(m.role, 'member') AS created_by_role,
+                     ${actor ? sql`(d.created_by = ${actor.userId})` : sql`true`} AS is_own_draft,
+                     d.created_at
+              FROM quote_draft_versions d
+              JOIN quote_reviews qr ON qr.workspace_id = d.workspace_id AND qr.id = d.review_id
+              LEFT JOIN conversation_threads th ON th.workspace_id = qr.workspace_id AND th.id = qr.thread_id
+              LEFT JOIN users u ON u.id = d.created_by
+              LEFT JOIN memberships m ON m.workspace_id = d.workspace_id AND m.user_id = d.created_by
+              WHERE d.workspace_id = ${ws}
+                ${effectiveAudience === 'buyer' ? sql`AND d.effective_audience = 'buyer'` : sql``}
+                ${actor && !actor.canViewAll ? sql`AND d.created_by = ${actor.userId}` : sql``}
+                ${input.threadId ? sql`AND qr.thread_id = ${input.threadId}` : sql``}
+                ${input.rfqJobId ? sql`AND qr.rfq_job_id = ${input.rfqJobId}` : sql``}
+                ${input.approvalStatus && input.approvalStatus !== 'all' ? sql`AND d.approval_status = ${input.approvalStatus}` : sql``}
+                ${input.dateFrom ? sql`AND d.created_at >= ${input.dateFrom}::timestamptz` : sql``}
+                ${input.dateTo ? sql`AND d.created_at <= (${input.dateTo}::date + interval '1 day')` : sql``}
+              ORDER BY d.created_at DESC
+              LIMIT ${fetchLimit}`,
+        ),
+        q<{
+          id: string;
+          thread_id: string | null;
+          thread_title: string | null;
+          rfq_job_id: string | null;
+          buyer_name: string | null;
+          buyer_scope: string | null;
+          buyer_details_json: Record<string, unknown>;
+          terms_json: Record<string, unknown>;
+          effective_audience: string;
+          currency: string | null;
+          status: string;
+          revision: number;
+          template_id: string;
+          totals_json: Record<string, unknown>;
+          unresolved_decisions: unknown[];
+          line_count: number;
+          draft_count: number;
+          created_by: string | null;
+          created_by_name: string | null;
+          created_by_role: string | null;
+          is_own_review: boolean;
+          updated_at: string;
+          created_at: string;
+        }>(
+          tx,
+          sql`SELECT r.id, r.thread_id, th.title AS thread_title, r.rfq_job_id,
+                     r.buyer_name, r.buyer_scope, r.buyer_details_json, r.terms_json,
+                     r.effective_audience, r.currency, r.status, r.revision, r.template_id,
+                     r.totals_json, r.unresolved_decisions, r.created_by,
+                     COALESCE(NULLIF(trim(u.display_name), ''), split_part(u.email, '@', 1), 'Team member') AS created_by_name,
+                     COALESCE(m.role, 'member') AS created_by_role,
+                     ${actor ? sql`(r.created_by = ${actor.userId})` : sql`true`} AS is_own_review,
+                     (SELECT count(*)::int FROM quote_review_lines l WHERE l.workspace_id = r.workspace_id AND l.review_id = r.id) AS line_count,
+                     (SELECT count(*)::int FROM quote_draft_versions d WHERE d.workspace_id = r.workspace_id AND d.review_id = r.id) AS draft_count,
+                     r.updated_at, r.created_at
+              FROM quote_reviews r
+              LEFT JOIN conversation_threads th ON th.workspace_id = r.workspace_id AND th.id = r.thread_id
+              LEFT JOIN users u ON u.id = r.created_by
+              LEFT JOIN memberships m ON m.workspace_id = r.workspace_id AND m.user_id = r.created_by
+              WHERE r.workspace_id = ${ws}
+                ${effectiveAudience === 'buyer' ? sql`AND r.effective_audience = 'buyer'` : sql``}
+                ${actor && !actor.canViewAll ? sql`AND r.created_by = ${actor.userId}` : sql``}
+                ${input.threadId ? sql`AND r.thread_id = ${input.threadId}` : sql``}
+                ${input.rfqJobId ? sql`AND r.rfq_job_id = ${input.rfqJobId}` : sql``}
+                ${input.dateFrom ? sql`AND r.created_at >= ${input.dateFrom}::timestamptz` : sql``}
+                ${input.dateTo ? sql`AND r.created_at <= (${input.dateTo}::date + interval '1 day')` : sql``}
+              ORDER BY r.updated_at DESC
+              LIMIT ${fetchLimit}`,
+        ),
+      ]);
+
+      const rfqIds = [
+        ...new Set([
+          ...draftRows.map((d) => d.rfq_job_id).filter((v): v is string => Boolean(v)),
+          ...reviewRows.map((r) => r.rfq_job_id).filter((v): v is string => Boolean(v)),
+        ]),
+      ];
+
+      const reviewIdsForLines = reviewRows.map((r) => r.id);
+
+      const [linkedRfqRows, linkedRfqAtts, reviewLineSnippets] = await Promise.all([
+        rfqIds.length > 0
+          ? q<{ id: string; summary_text: string | null; manifest: Record<string, unknown>; status: string; created_at: string }>(
+              tx,
+              sql`SELECT id, summary_text, manifest, status, created_at
+                  FROM rfq_jobs
+                  WHERE workspace_id = ${ws} AND id = ANY(${uuidArray(rfqIds)})`,
+            )
+          : Promise.resolve([]),
+        rfqIds.length > 0
+          ? q<{ rfq_job_id: string; file_name: string; format: string }>(
+              tx,
+              sql`SELECT rfq_job_id, file_name, format
+                  FROM rfq_job_attachments
+                  WHERE workspace_id = ${ws} AND rfq_job_id = ANY(${uuidArray(rfqIds)})
+                  ORDER BY ordinal ASC`,
+            )
+          : Promise.resolve([]),
+        reviewIdsForLines.length > 0
+          ? q<{ review_id: string; item_code: string | null; item_title: string | null; requirement_text: string }>(
+              tx,
+              sql`SELECT review_id, item_code, item_title, requirement_text
+                  FROM (
+                    SELECT review_id, item_code, item_title, requirement_text,
+                           row_number() OVER (PARTITION BY review_id ORDER BY ordinal ASC) AS rn
+                    FROM quote_review_lines
+                    WHERE workspace_id = ${ws} AND review_id = ANY(${uuidArray(reviewIdsForLines)})
+                  ) t
+                  WHERE t.rn <= 25`,
+            )
+          : Promise.resolve([]),
+      ]);
+
+      const rfqById = new Map(linkedRfqRows.map((r) => [r.id, r]));
+      const rfqFileNamesByJob = new Map<string, string[]>();
+      for (const a of linkedRfqAtts) {
+        rfqFileNamesByJob.set(a.rfq_job_id, [...(rfqFileNamesByJob.get(a.rfq_job_id) ?? []), a.file_name]);
+      }
+
+      const linesByReview = new Map<string, typeof reviewLineSnippets>();
+      for (const l of reviewLineSnippets) {
+        linesByReview.set(l.review_id, [...(linesByReview.get(l.review_id) ?? []), l]);
+      }
+
+      const drafts = draftRows
+        .filter((d) => {
+          if (input.linkedToRfq === 'rfq_only') return Boolean(d.rfq_job_id);
+          if (input.linkedToRfq === 'direct_only') return !d.rfq_job_id;
+          return true;
+        })
+        .map((d) => {
+          const snap = (d.snapshot_payload ?? {}) as {
+            buyer?: Record<string, unknown>;
+            includedLines?: Array<Record<string, unknown>>;
+            terms?: Record<string, unknown>;
+            validUntil?: string | null;
+          };
+          const snapBuyer = snap.buyer ?? {};
+          const bd = d.buyer_details_json ?? {};
+          const buyerName =
+            (typeof snapBuyer.legalName === 'string' && snapBuyer.legalName.trim()) ||
+            d.buyer_name ||
+            null;
+          const contactName =
+            (typeof snapBuyer.contactName === 'string' && snapBuyer.contactName.trim()) ||
+            (typeof bd.contactName === 'string' && bd.contactName.trim()) ||
+            null;
+          const buyerEmail =
+            (typeof snapBuyer.email === 'string' && snapBuyer.email.trim()) ||
+            (typeof bd.email === 'string' && bd.email.trim()) ||
+            null;
+          const buyerPhone =
+            (typeof snapBuyer.phone === 'string' && snapBuyer.phone.trim()) ||
+            (typeof bd.phone === 'string' && bd.phone.trim()) ||
+            null;
+          const buyerTaxId =
+            (typeof snapBuyer.taxId === 'string' && snapBuyer.taxId.trim()) ||
+            (typeof bd.taxId === 'string' && bd.taxId.trim()) ||
+            null;
+          const buyerLocation = [
+            typeof snapBuyer.address === 'string' ? snapBuyer.address : bd.address,
+            typeof snapBuyer.cityStateZip === 'string' ? snapBuyer.cityStateZip : bd.cityStateZip,
+            typeof snapBuyer.country === 'string' ? snapBuyer.country : bd.country,
+          ]
+            .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+            .join(', ');
+          const referenceNumber = typeof bd.referenceNumber === 'string' ? bd.referenceNumber.trim() : null;
+          const projectTitle = typeof bd.projectTitle === 'string' ? bd.projectTitle.trim() : null;
+          const validUntil = typeof snap.validUntil === 'string' ? snap.validUntil : null;
+
+          const snapLines = Array.isArray(snap.includedLines) ? snap.includedLines : [];
+          const itemCodes = snapLines
+            .map((l) => (typeof l.itemCode === 'string' ? l.itemCode : null))
+            .filter((v): v is string => Boolean(v));
+          const itemTitles = snapLines
+            .map((l) =>
+              typeof l.itemTitle === 'string' && l.itemTitle.trim()
+                ? l.itemTitle.trim()
+                : typeof l.requirementText === 'string'
+                  ? l.requirementText.trim()
+                  : null,
+            )
+            .filter((v): v is string => Boolean(v));
+
+          const rfqFiles = d.rfq_job_id ? (rfqFileNamesByJob.get(d.rfq_job_id) ?? []) : [];
+          const rfqRow = d.rfq_job_id ? rfqById.get(d.rfq_job_id) : undefined;
+          const rfqIntel = rfqRow
+            ? coerceRfqDocumentIntelligence(rfqRow.manifest, { fileNames: rfqFiles, summaryText: rfqRow.summary_text })
+            : null;
+
+          const summaryParts: string[] = [];
+          if (buyerName) summaryParts.push(`For ${buyerName}`);
+          if (projectTitle) summaryParts.push(projectTitle);
+          if (buyerTaxId) summaryParts.push(`Tax ID: ${buyerTaxId.toUpperCase()}`);
+          if (snapLines.length > 0) {
+            summaryParts.push(`${snapLines.length} item(s): ${itemTitles.slice(0, 3).join(', ')}`);
+          }
+          if (rfqFiles.length > 0) summaryParts.push(`From RFQ: ${rfqFiles[0]}`);
+          const shortSummary = summaryParts.join(' · ') || `${d.draft_code} quotation`;
+
+          const keywords = [
+            ...new Set([
+              d.draft_code,
+              ...(buyerName ? [buyerName] : []),
+              ...(buyerTaxId ? [buyerTaxId.toUpperCase()] : []),
+              ...(projectTitle ? [projectTitle] : []),
+              ...(referenceNumber ? [referenceNumber] : []),
+              ...itemCodes.slice(0, 12),
+              ...(rfqIntel?.keywords.slice(0, 12) ?? []),
+            ]),
+          ];
+
+          const hit = evaluateCommercialSearch(parsedQuery, {
+            id: d.id,
+            threadId: d.thread_id,
+            threadTitle: d.thread_title,
+            rfqJobId: d.rfq_job_id,
+            draftCodes: [d.draft_code],
+            clientNames: [buyerName, contactName].filter((v): v is string => Boolean(v)),
+            emails: [buyerEmail, ...(rfqIntel?.emails ?? [])].filter((v): v is string => Boolean(v)),
+            phones: [buyerPhone, ...(rfqIntel?.phones ?? [])].filter((v): v is string => Boolean(v)),
+            gstins: [buyerTaxId, ...(rfqIntel?.gstins ?? [])].filter((v): v is string => Boolean(v)),
+            taxIds: [buyerTaxId, ...(rfqIntel?.taxIds ?? [])].filter((v): v is string => Boolean(v)),
+            referenceNumbers: [referenceNumber, ...(rfqIntel?.referenceNumbers ?? [])].filter((v): v is string => Boolean(v)),
+            dates: [d.created_at, validUntil, ...(rfqIntel?.documentDates ?? []), ...(rfqIntel?.documentDateLabels ?? [])].filter(
+              (v): v is string => Boolean(v),
+            ),
+            locations: [buyerLocation, ...(rfqIntel?.locations ?? [])].filter((v): v is string => Boolean(v)),
+            itemCodes,
+            itemTitles,
+            keywords,
+            creatorName: d.created_by_name,
+            creatorRole: d.created_by_role,
+            shortSummary,
+            rawExcerpt: rfqIntel?.rawExcerpt ?? null,
+            linkedRfqNames: rfqFiles,
+          });
+
+          return {
+            id: d.id,
+            reviewId: d.review_id,
+            threadId: d.thread_id,
+            threadTitle: d.thread_title,
+            rfqJobId: d.rfq_job_id,
+            linkedRfqFileNames: rfqFiles,
+            versionNumber: d.version_number,
+            draftCode: d.draft_code,
+            effectiveAudience: d.effective_audience,
+            buyerName,
+            contactName,
+            buyerEmail,
+            buyerPhone,
+            buyerTaxId,
+            buyerLocation: buyerLocation || null,
+            referenceNumber,
+            projectTitle,
+            validUntil,
+            currency: d.currency,
+            approvalStatus: d.approval_status,
+            snapshotDigest: d.snapshot_digest,
+            templateId: d.template_id,
+            pdfStatus: d.pdf_status,
+            pdfPageCount: d.pdf_page_count,
+            pdfSizeBytes: d.pdf_size_bytes,
+            lineCount: snapLines.length,
+            totals: d.totals_json,
+            shortSummary,
+            keywords,
+            createdBy: d.created_by,
+            createdByName: d.created_by_name,
+            createdByRole: d.created_by_role,
+            isOwnDraft: d.is_own_draft,
+            createdAt: d.created_at,
+            matchScore: hit.score,
+            matchReasons: hit.matchReasons,
+            _matched: hit.matched,
+          };
+        })
+        .filter((item) => item._matched)
+        .sort((a, b) => {
+          if (parsedQuery.hasCriteria && b.matchScore !== a.matchScore) return b.matchScore - a.matchScore;
+          return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+        })
+        .map(({ _matched: _ignore, ...rest }) => rest);
+
+      const reviews = reviewRows
+        .filter((r) => {
+          if (input.linkedToRfq === 'rfq_only') return Boolean(r.rfq_job_id);
+          if (input.linkedToRfq === 'direct_only') return !r.rfq_job_id;
+          return true;
+        })
+        .map((r) => {
+          const bd = r.buyer_details_json ?? {};
+          const buyerEmail = typeof bd.email === 'string' && bd.email.trim() ? bd.email.trim() : null;
+          const buyerTaxId = typeof bd.taxId === 'string' && bd.taxId.trim() ? bd.taxId.trim() : null;
+          const contactName = typeof bd.contactName === 'string' && bd.contactName.trim() ? bd.contactName.trim() : null;
+          const buyerLocation = [bd.address, bd.cityStateZip, bd.country]
+            .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+            .join(', ');
+          const rfqFiles = r.rfq_job_id ? (rfqFileNamesByJob.get(r.rfq_job_id) ?? []) : [];
+          const revLines = linesByReview.get(r.id) ?? [];
+          const itemCodes = revLines.map((l) => l.item_code).filter((v): v is string => Boolean(v));
+          const itemTitles = revLines.map((l) => l.item_title || l.requirement_text).filter(Boolean);
+          const shortSummary =
+            `${r.buyer_name || 'Buyer TBD'} · ${r.line_count} line(s)` +
+            (rfqFiles.length > 0 ? ` · From RFQ: ${rfqFiles[0]}` : ' · Direct thread quote');
+
+          const hit = evaluateCommercialSearch(parsedQuery, {
+            id: r.id,
+            threadId: r.thread_id,
+            threadTitle: r.thread_title,
+            rfqJobId: r.rfq_job_id,
+            clientNames: [r.buyer_name, contactName].filter((v): v is string => Boolean(v)),
+            emails: buyerEmail ? [buyerEmail] : [],
+            gstins: buyerTaxId ? [buyerTaxId] : [],
+            taxIds: buyerTaxId ? [buyerTaxId] : [],
+            dates: [r.created_at, r.updated_at],
+            locations: buyerLocation ? [buyerLocation] : [],
+            itemCodes,
+            itemTitles,
+            keywords: [...itemCodes.slice(0, 8), ...(rfqFiles.slice(0, 2))],
+            creatorName: r.created_by_name,
+            creatorRole: r.created_by_role,
+            shortSummary,
+            linkedRfqNames: rfqFiles,
+          });
+
+          return {
+            id: r.id,
+            threadId: r.thread_id,
+            threadTitle: r.thread_title,
+            rfqJobId: r.rfq_job_id,
+            linkedRfqFileNames: rfqFiles,
+            buyerName: r.buyer_name,
+            contactName,
+            buyerEmail,
+            buyerTaxId,
+            effectiveAudience: r.effective_audience,
+            currency: r.currency,
+            status: r.status,
+            revision: r.revision,
+            templateId: r.template_id,
+            totals: r.totals_json,
+            unresolvedCount: Array.isArray(r.unresolved_decisions) ? r.unresolved_decisions.length : 0,
+            lineCount: r.line_count,
+            draftCount: r.draft_count,
+            shortSummary,
+            createdBy: r.created_by,
+            createdByName: r.created_by_name,
+            createdByRole: r.created_by_role,
+            isOwnReview: r.is_own_review,
+            createdAt: r.created_at,
+            updatedAt: r.updated_at,
+            matchScore: hit.score,
+            matchReasons: hit.matchReasons,
+            _matched: hit.matched,
+          };
+        })
+        .filter((item) => item._matched)
+        .sort((a, b) => {
+          if (parsedQuery.hasCriteria && b.matchScore !== a.matchScore) return b.matchScore - a.matchScore;
+          return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+        })
+        .map(({ _matched: _ignore, ...rest }) => rest);
+
+      // Strictly honest cross-check: if the user searched inside Draft Quotations and matched
+      // authorized RFQs that NEVER produced a quotation draft, surface a clear informational hint!
+      let unmatchedRfqHints: Array<{
+        rfqJobId: string;
+        fileNames: string[];
+        threadId: string | null;
+        threadTitle: string | null;
+        status: string;
+        hasActiveReview: boolean;
+        reviewId: string | null;
+        shortSummary: string;
+        createdAt: string;
+      }> = [];
+
+      if (parsedQuery.hasCriteria && drafts.length === 0) {
+        const candidateRfqs = await q<{
+          id: string;
+          thread_id: string | null;
+          thread_title: string | null;
+          status: string;
+          summary_text: string | null;
+          manifest: Record<string, unknown>;
+          created_at: string;
+        }>(
+          tx,
+          sql`SELECT r.id, r.thread_id, th.title AS thread_title, r.status, r.summary_text, r.manifest, r.created_at
+              FROM rfq_jobs r
+              LEFT JOIN conversation_threads th ON th.workspace_id = r.workspace_id AND th.id = r.thread_id
+              WHERE r.workspace_id = ${ws}
+                ${effectiveAudience === 'buyer' ? sql`AND r.effective_audience = 'buyer'` : sql``}
+                ${actor && !actor.canViewAll ? sql`AND r.created_by = ${actor.userId}` : sql``}
+              ORDER BY r.created_at DESC
+              LIMIT 100`,
+        );
+
+        if (candidateRfqs.length > 0) {
+          const cIds = candidateRfqs.map((c) => c.id);
+          const [cAtts, cReviews] = await Promise.all([
+            q<{ rfq_job_id: string; file_name: string }>(
+              tx,
+              sql`SELECT rfq_job_id, file_name FROM rfq_job_attachments
+                  WHERE workspace_id = ${ws} AND rfq_job_id = ANY(${uuidArray(cIds)})`,
+            ),
+            q<{ id: string; rfq_job_id: string | null; draft_count: number }>(
+              tx,
+              sql`SELECT qr.id, qr.rfq_job_id,
+                         (SELECT count(*)::int FROM quote_draft_versions qd WHERE qd.workspace_id = qr.workspace_id AND qd.review_id = qr.id) AS draft_count
+                  FROM quote_reviews qr
+                  WHERE qr.workspace_id = ${ws} AND qr.rfq_job_id = ANY(${uuidArray(cIds)}) AND qr.status <> 'CANCELLED'`,
+            ),
+          ]);
+
+          const attsMap = new Map<string, string[]>();
+          for (const a of cAtts) attsMap.set(a.rfq_job_id, [...(attsMap.get(a.rfq_job_id) ?? []), a.file_name]);
+
+          const revMap = new Map<string, { id: string; hasDraft: boolean }>();
+          for (const r of cReviews) {
+            if (!r.rfq_job_id) continue;
+            const prev = revMap.get(r.rfq_job_id);
+            revMap.set(r.rfq_job_id, { id: r.id, hasDraft: (prev?.hasDraft ?? false) || r.draft_count > 0 });
+          }
+
+          unmatchedRfqHints = candidateRfqs
+            .filter((r) => !revMap.get(r.id)?.hasDraft)
+            .map((r) => {
+              const files = attsMap.get(r.id) ?? [];
+              const intel = coerceRfqDocumentIntelligence(r.manifest, {
+                fileNames: files,
+                summaryText: r.summary_text,
+                threadTitle: r.thread_title,
+              });
+              const hit = evaluateCommercialSearch(parsedQuery, {
+                id: r.id,
+                threadId: r.thread_id,
+                threadTitle: r.thread_title,
+                rfqJobId: r.id,
+                fileNames: files,
+                clientNames: intel.clientNames,
+                emails: intel.emails,
+                gstins: intel.gstins,
+                taxIds: intel.taxIds,
+                referenceNumbers: intel.referenceNumbers,
+                dates: [...intel.documentDates, ...intel.documentDateLabels, r.created_at],
+                itemCodes: intel.itemCodes,
+                keywords: intel.keywords,
+                shortSummary: intel.shortSummary,
+                rawExcerpt: intel.rawExcerpt,
+              });
+              return {
+                rfqJobId: r.id,
+                fileNames: files,
+                threadId: r.thread_id,
+                threadTitle: r.thread_title,
+                status: r.status,
+                hasActiveReview: Boolean(revMap.get(r.id)?.id),
+                reviewId: revMap.get(r.id)?.id ?? null,
+                shortSummary: intel.shortSummary,
+                createdAt: r.created_at,
+                _matched: hit.matched,
+                _score: hit.score,
+              };
+            })
+            .filter((h) => h._matched)
+            .sort((a, b) => b._score - a._score)
+            .slice(0, 5)
+            .map(({ _matched: _m, _score: _s, ...rest }) => rest);
+        }
+      }
+
+      return {
+        drafts,
+        reviews,
+        totalDrafts: drafts.length,
+        totalReviews: reviews.length,
+        unmatchedRfqHints,
+        stats: {
+          totalDrafts: drafts.length,
+          readyPdfCount: drafts.filter((d) => d.pdfStatus === 'ready').length,
+          pendingApprovalCount: drafts.filter((d) => d.approvalStatus === 'pending_approval').length,
+          totalReviews: reviews.length,
+        },
+      };
+    });
+  }
+
+  async getDraft(ws: string, draftId: string, effectiveAudience: Projection, actor?: ConversationActorScope) {
+    return this.database.withTenant(ws, async (tx) => {
+      const draft = await one<{
+        id: string;
+        review_id: string;
+        version_number: number;
+        draft_code: string;
+        effective_audience: Projection;
+        buyer_name: string | null;
+        currency: string | null;
+        approval_status: string;
+        snapshot_digest: string;
+        snapshot_payload: Record<string, unknown>;
+        totals_json: Record<string, unknown>;
+        evidence_refs: unknown[];
+        template_id: QuoteTemplateId;
+        template_version: string;
+        logo_asset_hash: string | null;
+        locale: string;
+        pdf_object_key: string | null;
+        pdf_status: 'queued' | 'rendering' | 'ready' | 'failed';
+        pdf_sha256: string | null;
+        pdf_size_bytes: number | null;
+        pdf_page_count: number | null;
+        pdf_render_ms: number | null;
+        pdf_error: string | null;
+        pdf_attempts: number;
+        pdf_rendered_at: string | null;
+        pdf_cache_key: string | null;
+        created_by: string | null;
+        created_at: string;
+      }>(
+        tx,
+        sql`SELECT id, review_id, version_number, draft_code, effective_audience, buyer_name, currency,
+                   approval_status, snapshot_digest, snapshot_payload, totals_json, evidence_refs,
+                   template_id, template_version, logo_asset_hash, locale, pdf_object_key,
+                   pdf_status, pdf_sha256, pdf_size_bytes, pdf_page_count, pdf_render_ms,
+                   pdf_error, pdf_attempts, pdf_rendered_at, pdf_cache_key, created_by, created_at
+            FROM quote_draft_versions
+            WHERE workspace_id = ${ws} AND id = ${draftId}`,
+      );
+      if (!draft) throw apiError(HttpStatus.NOT_FOUND, 'quote_draft_not_found', 'Quotation draft version not found.');
+      if (actor && !actor.canViewAll && draft.created_by !== actor.userId) {
+        throw apiError(HttpStatus.NOT_FOUND, 'quote_draft_not_found', 'Quotation draft version not found.');
+      }
+      if (draft.effective_audience === 'internal' && effectiveAudience === 'buyer') {
+        throw apiError(HttpStatus.FORBIDDEN, 'internal_draft_denied', 'Internal draft version cannot be accessed in buyer scope.');
+      }
+      return {
+        id: draft.id,
+        reviewId: draft.review_id,
+        versionNumber: draft.version_number,
+        draftCode: draft.draft_code,
+        effectiveAudience: draft.effective_audience,
+        buyerName: draft.buyer_name,
+        currency: draft.currency,
+        approvalStatus: draft.approval_status,
+        snapshotDigest: draft.snapshot_digest,
+        snapshot: draft.snapshot_payload,
+        totals: normalizeCanonicalTotals(draft.totals_json),
+        evidenceRefs: draft.evidence_refs,
+        templateId: draft.template_id ?? '01-executive-letter',
+        templateVersion: draft.template_version ?? '1.0.0',
+        logoAssetHash: draft.logo_asset_hash,
+        locale: draft.locale ?? 'en-IN',
+        pdfObjectKey: draft.pdf_object_key,
+        pdfStatus: draft.pdf_status ?? 'ready',
+        pdfSha256: draft.pdf_sha256,
+        pdfSizeBytes: draft.pdf_size_bytes,
+        pdfPageCount: draft.pdf_page_count,
+        pdfRenderMs: draft.pdf_render_ms,
+        pdfError: draft.pdf_error,
+        pdfAttempts: draft.pdf_attempts ?? 0,
+        pdfRenderedAt: draft.pdf_rendered_at,
+        pdfCacheKey: draft.pdf_cache_key,
+        createdBy: draft.created_by,
+        createdAt: draft.created_at,
+      };
+    });
+  }
+
+  private async buildQuoteDocumentFromDraft(
+    ws: string,
+    draft: Awaited<ReturnType<QuotationsService['getDraft']>>,
+  ): Promise<QuoteDocument> {
+    const snap = (draft.snapshot ?? {}) as Record<string, unknown>;
+    const snapSeller = snap.seller as QuotePartyBlock | undefined;
+    const seller = snapSeller?.legalName ? snapSeller : await this.resolveSellerProfile(ws);
+    const buyerDetails = (snap.buyerDetails ?? {}) as Record<string, string | null | undefined>;
+    const logoAssetId = typeof snap.sellerLogoAssetId === 'string' ? snap.sellerLogoAssetId : null;
+    const logoRes = logoAssetId ? await this.brandAssets.resolveSellerLogo(ws, logoAssetId) : { status: 'absent' as const };
+    const sellerLogo = logoRes.status === 'present' ? logoRes.logo : null;
+
+    const rawLines = (Array.isArray(snap.includedLines) ? snap.includedLines : []) as Array<Record<string, unknown>>;
+    const includedLines = rawLines.map((l, idx) => {
+      const unitPrice = typeof l.unitPrice === 'string' ? l.unitPrice : null;
+      const quotedQuantity = typeof l.quotedQuantity === 'string' ? l.quotedQuantity : null;
+      const discountPct = String(l.discountPct ?? '0');
+      const calc = computeCanonicalLineAmounts({ unitPrice, quotedQuantity, discountPct });
+      return {
+        ordinal: typeof l.ordinal === 'number' ? l.ordinal : idx + 1,
+        itemCode: typeof l.itemCode === 'string' ? l.itemCode : null,
+        itemTitle: typeof l.itemTitle === 'string' ? l.itemTitle : String(l.requirementText ?? 'Item'),
+        itemKind: typeof l.itemKind === 'string' ? l.itemKind : 'product_variant',
+        requirementText: String(l.requirementText ?? ''),
+        requestedQuantity: quotedQuantity,
+        quotedQuantity,
+        unit: typeof l.unit === 'string' ? l.unit : null,
+        billingBasis: typeof l.billingBasis === 'string' ? l.billingBasis : null,
+        location: typeof l.location === 'string' ? l.location : 'default',
+        siteName: typeof l.siteName === 'string' ? l.siteName : null,
+        unitPrice,
+        currency: typeof l.currency === 'string' ? l.currency : draft.currency,
+        discountPct,
+        lineGross: calc.lineGross,
+        lineDiscount: calc.lineDiscount,
+        lineSubtotal: typeof l.lineSubtotal === 'string' ? l.lineSubtotal : calc.lineSubtotal,
+        stockStatus: typeof l.stockStatus === 'string' ? l.stockStatus : 'unknown',
+        priceEvidenceId: draft.effectiveAudience === 'internal' && typeof l.priceEvidenceId === 'string' ? l.priceEvidenceId : null,
+      };
+    });
+
+    const excludedLines = (Array.isArray(snap.excludedLines) ? snap.excludedLines : []).map((l, idx) => {
+      const obj = l as Record<string, unknown>;
+      return {
+        ordinal: typeof obj.ordinal === 'number' ? obj.ordinal : idx + 1,
+        requirementText: String(obj.requirementText ?? ''),
+        reason: String(obj.reason ?? 'Excluded'),
+      };
+    });
+
+    const totals = normalizeCanonicalTotals(
+      { ...((snap.totals as Record<string, unknown>) ?? {}), currency: draft.currency },
+      includedLines,
+    );
+
+      const userRow = draft.createdBy
+        ? await this.database.withTenant(ws, (tx) =>
+            one<{ display_name: string | null }>(tx, sql`SELECT display_name FROM users WHERE id = ${draft.createdBy}`),
+          )
+        : null;
+      const termsObj = (snap.terms as QuoteDocument['terms']) ?? {};
+      const validUntil =
+        termsObj.validityDays && Number.isFinite(termsObj.validityDays)
+          ? new Date(new Date(draft.createdAt).getTime() + termsObj.validityDays * 86_400_000).toISOString()
+          : null;
+
+      return {
+        draftCode: draft.draftCode,
+        versionNumber: draft.versionNumber,
+        isPreview: false,
+        createdAt: draft.createdAt,
+        validUntil,
+        timezone: 'Asia/Kolkata',
+        locale: draft.locale ?? 'en-IN',
+        effectiveAudience: draft.effectiveAudience,
+        approvalStatus: draft.approvalStatus,
+        snapshotDigest: draft.snapshotDigest,
+        templateId: draft.templateId ?? '01-executive-letter',
+        templateVersion: draft.templateVersion ?? '1.0.0',
+        referenceNumber: buyerDetails.referenceNumber ?? null,
+        projectTitle: buyerDetails.projectTitle ?? null,
+        seller,
+        sellerLogo,
+        buyer: {
+          legalName: draft.buyerName?.trim() || '',
+          contactName: buyerDetails.contactName ?? null,
+          email: buyerDetails.email ?? null,
+          phone: buyerDetails.phone ?? null,
+          address: buyerDetails.address ?? null,
+          cityStateZip: buyerDetails.cityStateZip ?? null,
+          country: buyerDetails.country ?? null,
+          taxId: buyerDetails.taxId ?? null,
+        },
+        shipTo:
+          buyerDetails.shipToName || buyerDetails.shipToAddress
+            ? {
+                legalName: buyerDetails.shipToName || draft.buyerName || 'Ship-To',
+                address: buyerDetails.shipToAddress ?? null,
+              }
+            : null,
+        includedLines,
+        excludedLines,
+        totals,
+        terms: termsObj,
+        signatory: {
+          name: buyerDetails.signatoryName?.trim() || userRow?.display_name?.trim() || null,
+          title: buyerDetails.signatoryTitle?.trim() || null,
+        },
+      };
+  }
+
+  /**
+   * Renders and caches the immutable PDF bytes for a committed draft version.
+   * Never mutates commercial totals; on failure retains the draft with `pdf_status = 'failed'`.
+   */
+  async renderDraftPdfArtifact(
+    ws: string,
+    userId: string,
+    draftId: string,
+    effectiveAudience: Projection,
+  ): Promise<{
+    pdfStatus: 'ready' | 'failed';
+    pageCount: number | null;
+    sizeBytes: number | null;
+    renderMs: number | null;
+    error: string | null;
+  }> {
+    const draft = await this.getDraft(ws, draftId, effectiveAudience);
+
+    await this.database.withTenant(
+      ws,
+      async (tx) => {
+        await tx.execute(sql`
+          UPDATE quote_draft_versions
+          SET pdf_status = 'rendering', pdf_attempts = pdf_attempts + 1, pdf_error = NULL
+          WHERE workspace_id = ${ws} AND id = ${draftId}`);
+      },
+      { userId },
+    );
+
+    try {
+      const doc = await this.buildQuoteDocumentFromDraft(ws, draft);
+      const { html, template } = renderQuoteDocumentHtml(doc);
+      const hf = buildRunningHeaderFooterTemplates(doc);
+      const result = await this.pdf.renderHtmlToPdfDetailed(html, {
+        landscape: template.orientation === 'landscape',
+        displayHeaderFooter: true,
+        headerTemplate: hf.headerTemplate,
+        footerTemplate: hf.footerTemplate,
+        margin:
+          template.orientation === 'landscape'
+            ? { top: '14mm', right: '10mm', bottom: '15mm', left: '10mm' }
+            : { top: '16mm', right: '12mm', bottom: '16mm', left: '12mm' },
+      });
+
+      const pdfSha256 = createHash('sha256').update(result.pdf).digest('hex');
+      const objectKey = `workspaces/${ws}/quotations/drafts/${draft.id}-${draft.snapshotDigest.slice(0, 12)}-${draft.templateId}.pdf`;
+      await this.storage.putObject(objectKey, result.pdf, 'application/pdf');
+
+      await this.database.withTenant(
+        ws,
+        async (tx) => {
+          await tx.execute(sql`
+            UPDATE quote_draft_versions
+            SET pdf_status = 'ready',
+                pdf_object_key = ${objectKey},
+                pdf_sha256 = ${pdfSha256},
+                pdf_size_bytes = ${result.pdf.length},
+                pdf_page_count = ${result.pageCount},
+                pdf_render_ms = ${result.renderMs},
+                pdf_error = NULL,
+                pdf_rendered_at = now()
+            WHERE workspace_id = ${ws} AND id = ${draftId}`);
+          await audit(tx, {
+            workspaceId: ws,
+            userId,
+            action: 'quote.draft.pdf_rendered',
+            targetType: 'quote_draft_version',
+            targetId: draftId,
+            metadata: {
+              draftCode: draft.draftCode,
+              templateId: draft.templateId,
+              pageCount: result.pageCount,
+              sizeBytes: result.pdf.length,
+              renderMs: result.renderMs,
+              pdfSha256,
+            },
+          });
+        },
+        { userId },
+      );
+
+      return {
+        pdfStatus: 'ready',
+        pageCount: result.pageCount,
+        sizeBytes: result.pdf.length,
+        renderMs: result.renderMs,
+        error: null,
+      };
+    } catch (err) {
+      const safeErr = err instanceof Error ? err.message.slice(0, 400) : 'PDF rendering failed';
+      this.logger.error({ draftId, err: safeErr }, 'Draft PDF render failed; draft retained for retry');
+      await this.database.withTenant(
+        ws,
+        async (tx) => {
+          await tx.execute(sql`
+            UPDATE quote_draft_versions
+            SET pdf_status = 'failed', pdf_error = ${safeErr}
+            WHERE workspace_id = ${ws} AND id = ${draftId}`);
+        },
+        { userId },
+      );
+      return {
+        pdfStatus: 'failed',
+        pageCount: null,
+        sizeBytes: null,
+        renderMs: null,
+        error: safeErr,
+      };
+    }
+  }
+
+  async getDraftPdfStatus(ws: string, draftId: string, effectiveAudience: Projection, actor?: ConversationActorScope) {
+    const draft = await this.getDraft(ws, draftId, effectiveAudience, actor);
+    return {
+      draftId: draft.id,
+      draftCode: draft.draftCode,
+      versionNumber: draft.versionNumber,
+      templateId: draft.templateId,
+      approvalStatus: draft.approvalStatus,
+      pdfStatus: draft.pdfStatus,
+      pageCount: draft.pdfPageCount,
+      sizeBytes: draft.pdfSizeBytes,
+      renderMs: draft.pdfRenderMs,
+      error: draft.pdfError,
+      attempts: draft.pdfAttempts,
+      renderedAt: draft.pdfRenderedAt,
+      fileName: `${draft.draftCode.toLowerCase()}.pdf`,
+    };
+  }
+
+  async retryDraftPdf(
+    ws: string,
+    userId: string,
+    draftId: string,
+    effectiveAudience: Projection,
+    canViewAll = false,
+  ) {
+    const draft = await this.getDraft(ws, draftId, effectiveAudience, { userId, canViewAll });
+    if (draft.createdBy && draft.createdBy !== userId) {
+      if (canViewAll) {
+        throw apiError(
+          HttpStatus.FORBIDDEN,
+          'quote_read_only',
+          'You have read-only visibility into teammate quote drafts.',
+        );
+      }
+      throw apiError(HttpStatus.NOT_FOUND, 'quote_draft_not_found', 'Quotation draft version not found.');
+    }
+    const rendered = await this.renderDraftPdfArtifact(ws, userId, draftId, effectiveAudience);
+    const status = await this.getDraftPdfStatus(ws, draftId, effectiveAudience, { userId, canViewAll });
+    return { ...status, retried: true, renderOutcome: rendered.pdfStatus };
+  }
+
+  async getTemplatesForReview(
+    ws: string,
+    effectiveAudience: Projection,
+    reviewId?: string,
+    actor?: ConversationActorScope,
+  ) {
+    if (!reviewId) {
+      const emptyPick = selectQuoteTemplate({
+        includedLines: [],
+        excludedLines: [],
+        totals: normalizeCanonicalTotals(null),
+        buyer: { legalName: 'Buyer' },
+      });
+      return {
+        selectedId: emptyPick.selectedId,
+        reason: emptyPick.reason,
+        alternatives: emptyPick.alternatives,
+        gallery: emptyPick.gallery,
+      };
+    }
+    const review = await this.getReview(ws, reviewId, effectiveAudience, actor);
+    const pick = selectQuoteTemplate(
+      {
+        includedLines: review.lines
+          .filter((l) => !l.excluded)
+          .map((l) => ({
+            ordinal: l.ordinal,
+            itemCode: l.itemCode,
+            itemTitle: l.itemTitle || l.requirementText,
+            itemKind: l.itemKind,
+            requirementText: l.requirementText,
+            requestedQuantity: l.requestedQuantity,
+            quotedQuantity: l.quotedQuantity,
+            unit: l.unit,
+            billingBasis: l.billingBasis,
+            unitPrice: l.unitPrice,
+            currency: l.currency,
+            discountPct: l.discountPct,
+            lineGross: null,
+            lineDiscount: null,
+            lineSubtotal: l.lineSubtotal,
+            stockStatus: l.stockStatus,
+            siteName: l.siteName,
+            location: l.location,
+          })),
+        excludedLines: review.lines
+          .filter((l) => l.excluded)
+          .map((l) => ({ ordinal: l.ordinal, requirementText: l.requirementText, reason: l.gapReason || 'Excluded' })),
+        totals: review.totals,
+        buyer: { legalName: review.buyerName || 'Buyer' },
+      },
+      { requestedTemplateId: review.templateId, fromRfq: Boolean(review.rfqJobId) },
+    );
+    return pick;
+  }
+
+  /**
+   * Lightweight internal HTML preview for the chosen design (Section 8).
+   * Carries NO official quotation number until explicit confirmation.
+   */
+  async renderReviewPreviewHtml(
+    ws: string,
+    reviewId: string,
+    effectiveAudience: Projection,
+    templateIdOverride?: QuoteTemplateId,
+    actor?: ConversationActorScope,
+  ): Promise<{ templateId: QuoteTemplateId; templateName: string; orientation: 'portrait' | 'landscape'; html: string }> {
+    const review = await this.getReview(ws, reviewId, effectiveAudience, actor);
+    const seller = await this.resolveSellerProfile(ws);
+    const logoRes = !review.sellerLogoSkipped
+      ? await this.brandAssets.resolveSellerLogo(ws, review.sellerLogoAssetId)
+      : { status: 'absent' as const };
+    const buyerDetails = (review.buyerDetails ?? {}) as Record<string, string | null | undefined>;
+    const tplId = templateIdOverride ?? review.templateId ?? '01-executive-letter';
+    const tplDef = getQuoteTemplate(tplId);
+
+    const includedLines = review.lines
+      .filter((l) => !l.excluded)
+      .map((l) => {
+        const calc = computeCanonicalLineAmounts({
+          unitPrice: l.unitPrice,
+          quotedQuantity: l.quotedQuantity,
+          discountPct: l.discountPct,
+        });
+        return {
+          ordinal: l.ordinal,
+          itemCode: l.itemCode,
+          itemTitle: l.itemTitle || l.requirementText,
+          itemKind: l.itemKind,
+          requirementText: l.requirementText,
+          requestedQuantity: l.requestedQuantity,
+          quotedQuantity: l.quotedQuantity,
+          unit: l.unit,
+          billingBasis: l.billingBasis,
+          location: l.location,
+          siteName: l.siteName,
+          unitPrice: l.unitPrice,
+          currency: l.currency ?? review.currency,
+          discountPct: l.discountPct,
+          lineGross: calc.lineGross,
+          lineDiscount: calc.lineDiscount,
+          lineSubtotal: l.lineSubtotal ?? calc.lineSubtotal,
+          stockStatus: l.stockStatus,
+          priceEvidenceId: null,
+        };
+      });
+
+    const previewTerms = (review.terms as QuoteDocument['terms']) ?? {};
+    const previewValidUntil =
+      previewTerms.validityDays && Number.isFinite(previewTerms.validityDays)
+        ? new Date(new Date(review.updatedAt).getTime() + previewTerms.validityDays * 86_400_000).toISOString()
+        : null;
+
+    const doc: QuoteDocument = {
+      draftCode: 'PREVIEW-UNISSUED',
+      versionNumber: review.revision,
+      isPreview: true,
+      createdAt: review.updatedAt,
+      validUntil: previewValidUntil,
+      timezone: 'Asia/Kolkata',
+      locale: review.locale ?? 'en-IN',
+      effectiveAudience: review.effectiveAudience,
+      approvalStatus: 'preview_only',
+      snapshotDigest: 'preview',
+      templateId: tplDef.id,
+      templateVersion: tplDef.version,
+      referenceNumber: buyerDetails.referenceNumber ?? null,
+      projectTitle: buyerDetails.projectTitle ?? null,
+      seller,
+      sellerLogo: logoRes.status === 'present' ? logoRes.logo : null,
+      buyer: {
+        legalName: review.buyerName?.trim() || '',
+        contactName: buyerDetails.contactName ?? null,
+        email: buyerDetails.email ?? null,
+        phone: buyerDetails.phone ?? null,
+        address: buyerDetails.address ?? null,
+        cityStateZip: buyerDetails.cityStateZip ?? null,
+        country: buyerDetails.country ?? null,
+        taxId: buyerDetails.taxId ?? null,
+      },
+      includedLines,
+      excludedLines: review.lines
+        .filter((l) => l.excluded)
+        .map((l) => ({ ordinal: l.ordinal, requirementText: l.requirementText, reason: l.gapReason || 'Excluded' })),
+      totals: review.totals,
+      terms: previewTerms,
+      signatory: {
+        name: buyerDetails.signatoryName?.trim() || null,
+        title: buyerDetails.signatoryTitle?.trim() || null,
+      },
+    };
+
+    const { html } = renderQuoteDocumentHtml(doc);
+    return {
+      templateId: tplDef.id,
+      templateName: tplDef.name,
+      orientation: tplDef.orientation,
+      html,
+    };
+  }
+
+  async exportDraftPdf(
+    ws: string,
+    userId: string,
+    draftId: string,
+    effectiveAudience: Projection,
+    actor?: ConversationActorScope,
+  ): Promise<{ fileName: string; pdf: Buffer; html: string }> {
+    let draft = await this.getDraft(ws, draftId, effectiveAudience, actor);
+    const doc = await this.buildQuoteDocumentFromDraft(ws, draft);
+    const { html } = renderQuoteDocumentHtml(doc);
+
+    // Serve cached immutable private PDF bytes when already rendered (reauthorized above!)
+    let pdf: Buffer | null = null;
+    if (draft.pdfStatus === 'ready' && draft.pdfObjectKey) {
+      try {
+        pdf = await this.storage.getObjectBuffer(draft.pdfObjectKey);
+      } catch {
+        pdf = null;
+      }
+    }
+
+    if (!pdf) {
+      const rendered = await this.renderDraftPdfArtifact(ws, userId, draft.id, effectiveAudience);
+      if (rendered.pdfStatus !== 'ready') {
+        throw apiError(
+          HttpStatus.INTERNAL_SERVER_ERROR,
+          'draft_pdf_render_failed',
+          rendered.error || 'Could not render draft PDF.',
+        );
+      }
+      draft = await this.getDraft(ws, draftId, effectiveAudience);
+      pdf = await this.storage.getObjectBuffer(draft.pdfObjectKey!);
+    }
+
+    await this.database.withTenant(
+      ws,
+      async (tx) => {
+        await audit(tx, {
+          workspaceId: ws,
+          userId,
+          action: 'quote.draft.pdf_exported',
+          targetType: 'quote_draft_version',
+          targetId: draft.id,
+          metadata: { draftCode: draft.draftCode, versionNumber: draft.versionNumber, templateId: draft.templateId },
+        });
+      },
+      { userId },
+    );
+
+    return {
+      fileName: `${draft.draftCode.toLowerCase()}.pdf`,
+      pdf,
+      html,
+    };
+  }
+}

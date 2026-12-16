@@ -12,7 +12,8 @@
  *    and price tiers.
  */
 import { createHash } from 'node:crypto';
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
+import { OcrAdapter } from '../../../infrastructure/documents/ocr.adapter.js';
 import type { SourceFormat } from '../../knowledge/domain/categories.js';
 import { normalizeText, parseQuantity } from '../../knowledge/domain/values.js';
 import { inventoryDocument } from '../../knowledge/parsing/document.js';
@@ -20,6 +21,7 @@ import { inventorySpreadsheet } from '../../knowledge/parsing/spreadsheet.js';
 import type { InventoryRegion } from '../../knowledge/parsing/types.js';
 import { normalizeIdentifierCode } from '../../knowledge/services/knowledge-retrieval.service.js';
 import { extractQuantity, extractSkuRefs } from '../../conversations/services/request-parser.service.js';
+import { extractRfqDocumentIntelligence, type RfqDocumentIntelligence } from '../rfq-document-intelligence.js';
 
 export interface ParsedRfqLine {
   lineOrdinal: number;
@@ -42,12 +44,15 @@ export interface ParsedRfqLine {
 export interface RfqSourceManifest {
   fileName: string;
   format: SourceFormat;
+  fileHash: string;
   totalRegions: number;
   readableRegions: number;
   unreadableRegions: Array<{ key: string; page: number | null; reason: string }>;
   sheets: string[];
   extractedLineCount: number;
+  ocrStatus: 'not_needed' | 'completed' | 'unavailable' | 'failed' | 'mock_test';
   warnings: string[];
+  documentIntelligence?: RfqDocumentIntelligence;
 }
 
 const CODE_HEADER_RE = /\b(sku|item[\s_-]?code|part[\s_-]?(?:no|num|number|code)|model(?:[\s_-]?(?:no|code))?|product[\s_-]?code|material[\s_-]?code|code)\b/i;
@@ -64,17 +69,22 @@ function computeGroupKey(code: string | null, description: string): string {
 
 @Injectable()
 export class RfqParserService {
+  constructor(@Optional() @Inject(OcrAdapter) private readonly ocr?: OcrAdapter) {}
+
   async parseAttachment(
     fileName: string,
     format: SourceFormat,
     buffer: Buffer,
   ): Promise<{ manifest: RfqSourceManifest; lines: ParsedRfqLine[] }> {
+    const fileHash = createHash('sha256').update(buffer).digest('hex');
     const lines: ParsedRfqLine[] = [];
     const unreadableRegions: RfqSourceManifest['unreadableRegions'] = [];
     const sheets = new Set<string>();
     const seenSignatures = new Set<string>();
+    const rawPassages: string[] = [];
     let totalRegions = 0;
     let readableRegions = 0;
+    let ocrStatus: RfqSourceManifest['ocrStatus'] = 'not_needed';
     let warnings: string[] = [];
 
     const pushLine = (entry: Omit<ParsedRfqLine, 'lineOrdinal' | 'isDuplicate' | 'groupKey'>) => {
@@ -101,6 +111,13 @@ export class RfqParserService {
         }
         if (region.kind !== 'table' || region.rows.length === 0) continue;
         readableRegions += 1;
+        for (const col of region.columns) {
+          if (col.display.trim()) rawPassages.push(col.display.trim());
+        }
+        for (const row of region.rows.slice(0, 60)) {
+          const rowLine = row.cells.map((c) => c.display.trim()).filter(Boolean).join(' | ');
+          if (rowLine) rawPassages.push(rowLine);
+        }
         this.extractTableLines(region, pushLine);
       }
     } else {
@@ -119,6 +136,7 @@ export class RfqParserService {
         const passages = inv.passages.get(region.key) ?? [];
         if (passages.length > 0) readableRegions += 1;
         for (const p of passages) {
+          if (p.text.trim()) rawPassages.push(p.text.trim());
           const sharedHeading = p.headingPath.join(' > ') || null;
           const rawLines = p.text
             .split(/\n+/)
@@ -151,16 +169,71 @@ export class RfqParserService {
       }
     }
 
+    // If scanned PDF/image has unreadable regions, route through configured OCR adapter explicitly
+    if (unreadableRegions.length > 0 && (format === 'pdf' || format === 'docx')) {
+      if (this.ocr && this.ocr.provider === 'textract') {
+        try {
+          const ocrRes = await this.ocr.detectText(buffer);
+          if (ocrRes.lines.length > 0) {
+            ocrStatus = 'completed';
+            ocrRes.lines.forEach((ocrLine, idx) => {
+              const cleaned = ocrLine.text.trim();
+              if (cleaned.length < 3) return;
+              rawPassages.push(cleaned);
+              const skus = extractSkuRefs(cleaned);
+              const qty = extractQuantity(cleaned);
+              const lowConfidence = ocrLine.confidence > 0 && ocrLine.confidence < 85;
+              pushLine({
+                lineKey: `ocr:l${idx + 1}`,
+                sheetName: null,
+                pageNumber: unreadableRegions[0]?.page ?? 1,
+                rowOrdinal: idx + 1,
+                rawText: cleaned,
+                extractedCode: skus[0] ?? null,
+                extractedDescription: cleaned,
+                quantity: qty,
+                unit: null,
+                requestedTier: null,
+                sharedHeading: 'OCR Extracted',
+                conditions: lowConfidence ? { ocrAmbiguous: true, ocrConfidence: ocrLine.confidence } : { ocrConfidence: ocrLine.confidence },
+              });
+            });
+          } else {
+            ocrStatus = 'failed';
+            warnings.push('OCR returned no readable lines for scanned region(s).');
+          }
+        } catch (err) {
+          ocrStatus = 'failed';
+          warnings.push(`OCR failed: ${err instanceof Error ? err.message : 'unavailable'}`);
+        }
+      } else {
+        ocrStatus = process.env.NODE_ENV === 'test' && this.ocr?.provider === 'mock' ? 'mock_test' : 'unavailable';
+        warnings.push(
+          `${unreadableRegions.length} scanned/unreadable region(s) require configured OCR (AWS Textract) or manual verification.`,
+        );
+      }
+    }
+
+    const documentIntelligence = extractRfqDocumentIntelligence({
+      fileName,
+      format,
+      rawPassages,
+      lines,
+    });
+
     return {
       manifest: {
         fileName,
         format,
+        fileHash,
         totalRegions,
         readableRegions,
         unreadableRegions,
         sheets: [...sheets],
         extractedLineCount: lines.length,
+        ocrStatus,
         warnings,
+        documentIntelligence,
       },
       lines,
     };

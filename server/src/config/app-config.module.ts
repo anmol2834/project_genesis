@@ -6,6 +6,7 @@ import { authConfig } from './auth.config.js';
 import { databaseConfig } from './database.config.js';
 import { envSchema } from './env.schema.js';
 import { knowledgeConfig } from './knowledge.config.js';
+import { mailConfig } from './mail.config.js';
 import { observabilityConfig } from './observability.config.js';
 import { redisConfig } from './redis.config.js';
 import { storageConfig } from './storage.config.js';
@@ -24,6 +25,7 @@ import { storageConfig } from './storage.config.js';
         storageConfig,
         authConfig,
         aiConfig,
+        mailConfig,
         observabilityConfig,
         knowledgeConfig,
       ],

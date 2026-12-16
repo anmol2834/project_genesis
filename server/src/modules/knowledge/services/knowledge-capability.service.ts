@@ -83,13 +83,19 @@ const COMMERCIAL_ONLY_FIELD = /^(price\.|stock\.|product\.sku$|product\.name$|pr
 const APPLICATION_FIELD = /(application|use[_ ]?case|purpose|scope|function|benefit|suitable|description|summary|feature|capability|problem|solution)/i;
 const EXCLUSION_CUE = /\b(not\s+(?:suitable|recommended|meant|for)|cannot\s+be\s+used|do\s+not\s+use|excludes?|incompatible\s+with|nahi\s+chalega)\b/i;
 
+export type InferredOfferingRole = CapabilityRole | 'unknown';
+
 const ROLE_PATTERNS: Array<[RegExp, CapabilityRole]> = [
-  [/\b(spare\s*part|replacement\s*part|seal\s*kit|o-?ring|gasket|cartridge|impeller|blade|filter\s*element|consumable|refill)\b/i, 'spare_part'],
-  [/\b(accessory|accessories|bracket|mount(?:ing)?\s*kit|adapter|remote\s*control|extension\s*cable|stand|cover)\b/i, 'accessory'],
+  [/\b(spare\s*part|replacement\s*part|seal\s*kit|o-?ring|gasket|cartridge|impeller|blade|filter\s*element|consumable|refill|hepa\s*filter|carbon\s*filter|nozzle\s*spare)\b/i, 'spare_part'],
+  [/\b(component|sub-?assembly|module\s+only|motor\s+only|pcb\b|sensor\s+board|heating\s+element|housing\s+only|internal\s+part)\b/i, 'component'],
+  [/\b(accessory|accessories|bracket|mount(?:ing)?\s*kit|adapter|remote\s*control|extension\s*cable|stand|cover|drip\s*tray)\b/i, 'accessory'],
   [/\b(installation|commissioning|site\s*setup|fitting\s*service|amc|preventive\s*maintenance|on-?site\s*visit)\b/i, 'installation_service'],
   [/\b(subscription|annual\s*plan|monthly\s*retainer|saas|license\s*seat|renewal)\b/i, 'subscription'],
   [/\b(troubleshooting|support\s*process|escalation|warranty\s*claim|return\s*policy|sop)\b/i, 'support_process'],
 ];
+
+const COMPLETE_EQUIPMENT_CUE_RE =
+  /\b(complete\s+(?:unit|equipment|machine|system|set|dryer|dispenser)|finished\s+good|standalone\s+(?:unit|machine)|automatic\s+(?:hand\s+dryer|soap\s+dispenser|air\s+curtain|sensor\s+tap))\b/i;
 
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'from', 'that', 'this', 'have', 'need', 'want', 'chahiye', 'chaiye',
@@ -111,16 +117,42 @@ function slugifyConcept(text: string): string {
     .slice(0, 80);
 }
 
-export function inferOfferingRole(entityKind: string, text: string): CapabilityRole {
+/**
+ * Infers an offering role cautiously.
+ *
+ * Per Section 5:
+ *  - Structured authoritative roles (approved entity_capabilities) always take
+ *    precedence ahead of heuristics.
+ *  - A generic `product_variant` without explicit complete-equipment evidence
+ *    MUST NOT prove `complete_equipment`; it returns `'unknown'` instead.
+ *  - Contradictory cues (e.g. both spare/component and complete unit cues)
+ *    return `'unknown'` rather than guessing.
+ */
+export function inferOfferingRole(entityKind: string, text: string): InferredOfferingRole {
   if (entityKind === 'policy_clause' || entityKind === 'faq' || entityKind === 'playbook_step') {
     return 'support_process';
   }
+  const matchedRoles: CapabilityRole[] = [];
   for (const [pattern, role] of ROLE_PATTERNS) {
-    if (pattern.test(text)) return role;
+    if (pattern.test(text)) matchedRoles.push(role);
   }
+  const hasCompleteCue = COMPLETE_EQUIPMENT_CUE_RE.test(text);
+
+  if (matchedRoles.length > 0) {
+    const hasNonComplete = matchedRoles.some(
+      (r) => r === 'spare_part' || r === 'component' || r === 'accessory',
+    );
+    if (hasNonComplete && hasCompleteCue) {
+      return 'unknown';
+    }
+    return matchedRoles[0];
+  }
+
   if (entityKind === 'service_offering') return 'installation_service';
-  if (entityKind === 'product_variant') return 'complete_equipment';
-  return 'complete_offering';
+  if (hasCompleteCue) return 'complete_equipment';
+  // Generic product_variant without explicit proof cannot assert complete_equipment!
+  if (entityKind === 'product_variant') return 'unknown';
+  return 'unknown';
 }
 
 @Injectable()
@@ -482,7 +514,8 @@ export class KnowledgeCapabilityService {
           }
 
           const normCorpus = normalizeText(corpus);
-          const role = inferOfferingRole(entity.entity_kind, corpus);
+          const inferredRole = inferOfferingRole(entity.entity_kind, corpus);
+          const role: CapabilityRole = inferredRole === 'unknown' ? 'complete_offering' : inferredRole;
 
           // 1) Match against existing workspace capability concepts using evidence-backed text
           for (const concept of workspaceConcepts) {
@@ -583,7 +616,7 @@ export class KnowledgeCapabilityService {
     ws: string,
     query: string,
     projection: Projection,
-    options?: { asOf?: string; limit?: number; includeRoles?: CapabilityRole[] },
+    options?: { asOf?: string; limit?: number; includeRoles?: CapabilityRole[]; entityKinds?: string[] },
   ): Promise<CapabilityDiscoveryResult> {
     const variants = queryVariants(query);
     const queryNorms = variants.map((v) => normalizeText(v)).filter(Boolean);
@@ -754,6 +787,7 @@ export class KnowledgeCapabilityService {
               AND (ec.effective_to IS NULL OR ec.effective_to >= ${asOf}::timestamptz)
               ${projection === 'buyer' ? sql`AND e.visibility <> 'internal_only'` : sql``}
               ${options?.includeRoles?.length ? sql`AND ec.role = ANY(${textArray(options.includeRoles)})` : sql``}
+              ${options?.entityKinds?.length ? sql`AND e.entity_kind = ANY(${textArray(options.entityKinds)})` : sql``}
             LIMIT ${limit * 2}`,
       );
 

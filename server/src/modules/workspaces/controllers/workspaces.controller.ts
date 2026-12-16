@@ -31,6 +31,7 @@ const updateSchema = z
   .refine((v) => v.name !== undefined || v.businessType !== undefined, { message: 'Nothing to update' });
 const roleSchema = z.object({ role: z.enum(['owner', 'admin', 'member']) });
 const transferSchema = z.object({ userId: uuid });
+const deleteWorkspaceSchema = z.object({ confirm: z.string().trim().min(1).max(120) });
 const inviteSchema = z.object({
   email: z.string().trim().min(3).max(254),
   role: z.enum(['admin', 'member']).default('member'),
@@ -79,6 +80,18 @@ export class WorkspacesController {
     @Req() request: FastifyRequest,
   ) {
     return this.workspaces.update(user, access, body, requestIdOf(request));
+  }
+
+  @RequireWorkspace('workspace.delete')
+  @Delete(':workspaceId')
+  @HttpCode(200)
+  deleteOrganization(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Body({ schema: deleteWorkspaceSchema }) body: z.infer<typeof deleteWorkspaceSchema>,
+    @Req() request: FastifyRequest,
+  ) {
+    return this.workspaces.deleteOrganization(user, access, body.confirm, requestIdOf(request));
   }
 
   @RequireWorkspace('audit.read')
@@ -148,6 +161,7 @@ export class WorkspacesController {
   }
 
   @RequireWorkspace('invitations.manage')
+  @Throttle(invitationThrottle())
   @Delete(':workspaceId/invitations/:invitationId')
   revokeInvitation(
     @CurrentUser() user: AuthContext,
@@ -156,5 +170,18 @@ export class WorkspacesController {
     @Req() request: FastifyRequest,
   ) {
     return this.invitations.revoke(access, user.userId, invitationId, requestIdOf(request));
+  }
+
+  @RequireWorkspace('invitations.manage')
+  @Throttle(invitationThrottle())
+  @Post(':workspaceId/invitations/:invitationId/resend')
+  @HttpCode(200)
+  resendInvitation(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('invitationId', { schema: uuid }) invitationId: string,
+    @Req() request: FastifyRequest,
+  ) {
+    return this.invitations.resend(access, user.userId, invitationId, requestIdOf(request));
   }
 }

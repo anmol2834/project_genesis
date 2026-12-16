@@ -39,6 +39,11 @@ export interface CognitoCodeDelivery {
   DeliveryMedium?: string;
 }
 
+export interface CognitoMfaStatus {
+  PreferredMfaSetting?: string;
+  UserMFASettingList?: string[];
+}
+
 /**
  * Minimal client for the Cognito user-pool operations that are designed to be
  * called with only the app client ID (+ SECRET_HASH): no AWS credentials are
@@ -321,6 +326,46 @@ export class CognitoPasswordService {
       Username: email,
       ConfirmationCode: code,
       Password: password,
+    });
+  }
+
+  getUserMfaStatus(accessToken: string) {
+    return this.call<CognitoMfaStatus>('GetUser', {
+      AccessToken: accessToken,
+    });
+  }
+
+  associateSoftwareToken(accessToken: string) {
+    return this.call<{ SecretCode?: string }>('AssociateSoftwareToken', {
+      AccessToken: accessToken,
+    });
+  }
+
+  verifySoftwareToken(
+    accessToken: string,
+    userCode: string,
+    friendlyDeviceName = 'ProxiPilot Authenticator',
+  ) {
+    return this.call<{ Status?: string }>('VerifySoftwareToken', {
+      AccessToken: accessToken,
+      UserCode: userCode,
+      FriendlyDeviceName: friendlyDeviceName,
+    });
+  }
+
+  setUserMfaPreference(
+    accessToken: string,
+    opts: {
+      softwareToken?: { Enabled: boolean; PreferredMfa: boolean };
+      sms?: { Enabled: boolean; PreferredMfa: boolean };
+      email?: { Enabled: boolean; PreferredMfa: boolean };
+    },
+  ) {
+    return this.call<Record<string, never>>('SetUserMFAPreference', {
+      AccessToken: accessToken,
+      ...(opts.softwareToken ? { SoftwareTokenMfaSettings: opts.softwareToken } : {}),
+      ...(opts.sms ? { SMSMfaSettings: opts.sms } : {}),
+      ...(opts.email ? { EmailMfaSettings: opts.email } : {}),
     });
   }
 

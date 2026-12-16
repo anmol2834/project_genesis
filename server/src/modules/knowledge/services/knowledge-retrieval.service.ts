@@ -30,12 +30,17 @@ import {
   type MeasureEvaluationResult,
   type MeasurePredicate,
 } from '../domain/measure-registry.js';
+import {
+  type PriceObservationCandidate,
+  selectEligiblePriceObservations,
+} from '../../pricing/dto/pricing.contracts.js';
 import { queryVariants } from '../domain/transliterate.js';
 import { type BillingBasis, type Currency, normalizeText, parseDuration } from '../domain/values.js';
 import { one, q, slices, textArray, type Tx, uuidArray } from '../knowledge.db.js';
 import {
   type CapabilityDiscoveryHit,
   type CapabilityRole,
+  inferOfferingRole,
   KnowledgeCapabilityService,
 } from './knowledge-capability.service.js';
 
@@ -449,6 +454,7 @@ export class KnowledgeRetrievalService {
         unit: string | null;
         min_quantity: string | null;
         reservations_deducted: boolean | null;
+        valid_from: string | null;
         valid_to: string | null;
         observed_at: string;
         evidence_id: string;
@@ -459,7 +465,7 @@ export class KnowledgeRetrievalService {
           tx,
           sql`SELECT DISTINCT ON (o.entity_id, o.observation_kind, coalesce(o.price_list_scope, ''), coalesce(o.min_quantity, 0))
                 o.entity_id, o.observation_kind, o.value_state, o.amount::text, o.currency, o.basis, o.price_list_scope AS scope,
-                o.quantity::text, o.unit, o.min_quantity::text, o.reservations_deducted, o.valid_to, o.observed_at, o.evidence_id
+                o.quantity::text, o.unit, o.min_quantity::text, o.reservations_deducted, o.valid_from, o.valid_to, o.observed_at, o.evidence_id
               FROM knowledge_commercial_observations o
               WHERE o.workspace_id = ${ws} AND o.entity_id = ANY(${uuidArray(idBatch)}) AND o.is_current
                 AND o.observation_kind IN ('price', 'stock_sellable', 'stock_physical') AND ${obsVisible('o', projection)}
@@ -500,6 +506,7 @@ export class KnowledgeRetrievalService {
             currency: x.currency,
             basis: x.basis,
             minQuantity: x.min_quantity,
+            validFrom: x.valid_from,
             validTo: x.valid_to,
             observedAt: x.observed_at,
             evidenceId: x.evidence_id,
@@ -569,23 +576,23 @@ export class KnowledgeRetrievalService {
 
     if (families.length && !variants.length) {
       const children = await this.run(ws, (tx) =>
-        q<{ id: string; entity_key: string; title: string }>(
+        q<{ id: string; entity_kind: string; entity_key: string; title: string }>(
           tx,
-          sql`SELECT v.id, v.entity_key, v.title FROM knowledge_entities v WHERE v.workspace_id = ${ws} AND v.parent_entity_id = ${families[0].id}
+          sql`SELECT v.id, v.entity_kind, v.entity_key, v.title FROM knowledge_entities v WHERE v.workspace_id = ${ws} AND v.parent_entity_id = ${families[0].id}
               AND ${liveEntity('v', projection)} ORDER BY v.entity_key, v.id LIMIT 10`,
         ),
       );
       return {
         status: 'ambiguous' as const,
         reason: 'This name is a product family; choose a variant.',
-        candidates: children.map((c) => ({ entityId: c.id, code: c.entity_key, title: c.title })),
+        candidates: children.map((c) => ({ entityId: c.id, entityKind: c.entity_kind, code: c.entity_key, title: c.title })),
       };
     }
     if (variants.length !== 1 || (exact.length === 0 && variants.length === 1 && (candidates[0] as { score?: number }).score! < 0.6)) {
       return {
         status: 'ambiguous' as const,
         reason: variants.length > 1 ? 'Several items match.' : 'Only a similar name matched; confirm the item.',
-        candidates: variants.map((c) => ({ entityId: c.id, code: c.entity_key, title: c.title })),
+        candidates: variants.map((c) => ({ entityId: c.id, entityKind: c.entity_kind, code: c.entity_key, title: c.title })),
       };
     }
 
@@ -614,100 +621,91 @@ export class KnowledgeRetrievalService {
       ),
     );
 
-    const valued = rows.filter((r) => r.value_state === 'value' || r.value_state === 'zero');
-    if (!valued.length) {
+    const candidatesForPricing: PriceObservationCandidate[] = rows.map((r) => ({
+      valueState: r.value_state,
+      amount: r.amount,
+      currency: r.currency,
+      basis: r.basis,
+      priceListScope: r.price_list_scope,
+      minQuantity: r.min_quantity,
+      validFrom: r.valid_from,
+      validTo: r.valid_to,
+      observedAt: r.observed_at,
+      evidenceId: r.evidence_id,
+    }));
+
+    const outcome = selectEligiblePriceObservations(candidatesForPricing, {
+      asOfMs,
+      requestedQty,
+      buyerScope: options?.buyerScope ?? null,
+      staleAfterDays: STALE_PRICE_DAYS,
+    });
+
+    if (outcome.status === 'missing') {
       return {
         status: 'unknown' as const,
-        entity: { entityId: entity.id, code: entity.entity_key, title: entity.title },
+        entity: { entityId: entity.id, entityKind: entity.entity_kind, code: entity.entity_key, title: entity.title },
+      };
+    }
+    if (outcome.status === 'ineligible') {
+      return {
+        status: 'ineligible' as const,
+        reasonCode: outcome.reasonCode,
+        reason: outcome.reason,
+        entity: { entityId: entity.id, entityKind: entity.entity_kind, code: entity.entity_key, title: entity.title },
+      };
+    }
+    if (outcome.status === 'conflicting') {
+      return {
+        status: 'conflicting' as const,
+        reason: outcome.reason,
+        entity: { entityId: entity.id, entityKind: entity.entity_kind, code: entity.entity_key, title: entity.title },
+        conflicts: outcome.conflicts.map((c) => ({
+          amount: c.valueState === 'zero' ? '0' : c.amount,
+          currency: c.currency,
+          basis: c.basis,
+          scope: c.priceListScope,
+          minQuantity: c.minQuantity,
+          validTo: c.validTo,
+          observedAt: c.observedAt,
+          evidenceId: c.evidenceId,
+        })),
+      };
+    }
+    if (outcome.status === 'stale') {
+      return {
+        status: 'stale' as const,
+        staleReason: outcome.reason,
+        entity: { entityId: entity.id, entityKind: entity.entity_kind, code: entity.entity_key, title: entity.title },
+        price: {
+          amount: outcome.effectiveAmount,
+          currency: outcome.chosen.currency,
+          basis: outcome.chosen.basis,
+          scope: outcome.chosen.priceListScope,
+          minQuantity: outcome.chosen.minQuantity,
+          validTo: outcome.chosen.validTo,
+          observedAt: outcome.chosen.observedAt,
+          evidenceId: outcome.chosen.evidenceId,
+          lineTotal: null,
+          requestedQuantity: options?.quantity ?? null,
+        },
       };
     }
 
-    const isValidNow = (r: (typeof valued)[number]) =>
-      (!r.valid_from || new Date(r.valid_from).getTime() <= asOfMs) &&
-      (!r.valid_to || new Date(r.valid_to).getTime() >= asOfMs);
-
-    const activeRows = valued.filter(isValidNow);
-    const pool = activeRows.length ? activeRows : valued;
-
-    // Buyer / price-list scope selection
-    let scoped = pool;
-    if (options?.buyerScope) {
-      const scopeMatch = pool.filter((r) => (r.price_list_scope ?? '').toLowerCase() === options.buyerScope!.toLowerCase());
-      if (scopeMatch.length) scoped = scopeMatch;
-    } else {
-      const defaultScoped = pool.filter((r) => !r.price_list_scope || /^(default|standard|public|list|mrp|retail)$/i.test(r.price_list_scope));
-      if (defaultScoped.length) scoped = defaultScoped;
-    }
-
-    // Quantity tier selection (highest eligible min_quantity <= requestedQty)
-    let tierPool = scoped;
-    if (requestedQty && requestedQty.isFinite()) {
-      const eligible = scoped.filter((r) => !r.min_quantity || new Decimal(r.min_quantity).lessThanOrEqualTo(requestedQty));
-      if (eligible.length) {
-        const bestMin = eligible.reduce((max, r) => {
-          const m = r.min_quantity ? new Decimal(r.min_quantity) : new Decimal(0);
-          return m.greaterThan(max) ? m : max;
-        }, new Decimal(0));
-        tierPool = eligible.filter((r) => (r.min_quantity ? new Decimal(r.min_quantity) : new Decimal(0)).equals(bestMin));
-      }
-    }
-
-    // Detect conflicting equally-applicable active prices (different amount/currency/basis at same scope & tier)
-    const distinctSignatures = new Map<string, (typeof tierPool)[number]>();
-    for (const r of tierPool) {
-      const amt = r.value_state === 'zero' ? '0' : r.amount ? new Decimal(r.amount).toString() : '';
-      const sig = `${amt}|${r.currency ?? ''}|${r.basis ?? ''}|${r.price_list_scope ?? ''}`;
-      if (!distinctSignatures.has(sig)) distinctSignatures.set(sig, r);
-    }
-    const uniqueCandidates = [...distinctSignatures.values()];
-    if (uniqueCandidates.length > 1) {
-      const scopes = new Set(uniqueCandidates.map((c) => c.price_list_scope ?? 'default'));
-      // If multiple rows disagree within the same scope/tier (or ambiguous distinct price lists), report conflict!
-      if (scopes.size === 1 || !options?.buyerScope) {
-        return {
-          status: 'conflicting' as const,
-          reason:
-            scopes.size > 1
-              ? 'Multiple price lists apply to this item; specify the buyer price tier or contract.'
-              : 'Conflicting current prices exist in published sources; hold for reviewer confirmation.',
-          entity: { entityId: entity.id, code: entity.entity_key, title: entity.title },
-          conflicts: uniqueCandidates.map((c) => ({
-            amount: c.value_state === 'zero' ? '0' : c.amount,
-            currency: c.currency,
-            basis: c.basis,
-            scope: c.price_list_scope,
-            minQuantity: c.min_quantity,
-            validTo: c.valid_to,
-            observedAt: c.observed_at,
-            evidenceId: c.evidence_id,
-          })),
-        };
-      }
-    }
-
-    const price = tierPool[0];
-    const expired = Boolean(price.valid_to && new Date(price.valid_to).getTime() < asOfMs);
-    const old = asOfMs - new Date(price.observed_at).getTime() > STALE_PRICE_DAYS * 86_400_000;
-    const effectiveAmount = price.value_state === 'zero' ? '0' : price.amount;
-    const lineTotal =
-      requestedQty && effectiveAmount !== null && !expired
-        ? new Decimal(effectiveAmount).times(requestedQty).toString()
-        : null;
-
     return {
-      status: expired || old ? ('stale' as const) : ('ok' as const),
-      staleReason: expired ? 'Price validity has ended' : old ? `Last reported more than ${STALE_PRICE_DAYS} days ago` : null,
-      entity: { entityId: entity.id, code: entity.entity_key, title: entity.title },
+      status: 'ok' as const,
+      staleReason: null,
+      entity: { entityId: entity.id, entityKind: entity.entity_kind, code: entity.entity_key, title: entity.title },
       price: {
-        amount: effectiveAmount,
-        currency: price.currency,
-        basis: price.basis,
-        scope: price.price_list_scope,
-        minQuantity: price.min_quantity,
-        validTo: price.valid_to,
-        observedAt: price.observed_at,
-        evidenceId: price.evidence_id,
-        lineTotal,
+        amount: outcome.effectiveAmount,
+        currency: outcome.chosen.currency,
+        basis: outcome.chosen.basis,
+        scope: outcome.chosen.priceListScope,
+        minQuantity: outcome.chosen.minQuantity,
+        validTo: outcome.chosen.validTo,
+        observedAt: outcome.chosen.observedAt,
+        evidenceId: outcome.chosen.evidenceId,
+        lineTotal: outcome.lineTotal,
         requestedQuantity: options?.quantity ?? null,
       },
     };
@@ -755,7 +753,10 @@ export class KnowledgeRetrievalService {
 
   /* ---------------- “Kya is variant ki 1,000 units available hain?” ----- */
 
-  async availability(ws: string, input: { entityId?: string; query?: string; quantity: string; projection: Projection }) {
+  async availability(
+    ws: string,
+    input: { entityId?: string; query?: string; quantity: string; projection: Projection; location?: string },
+  ) {
     let entityId = input.entityId ?? null;
     if (!entityId && input.query) {
       const c = await this.resolve(ws, input.query, input.projection, ['product_variant', 'service_offering']);
@@ -773,6 +774,63 @@ export class KnowledgeRetrievalService {
         sql`SELECT e.id, e.entity_kind, e.entity_key, e.title FROM knowledge_entities e WHERE e.workspace_id = ${ws} AND e.id = ${entityId} AND ${liveEntity('e', input.projection)}`,
       );
       if (!entity) return { status: 'not_found' as const };
+      // Check human-verified / ERP current stock projections first (scoped to location when specified, checking freshness!)
+      const locFilter = input.location ? sql`AND location = ${input.location}` : sql``;
+      const verifiedProj = await one<{
+        quantity: string;
+        unit: string;
+        location: string;
+        basis: string;
+        source_kind: string;
+        verified_at: string;
+        freshness_hours: number;
+        observation_id: string;
+        conflict_flagged: boolean;
+      }>(
+        tx,
+        sql`SELECT quantity::text, unit, location, basis, source_kind, verified_at, freshness_hours, observation_id, conflict_flagged
+            FROM stock_current_projections
+            WHERE workspace_id = ${ws} AND entity_id = ${entity.id} ${locFilter}
+            ORDER BY (basis = 'available_to_sell') DESC, verified_at DESC
+            LIMIT 1`,
+      );
+      if (verifiedProj) {
+        const qty = new Decimal(verifiedProj.quantity);
+        const requested = new Decimal(input.quantity);
+        const isPhysicalOnly = verifiedProj.basis === 'physical_on_hand';
+        const freshnessMs = (verifiedProj.freshness_hours ?? 24) * 3_600_000;
+        const isStale = Date.now() - new Date(verifiedProj.verified_at).getTime() > freshnessMs;
+        const status: 'sufficient' | 'insufficient' | 'on_hand_only' | 'stale' = isStale
+          ? 'stale'
+          : qty.lessThan(requested)
+            ? 'insufficient'
+            : isPhysicalOnly
+              ? 'on_hand_only'
+              : 'sufficient';
+        return {
+          status,
+          entity: { entityId: entity.id, code: entity.entity_key, title: entity.title },
+          requested: input.quantity,
+          quantity: verifiedProj.quantity,
+          unit: verifiedProj.unit,
+          location: verifiedProj.location,
+          basis:
+            verifiedProj.basis === 'available_to_sell'
+              ? `verified sellable (${verifiedProj.source_kind.replace(/_/g, ' ')})`
+              : verifiedProj.basis === 'service_capacity'
+                ? 'verified service capacity'
+                : 'physical on hand (reservations NOT deducted)',
+          observedAt: verifiedProj.verified_at,
+          evidenceId: verifiedProj.observation_id,
+          caveat: verifiedProj.conflict_flagged
+            ? 'Manual stock verification conflicts with ERP stock; reconcile before committing.'
+            : isStale
+              ? `Stock verification is stale (older than ${verifiedProj.freshness_hours ?? 24}h); re-verify before promising fulfillment.`
+              : isPhysicalOnly
+                ? 'Physical on-hand stock only; reserved units are not deducted.'
+                : null,
+        };
+      }
       const kinds = entity.entity_kind === 'service_offering' ? ['service_capacity'] : ['stock_sellable', 'stock_physical'];
       const rows = await q<{
         observation_kind: string;
@@ -1060,7 +1118,7 @@ export class KnowledgeRetrievalService {
       asOf?: string;
     },
   ): Promise<DiscoverResult> {
-    const k = Math.min(50, Math.max(1, input.k ?? MAX_DIVERSE_CANDIDATES));
+    const k = Math.min(200, Math.max(1, input.k ?? MAX_DIVERSE_CANDIDATES));
     const model = this.ai.embeddingModel;
     const timeoutMs = input.routeTimeoutMs ?? 8_000;
     const variants = queryVariants(input.query);
@@ -1113,6 +1171,7 @@ export class KnowledgeRetrievalService {
           const res = await this.capabilities.discoverByNeed(ws, passVariants.join(' '), input.projection, {
             asOf: input.asOf,
             limit: MAX_DIVERSE_CANDIDATES,
+            entityKinds: input.entityKinds,
           });
           routes.push({
             route: 'capability',
@@ -1917,6 +1976,372 @@ export class KnowledgeRetrievalService {
           evidenceId: o.evidence_id,
           sourceVersionId: o.source_version_id,
         })),
+      };
+    });
+  }
+
+  /**
+   * Exhaustive indexed SQL min/max price resolver across the FULL comparable
+   * authorized catalog set (Section 5 & 10).
+   *
+   * Never computes a catalogue extreme from a top-K semantic shortlist:
+   *  - Scans all active entities matching the category/topic terms independently
+   *    of model name.
+   *  - Resolves explicit approved `entity_capabilities.role` ahead of heuristics.
+   *  - Excludes spare parts, components and accessories unless explicitly requested.
+   *  - Never lets an unclassified generic `product_variant` silently prove
+   *    `complete_equipment`; reports unclassified/missing/conflicting counts in
+   *    the returned AggregateProofReceipt.
+   *  - Uses the exact same `selectEligiblePriceObservations` price resolver as
+   *    quotation, with deterministic tie breaking.
+   */
+  async findExtremePriceInScope(
+    ws: string,
+    input: {
+      topicQuery: string;
+      direction: 'min' | 'max';
+      projection: Projection;
+      requireCompleteEquipment?: boolean;
+      includeSpares?: boolean;
+      currency?: string | null;
+      basis?: string | null;
+      buyerScope?: string | null;
+      quantity?: string | null;
+      asOf?: string;
+    },
+  ): Promise<{
+    winners: Array<{
+      entityId: string;
+      code: string;
+      title: string;
+      entityKind: string;
+      priceAmount: string;
+      currency: string;
+      basis: string;
+      evidenceId: string;
+      sourceVersionId: string | null;
+      observedAt: string;
+      roleProven: string;
+    }>;
+    allRanked: Array<{
+      entityId: string;
+      code: string;
+      title: string;
+      entityKind: string;
+      priceAmount: string;
+      currency: string;
+      basis: string;
+      evidenceId: string;
+      sourceVersionId: string | null;
+    }>;
+    proof: {
+      kind: 'min_price' | 'max_price';
+      scopeLabel: string;
+      categoryFilter: string | null;
+      roleFilter: string | null;
+      verifiedCount: number;
+      missingPriceCount: number;
+      conflictingCount: number;
+      unclassifiedCount: number;
+      excludedSparesCount: number;
+      completeCoverage: boolean;
+      winnerEntityId: string | null;
+      winnerCode: string | null;
+      winnerPriceAmount: string | null;
+      currency: string | null;
+      asOf: string;
+    };
+  }> {
+    const asOfIso = input.asOf ?? new Date().toISOString();
+    const asOfMs = new Date(asOfIso).getTime();
+    const reqQty = input.quantity ? new Decimal(input.quantity) : null;
+
+    // Extract meaningful category/topic terms (strip superlative & filler words)
+    const stripped = normalizeText(input.topicQuery)
+      .replace(
+        /\b(cheapest|lowest|highest|most|expensive|costliest|priced|price|rate|cost|complete|finished|equipment|unit|units|machine|sabse|sasta|sasti|saste|mehnga|kam|zyada|find|show|give|me|the|a|an|in|our|catalog|catalogue|what|is|are|which|for|please|pls|available|listed)\b/g,
+        ' ',
+      )
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const topicTokens = stripped
+      .split(/\s+/)
+      .filter((t) => t.length >= 2)
+      .slice(0, 6);
+
+    return this.run(ws, async (tx) => {
+      // 1) Exhaustively scan active authorized product/service entities matching all topic tokens across title, summary, facts, aliases, or capability labels
+      const tokenFilters = topicTokens.map((tok) => {
+        const pat = `%${tok}%`;
+        return sql`(
+          lower(e.title) LIKE ${pat}
+          OR lower(e.summary) LIKE ${pat}
+          OR EXISTS (
+            SELECT 1 FROM knowledge_facts f
+            WHERE f.workspace_id = e.workspace_id AND f.entity_id = e.id AND f.is_current
+              AND lower(COALESCE(f.value_text, '')) LIKE ${pat}
+          )
+          OR EXISTS (
+            SELECT 1 FROM entity_capabilities ec
+            JOIN capability_concepts cc ON cc.workspace_id = ec.workspace_id AND cc.id = ec.concept_id
+            WHERE ec.workspace_id = e.workspace_id AND ec.entity_id = e.id AND ec.review_state = 'approved'
+              AND (lower(cc.label) LIKE ${pat} OR lower(cc.object_noun) LIKE ${pat})
+          )
+        )`;
+      });
+
+      const whereTokens = tokenFilters.length > 0 ? sql`AND ${sql.join(tokenFilters, sql` AND `)}` : sql``;
+
+      const entities = await q<{
+        id: string;
+        entity_kind: string;
+        entity_key: string;
+        title: string;
+        summary: string;
+        source_version_id: string | null;
+      }>(
+        tx,
+        sql`SELECT e.id, e.entity_kind, e.entity_key, e.title, e.summary, e.source_version_id
+            FROM knowledge_entities e
+            JOIN knowledge_sources s ON s.workspace_id = e.workspace_id AND s.id = e.owner_source_id
+            WHERE e.workspace_id = ${ws}
+              AND e.status = 'active'
+              AND s.deleted_at IS NULL
+              AND e.entity_kind IN ('product_variant', 'service_offering')
+              ${input.projection === 'buyer' ? sql`AND e.visibility <> 'internal_only' AND s.visibility <> 'internal_only'` : sql``}
+              ${whereTokens}
+            ORDER BY e.entity_key ASC, e.id ASC`,
+      );
+
+      if (entities.length === 0) {
+        return {
+          winners: [],
+          allRanked: [],
+          proof: {
+            kind: input.direction === 'min' ? 'min_price' : 'max_price',
+            scopeLabel: stripped || input.topicQuery,
+            categoryFilter: stripped || null,
+            roleFilter: input.requireCompleteEquipment ? 'complete_equipment' : null,
+            verifiedCount: 0,
+            missingPriceCount: 0,
+            conflictingCount: 0,
+            unclassifiedCount: 0,
+            excludedSparesCount: 0,
+            completeCoverage: true,
+            winnerEntityId: null,
+            winnerCode: null,
+            winnerPriceAmount: null,
+            currency: input.currency ?? null,
+            asOf: asOfIso,
+          },
+        };
+      }
+
+      const entityIds = entities.map((e) => e.id);
+
+      // 2) Batch load approved structured roles + role facts + all current price observations
+      const [capRows, roleFactRows, priceRows] = await Promise.all([
+        q<{ entity_id: string; role: CapabilityRole; polarity: string }>(
+          tx,
+          sql`SELECT entity_id, role, polarity
+              FROM entity_capabilities
+              WHERE workspace_id = ${ws} AND entity_id = ANY(${uuidArray(entityIds)})
+                AND review_state = 'approved'`,
+        ),
+        q<{ entity_id: string; field_key: string; value_text: string | null }>(
+          tx,
+          sql`SELECT entity_id, field_key, value_text
+              FROM knowledge_facts
+              WHERE workspace_id = ${ws} AND entity_id = ANY(${uuidArray(entityIds)}) AND is_current
+                AND (lower(field_key) IN ('role','offering_role','product_role','item_type','category','classification','product.category','product.role')
+                     OR lower(field_key) LIKE '%role%' OR lower(field_key) LIKE '%type%')`,
+        ),
+        q<{
+          entity_id: string;
+          value_state: string;
+          amount: string | null;
+          currency: string | null;
+          basis: string | null;
+          price_list_scope: string | null;
+          min_quantity: string | null;
+          valid_from: string | null;
+          valid_to: string | null;
+          observed_at: string;
+          evidence_id: string;
+          source_version_id: string | null;
+        }>(
+          tx,
+          sql`SELECT entity_id, value_state, amount::text, currency, basis, price_list_scope,
+                     min_quantity::text, valid_from, valid_to, observed_at, evidence_id, source_version_id
+              FROM knowledge_commercial_observations o
+              WHERE o.workspace_id = ${ws} AND o.entity_id = ANY(${uuidArray(entityIds)})
+                AND o.is_current AND o.observation_kind IN ('price', 'service_rate')
+                AND ${obsVisible('o', input.projection)}`,
+        ),
+      ]);
+
+      const capsByEntity = new Map<string, CapabilityRole[]>();
+      for (const r of capRows) {
+        if (r.polarity === 'excludes') continue;
+        const list = capsByEntity.get(r.entity_id) ?? [];
+        list.push(r.role);
+        capsByEntity.set(r.entity_id, list);
+      }
+      const roleFactsByEntity = new Map<string, string[]>();
+      for (const f of roleFactRows) {
+        if (!f.value_text) continue;
+        const list = roleFactsByEntity.get(f.entity_id) ?? [];
+        list.push(f.value_text);
+        roleFactsByEntity.set(f.entity_id, list);
+      }
+      const pricesByEntity = new Map<string, PriceObservationCandidate[]>();
+      for (const p of priceRows) {
+        const list = pricesByEntity.get(p.entity_id) ?? [];
+        list.push({
+          valueState: p.value_state,
+          amount: p.amount,
+          currency: p.currency,
+          basis: p.basis,
+          priceListScope: p.price_list_scope,
+          minQuantity: p.min_quantity,
+          validFrom: p.valid_from,
+          validTo: p.valid_to,
+          observedAt: p.observed_at,
+          evidenceId: p.evidence_id,
+          sourceVersionId: p.source_version_id,
+        });
+        pricesByEntity.set(p.entity_id, list);
+      }
+
+      const SPARE_ROLES = new Set(['spare_part', 'component', 'accessory']);
+      const COMPLETE_ROLES = new Set(['complete_equipment', 'complete_offering']);
+
+      let missingPriceCount = 0;
+      let conflictingCount = 0;
+      let unclassifiedCount = 0;
+      let excludedSparesCount = 0;
+
+      const eligible: Array<{
+        entityId: string;
+        code: string;
+        title: string;
+        entityKind: string;
+        priceAmount: string;
+        currency: string;
+        basis: string;
+        evidenceId: string;
+        sourceVersionId: string | null;
+        observedAt: string;
+        roleProven: string;
+      }> = [];
+
+      for (const entity of entities) {
+        const approvedRoles = capsByEntity.get(entity.id) ?? [];
+        const factTexts = roleFactsByEntity.get(entity.id) ?? [];
+        const corpus = `${entity.title} ${entity.summary} ${factTexts.join(' ')}`;
+
+        // 1) Resolve structured authoritative role ahead of heuristics
+        let resolvedRole: string = 'unknown';
+        if (approvedRoles.length > 0) {
+          const hasComplete = approvedRoles.some((r) => COMPLETE_ROLES.has(r));
+          const hasSpare = approvedRoles.some((r) => SPARE_ROLES.has(r));
+          if (hasComplete && hasSpare) {
+            resolvedRole = 'unknown'; // contradictory classifications -> unknown
+          } else if (hasComplete) {
+            resolvedRole = 'complete_equipment';
+          } else if (hasSpare) {
+            resolvedRole = approvedRoles.find((r) => SPARE_ROLES.has(r)) ?? 'spare_part';
+          } else {
+            resolvedRole = approvedRoles[0];
+          }
+        } else {
+          // Check structured role facts explicitly ("complete_equipment", "finished_good", "spare_part", etc.)
+          const joinedFacts = factTexts.join(' ').toLowerCase();
+          if (/\b(spare[_\s]?part|accessory|component)\b/.test(joinedFacts) && !/\b(complete[_\s]?equipment|finished[_\s]?good)\b/.test(joinedFacts)) {
+            resolvedRole = 'spare_part';
+          } else if (/\b(complete[_\s]?equipment|finished[_\s]?good|complete[_\s]?unit)\b/.test(joinedFacts) && !/\b(spare[_\s]?part|accessory|component)\b/.test(joinedFacts)) {
+            resolvedRole = 'complete_equipment';
+          } else {
+            resolvedRole = inferOfferingRole(entity.entity_kind, corpus);
+          }
+        }
+
+        if (!input.includeSpares && SPARE_ROLES.has(resolvedRole)) {
+          excludedSparesCount += 1;
+          continue;
+        }
+
+        if (input.requireCompleteEquipment && !COMPLETE_ROLES.has(resolvedRole)) {
+          // Generic product_variant without explicit proof cannot prove complete equipment!
+          unclassifiedCount += 1;
+          continue;
+        }
+
+        const obs = pricesByEntity.get(entity.id) ?? [];
+        const outcome = selectEligiblePriceObservations(obs, {
+          asOfMs,
+          requestedQty: reqQty,
+          buyerScope: input.buyerScope ?? null,
+          requestedCurrency: input.currency ?? null,
+          requestedBasis: input.basis ?? null,
+        });
+
+        if (outcome.status === 'resolved') {
+          eligible.push({
+            entityId: entity.id,
+            code: entity.entity_key,
+            title: entity.title,
+            entityKind: entity.entity_kind,
+            priceAmount: outcome.effectiveAmount,
+            currency: outcome.chosen.currency ?? 'INR',
+            basis: outcome.chosen.basis ?? 'per_unit',
+            evidenceId: outcome.chosen.evidenceId,
+            sourceVersionId: outcome.chosen.sourceVersionId ?? entity.source_version_id,
+            observedAt: outcome.chosen.observedAt,
+            roleProven: resolvedRole,
+          });
+        } else if (outcome.status === 'conflicting') {
+          conflictingCount += 1;
+        } else {
+          missingPriceCount += 1;
+        }
+      }
+
+      // Deterministic sort by Decimal price (ASC for min, DESC for max), tie-breaking by code then entityId
+      eligible.sort((a, b) => {
+        const cmp = new Decimal(a.priceAmount).comparedTo(new Decimal(b.priceAmount));
+        if (cmp !== 0) return input.direction === 'min' ? cmp : -cmp;
+        const codeCmp = a.code.localeCompare(b.code);
+        return codeCmp !== 0 ? codeCmp : a.entityId.localeCompare(b.entityId);
+      });
+
+      const bestPrice = eligible[0]?.priceAmount ?? null;
+      const winners = bestPrice
+        ? eligible.filter((e) => new Decimal(e.priceAmount).equals(new Decimal(bestPrice)))
+        : [];
+      const completeCoverage = missingPriceCount === 0 && conflictingCount === 0 && unclassifiedCount === 0;
+
+      return {
+        winners,
+        allRanked: eligible.slice(0, 24),
+        proof: {
+          kind: input.direction === 'min' ? 'min_price' : 'max_price',
+          scopeLabel: stripped || input.topicQuery,
+          categoryFilter: stripped || null,
+          roleFilter: input.requireCompleteEquipment ? 'complete_equipment' : null,
+          verifiedCount: eligible.length,
+          missingPriceCount,
+          conflictingCount,
+          unclassifiedCount,
+          excludedSparesCount,
+          completeCoverage,
+          winnerEntityId: winners[0]?.entityId ?? null,
+          winnerCode: winners[0]?.code ?? null,
+          winnerPriceAmount: winners[0]?.priceAmount ?? null,
+          currency: winners[0]?.currency ?? input.currency ?? null,
+          asOf: asOfIso,
+        },
       };
     });
   }

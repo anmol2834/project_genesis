@@ -1,4 +1,5 @@
 import { Inject, Module, type OnModuleInit } from '@nestjs/common';
+import { DocumentsModule } from '../../infrastructure/documents/documents.module.js';
 import { StorageModule } from '../../infrastructure/storage/storage.module.js';
 import { ConversationAttachmentService } from '../conversations/services/conversation-attachment.service.js';
 import { KnowledgeCoreModule } from '../knowledge/knowledge-core.module.js';
@@ -8,7 +9,7 @@ import { RfqParserService } from './services/rfq-parser.service.js';
 import { RfqService } from './services/rfq.service.js';
 
 @Module({
-  imports: [KnowledgeCoreModule, StorageModule],
+  imports: [KnowledgeCoreModule, StorageModule, DocumentsModule],
   controllers: [RfqController],
   providers: [ConversationAttachmentService, RfqParserService, RfqService],
   exports: [ConversationAttachmentService, RfqParserService, RfqService],

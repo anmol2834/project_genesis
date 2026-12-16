@@ -1,11 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ConfigService } from '@nestjs/config';
-import type { AiService } from '../../../infrastructure/ai/ai.service.js';
 import type { DatabaseService } from '../../../infrastructure/database/database.service.js';
+import type { StorageService } from '../../../infrastructure/storage/storage.service.js';
 import type { ColumnModelService } from './column-model.service.js';
-import type { KnowledgeJobsService } from './knowledge-jobs.service.js';
 import { KnowledgeStagingService } from './knowledge-staging.service.js';
-import type { KnowledgeStorageService } from './knowledge-storage.service.js';
 
 function makeSnapshotRow(overrides: Record<string, unknown> = {}) {
   return {
@@ -49,11 +47,9 @@ describe('KnowledgeStagingService view telemetry', () => {
   it('exposes processing state atomically during auto-publish and transitions cleanly to search_ready', async () => {
     const staging = new KnowledgeStagingService(
       {} as DatabaseService,
-      {} as KnowledgeStorageService,
-      {} as KnowledgeJobsService,
-      {} as ColumnModelService,
+      {} as StorageService,
       { get: vi.fn((_k: string, d: unknown) => d) } as unknown as ConfigService,
-      { embeddingModel: 'text-embedding-3-small' } as unknown as AiService,
+      {} as ColumnModelService,
     );
 
     const runWith = async (snapshot: Record<string, unknown>, outcomes: Array<{ outcome: string; n: number }>) => {

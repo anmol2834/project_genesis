@@ -139,25 +139,32 @@ export class KnowledgeController {
 
   /* ------------------------------------------------------------ reads -- */
 
+  /** Lightweight boolean unlock check usable by all roles (never returns source names or records). */
   @RequireWorkspace('knowledge.read')
+  @Get('readiness')
+  readiness(@CurrentWorkspace() access: WorkspaceAccess) {
+    return this.read.readiness(access.workspaceId);
+  }
+
+  @RequireWorkspace('knowledge.manage')
   @Get('upload-limits')
   limits() {
     return this.uploads.limits();
   }
 
-  @RequireWorkspace('knowledge.read')
+  @RequireWorkspace('knowledge.manage')
   @Get('overview')
   overview(@CurrentUser() user: AuthContext, @CurrentWorkspace() access: WorkspaceAccess) {
     return this.read.overview(access.workspaceId, user.userId);
   }
 
-  @RequireWorkspace('knowledge.read')
+  @RequireWorkspace('knowledge.manage')
   @Get('sources')
   sources(@CurrentUser() user: AuthContext, @CurrentWorkspace() access: WorkspaceAccess, @Query({ schema: listSchema }) query: z.infer<typeof listSchema>) {
     return this.read.listSources(access.workspaceId, user.userId, query);
   }
 
-  @RequireWorkspace('knowledge.read')
+  @RequireWorkspace('knowledge.manage')
   @Get('sources/:sourceId')
   source(
     @CurrentUser() user: AuthContext,
@@ -168,13 +175,13 @@ export class KnowledgeController {
     return this.read.sourceDetail(access.workspaceId, user.userId, sourceId, query.page, query.pageSize, query.search);
   }
 
-  @RequireWorkspace('knowledge.read')
+  @RequireWorkspace('knowledge.manage')
   @Get('imports/:importId')
   importRun(@CurrentUser() user: AuthContext, @CurrentWorkspace() access: WorkspaceAccess, @Param('importId', { schema: uuid }) importId: string) {
     return this.staging.getView(access.workspaceId, user.userId, importId);
   }
 
-  @RequireWorkspace('knowledge.read')
+  @RequireWorkspace('knowledge.manage')
   @Get('index-status')
   indexStatus(@CurrentUser() user: AuthContext, @CurrentWorkspace() access: WorkspaceAccess) {
     return this.read.indexStatus(access.workspaceId, user.userId);
@@ -458,7 +465,7 @@ export class KnowledgeController {
     return ev;
   }
 
-  @RequireWorkspace('knowledge.read')
+  @RequireWorkspace('knowledge.manage')
   @Get('capabilities/concepts')
   listCapabilityConcepts(
     @CurrentWorkspace() access: WorkspaceAccess,

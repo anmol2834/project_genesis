@@ -6,10 +6,15 @@ export class ApiError extends HttpException {
     status: HttpStatus,
     readonly code: string,
     message: string,
+    readonly details?: Record<string, unknown>,
   ) {
-    super({ message, code, error: HttpStatus[status] ?? 'Error' }, status);
+    super({ message, code, error: HttpStatus[status] ?? 'Error', ...(details ? { details } : {}) }, status);
   }
 }
 
-export const apiError = (status: HttpStatus, code: string, message: string) =>
-  new ApiError(status, code, message);
+export const apiError = (
+  status: HttpStatus,
+  code: string,
+  message: string,
+  details?: Record<string, unknown>,
+) => new ApiError(status, code, message, details);

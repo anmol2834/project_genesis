@@ -2,10 +2,14 @@ import { HttpStatus, Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, desc, eq, gt, isNull, sql } from 'drizzle-orm';
 import { apiError } from '../../../common/utils/api-error.js';
-import { randomToken, sha256 } from '../../../common/utils/crypto.util.js';
+import { randomToken, safeEqual, sha256 } from '../../../common/utils/crypto.util.js';
 import type { AuthConfig } from '../../../config/auth.config.js';
 import { DatabaseService } from '../../../infrastructure/database/database.service.js';
-import { applyDbContext, pgErrorOf } from '../../../infrastructure/database/rls/tenant-context.js';
+import {
+  applyDbContext,
+  pgErrorOf,
+  type AppDatabase,
+} from '../../../infrastructure/database/rls/tenant-context.js';
 import {
   memberships,
   users,
@@ -14,6 +18,7 @@ import {
   type InvitableRole,
   type WorkspaceRole,
 } from '../../../infrastructure/database/schema/core.schema.js';
+import { MailService, type MailDeliveryChannel } from '../../../infrastructure/mail/mail.service.js';
 import type { AuthContext } from '../../identity/auth.types.js';
 import { denyReason } from '../capabilities.js';
 import type { WorkspaceAccess } from '../workspace.types.js';
@@ -22,6 +27,7 @@ import { runWorkspaceMutation } from './workspace-mutation.js';
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
 const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]+\.[^\s@]{2,}$/;
+const INVITE_RESEND_COOLDOWN_MS = 30_000;
 
 export type InvitationStatus = 'pending' | 'accepted' | 'revoked' | 'expired';
 
@@ -32,12 +38,6 @@ function statusOf(row: Pick<InvitationRow, 'acceptedAt' | 'revokedAt' | 'expires
   if (row.revokedAt) return 'revoked';
   if (row.expiresAt.getTime() <= Date.now()) return 'expired';
   return 'pending';
-}
-
-function maskEmail(email: string): string {
-  const [local, domain] = email.split('@');
-  if (!local || !domain) return '***';
-  return `${local[0]}${'*'.repeat(Math.max(1, Math.min(local.length - 1, 6)))}@${domain}`;
 }
 
 export function normalizeEmail(raw: string): string | null {
@@ -55,6 +55,8 @@ function toView(row: InvitationRow) {
     expiresAt: row.expiresAt.toISOString(),
     acceptedAt: row.acceptedAt?.toISOString() ?? null,
     revokedAt: row.revokedAt?.toISOString() ?? null,
+    lastSentAt: row.lastSentAt.toISOString(),
+    deliveryChannel: (row.deliveryChannel === 'dev_log' ? 'dev_log' : 'email') as MailDeliveryChannel,
   };
 }
 
@@ -64,15 +66,44 @@ export class InvitationsService {
     @Inject(DatabaseService) private readonly database: DatabaseService,
     @Inject(AuditService) private readonly audit: AuditService,
     @Inject(ConfigService) private readonly configService: ConfigService,
+    @Inject(MailService) private readonly mail: MailService,
   ) {}
 
   private get appOrigin(): string {
     return new URL(this.configService.get<string>('app.appOrigin', 'http://localhost:3000')).origin;
   }
 
+  private get authCfg(): AuthConfig {
+    return this.configService.getOrThrow<AuthConfig>('auth');
+  }
+
+  private async loadActorAndWorkspace(
+    tx: AppDatabase,
+    workspaceId: string,
+    actorUserId: string,
+  ): Promise<{ workspaceName: string; inviterName: string | null; inviterEmail: string | null }> {
+    const [ws] = await tx
+      .select({ name: workspaces.name })
+      .from(workspaces)
+      .where(eq(workspaces.id, workspaceId))
+      .limit(1);
+    const [actor] = await tx
+      .select({ displayName: users.displayName, email: users.email })
+      .from(users)
+      .where(eq(users.id, actorUserId))
+      .limit(1);
+    return {
+      workspaceName: ws?.name ?? 'Workspace',
+      inviterName: actor?.displayName ?? null,
+      inviterEmail: actor?.email ?? null,
+    };
+  }
+
   /**
    * Creates a single-use invitation bound to this workspace, one email address
-   * and one role. Returns the plaintext link exactly once; only its hash is stored.
+   * and one role, and dispatches the verification link directly to the email
+   * recipient via MailService. The secret token is never returned in the API
+   * response; acceptance requires verified identity matching via Cognito/Google.
    */
   async create(
     access: WorkspaceAccess,
@@ -82,87 +113,219 @@ export class InvitationsService {
   ) {
     const email = normalizeEmail(input.email);
     if (!email) throw apiError(HttpStatus.BAD_REQUEST, 'invalid_email', 'Enter a valid email address');
-    const ttlHours = this.configService.getOrThrow<AuthConfig>('auth').invitationTtlHours;
+    const ttlHours = this.authCfg.invitationTtlHours;
     const token = randomToken(32);
+    const expectedChannel: MailDeliveryChannel = this.mail.isSmtpActive ? 'email' : 'dev_log';
 
-    const row = await runWorkspaceMutation(this.database, access.workspaceId, actorUserId, async (tx, actorRole) => {
-      const denied = denyReason({ userId: actorUserId, role: actorRole }, null, { kind: 'invite', role: input.role });
-      if (denied) {
-        throw apiError(HttpStatus.FORBIDDEN, denied, 'Your role cannot send this invitation');
-      }
-
-      const [member] = await tx
-        .select({ userId: memberships.userId })
-        .from(memberships)
-        .innerJoin(users, eq(users.id, memberships.userId))
-        .where(
-          and(
-            eq(memberships.workspaceId, access.workspaceId),
-            sql`lower(${users.email}) = ${email}`,
-            eq(users.emailVerified, true),
-          ),
-        )
-        .limit(1);
-      if (member) {
-        throw apiError(HttpStatus.CONFLICT, 'already_member', 'That person is already a member');
-      }
-
-      // Re-inviting replaces the previous pending link (one open invitation per email).
-      const [pending] = await tx
-        .select()
-        .from(workspaceInvitations)
-        .where(
-          and(
-            eq(workspaceInvitations.workspaceId, access.workspaceId),
-            eq(workspaceInvitations.email, email),
-            isNull(workspaceInvitations.acceptedAt),
-            isNull(workspaceInvitations.revokedAt),
-          ),
-        )
-        .limit(1);
-      if (pending) {
-        const canReplace = !denyReason({ userId: actorUserId, role: actorRole }, null, {
-          kind: 'revoke_invitation',
-          role: pending.role as WorkspaceRole,
-        });
-        if (!canReplace) {
-          throw apiError(HttpStatus.CONFLICT, 'invitation_pending', 'An invitation for this email is already pending');
+    const result = await runWorkspaceMutation(
+      this.database,
+      access.workspaceId,
+      actorUserId,
+      async (tx, actorRole) => {
+        const denied = denyReason(
+          { userId: actorUserId, role: actorRole },
+          null,
+          { kind: 'invite', role: input.role },
+        );
+        if (denied) {
+          throw apiError(HttpStatus.FORBIDDEN, denied, 'Your role cannot send this invitation');
         }
-        await tx
-          .update(workspaceInvitations)
-          .set({ revokedAt: new Date(), revokedByUserId: actorUserId })
-          .where(eq(workspaceInvitations.id, pending.id));
-      }
 
-      const [created] = await tx
-        .insert(workspaceInvitations)
-        .values({
-          workspaceId: access.workspaceId,
-          email,
+        const [member] = await tx
+          .select({ userId: memberships.userId })
+          .from(memberships)
+          .innerJoin(users, eq(users.id, memberships.userId))
+          .where(
+            and(
+              eq(memberships.workspaceId, access.workspaceId),
+              sql`lower(${users.email}) = ${email}`,
+              eq(users.emailVerified, true),
+            ),
+          )
+          .limit(1);
+        if (member) {
+          throw apiError(HttpStatus.CONFLICT, 'already_member', 'That person is already a member');
+        }
+
+        // Re-inviting replaces any previous pending link (one open invitation per email).
+        const [pending] = await tx
+          .select()
+          .from(workspaceInvitations)
+          .where(
+            and(
+              eq(workspaceInvitations.workspaceId, access.workspaceId),
+              eq(workspaceInvitations.email, email),
+              isNull(workspaceInvitations.acceptedAt),
+              isNull(workspaceInvitations.revokedAt),
+            ),
+          )
+          .limit(1);
+        if (pending) {
+          const canReplace = !denyReason(
+            { userId: actorUserId, role: actorRole },
+            null,
+            { kind: 'revoke_invitation', role: pending.role as WorkspaceRole },
+          );
+          if (!canReplace) {
+            throw apiError(
+              HttpStatus.CONFLICT,
+              'invitation_pending',
+              'An invitation for this email is already pending',
+            );
+          }
+          await tx
+            .update(workspaceInvitations)
+            .set({ revokedAt: new Date(), revokedByUserId: actorUserId, otpHash: null })
+            .where(eq(workspaceInvitations.id, pending.id));
+        }
+
+        const expiresAt = new Date(Date.now() + ttlHours * 3600_000);
+        const now = new Date();
+        const [created] = await tx
+          .insert(workspaceInvitations)
+          .values({
+            workspaceId: access.workspaceId,
+            email,
+            role: input.role,
+            tokenHash: sha256(token),
+            invitedByUserId: actorUserId,
+            expiresAt,
+            lastSentAt: now,
+            deliveryChannel: expectedChannel,
+          })
+          .returning();
+
+        const info = await this.loadActorAndWorkspace(tx, access.workspaceId, actorUserId);
+        const mailResult = await this.mail.sendWorkspaceInvitation({
+          to: email,
+          workspaceName: info.workspaceName,
           role: input.role,
-          tokenHash: sha256(token),
-          invitedByUserId: actorUserId,
-          expiresAt: new Date(Date.now() + ttlHours * 3600_000),
-        })
-        .returning();
-      await this.audit.record(tx, {
-        workspaceId: access.workspaceId,
-        actorUserId,
-        action: 'invitation.created',
-        targetType: 'invitation',
-        targetId: created.id,
-        metadata: { role: input.role, replacedPrevious: Boolean(pending) },
-        requestId,
-      });
-      return created;
-    });
+          inviterName: info.inviterName,
+          inviterEmail: info.inviterEmail,
+          inviteUrl: `${this.appOrigin}/invite#token=${token}`,
+          expiresAt,
+        });
+
+        await this.audit.record(tx, {
+          workspaceId: access.workspaceId,
+          actorUserId,
+          action: 'invitation.created',
+          targetType: 'invitation',
+          targetId: created.id,
+          metadata: {
+            role: input.role,
+            replacedPrevious: Boolean(pending),
+            deliveryChannel: mailResult.delivery,
+          },
+          requestId,
+        });
+        return { row: created, delivery: mailResult.delivery };
+      },
+    );
 
     return {
-      invitation: toView(row),
-      // Email delivery is not configured in this phase: the inviter copies this
-      // link once. The token sits in the fragment so it never reaches server logs.
-      delivery: 'link' as const,
-      inviteUrl: `${this.appOrigin}/invite#token=${token}`,
+      invitation: toView(result.row),
+      delivery: result.delivery,
+    };
+  }
+
+  /**
+   * Rotates the single-use token (invalidating any old link) and emails a fresh
+   * verification link directly to the invited recipient's inbox.
+   */
+  async resend(
+    access: WorkspaceAccess,
+    actorUserId: string,
+    invitationId: string,
+    requestId?: string,
+  ) {
+    const ttlHours = this.authCfg.invitationTtlHours;
+    const token = randomToken(32);
+    const expectedChannel: MailDeliveryChannel = this.mail.isSmtpActive ? 'email' : 'dev_log';
+
+    const result = await runWorkspaceMutation(
+      this.database,
+      access.workspaceId,
+      actorUserId,
+      async (tx, actorRole) => {
+        const [row] = await tx
+          .select()
+          .from(workspaceInvitations)
+          .where(
+            and(
+              eq(workspaceInvitations.id, invitationId),
+              eq(workspaceInvitations.workspaceId, access.workspaceId),
+            ),
+          )
+          .for('update')
+          .limit(1);
+        if (!row) throw apiError(HttpStatus.NOT_FOUND, 'invitation_not_found', 'Invitation not found');
+
+        const denied = denyReason(
+          { userId: actorUserId, role: actorRole },
+          null,
+          { kind: 'revoke_invitation', role: row.role as WorkspaceRole },
+        );
+        if (denied) throw apiError(HttpStatus.FORBIDDEN, denied, 'Your role cannot resend this invitation');
+        if (row.acceptedAt || row.revokedAt) {
+          throw apiError(HttpStatus.CONFLICT, 'invitation_closed', 'This invitation is no longer pending');
+        }
+
+        const elapsedMs = Date.now() - row.lastSentAt.getTime();
+        if (elapsedMs < INVITE_RESEND_COOLDOWN_MS) {
+          const waitSec = Math.max(1, Math.ceil((INVITE_RESEND_COOLDOWN_MS - elapsedMs) / 1000));
+          throw apiError(
+            HttpStatus.TOO_MANY_REQUESTS,
+            'resend_cooldown',
+            `Please wait ${waitSec}s before resending this verification email`,
+          );
+        }
+
+        const expiresAt = new Date(Date.now() + ttlHours * 3600_000);
+        const now = new Date();
+        const [updated] = await tx
+          .update(workspaceInvitations)
+          .set({
+            tokenHash: sha256(token),
+            expiresAt,
+            otpHash: null,
+            otpExpiresAt: null,
+            otpAttempts: 0,
+            otpSentAt: null,
+            otpVerifiedAt: null,
+            lastSentAt: now,
+            deliveryChannel: expectedChannel,
+          })
+          .where(eq(workspaceInvitations.id, row.id))
+          .returning();
+
+        const info = await this.loadActorAndWorkspace(tx, access.workspaceId, actorUserId);
+        const mailResult = await this.mail.sendWorkspaceInvitation({
+          to: row.email,
+          workspaceName: info.workspaceName,
+          role: row.role as InvitableRole,
+          inviterName: info.inviterName,
+          inviterEmail: info.inviterEmail,
+          inviteUrl: `${this.appOrigin}/invite#token=${token}`,
+          expiresAt,
+        });
+
+        await this.audit.record(tx, {
+          workspaceId: access.workspaceId,
+          actorUserId,
+          action: 'invitation.resent',
+          targetType: 'invitation',
+          targetId: row.id,
+          metadata: { role: row.role, deliveryChannel: mailResult.delivery },
+          requestId,
+        });
+        return { row: updated, delivery: mailResult.delivery };
+      },
+    );
+
+    return {
+      invitation: toView(result.row),
+      delivery: result.delivery,
     };
   }
 
@@ -203,7 +366,7 @@ export class InvitationsService {
       }
       const [updated] = await tx
         .update(workspaceInvitations)
-        .set({ revokedAt: new Date(), revokedByUserId: actorUserId })
+        .set({ revokedAt: new Date(), revokedByUserId: actorUserId, otpHash: null })
         .where(eq(workspaceInvitations.id, row.id))
         .returning();
       await this.audit.record(tx, {
@@ -219,12 +382,17 @@ export class InvitationsService {
     });
   }
 
-  /** Public, read-only: opening a link never consumes it. */
-  async preview(token: string) {
+  /**
+   * Read-only invitation inspection. Unverified link holders only learn status
+   * and expiry — workspace details and target email are withheld until the
+   * caller proves ownership of the invited email via Cognito or Google sign-in.
+   */
+  async preview(token: string, caller?: AuthContext | null) {
     if (!TOKEN_RE.test(token)) {
       throw apiError(HttpStatus.NOT_FOUND, 'invitation_invalid', 'This invitation link is not valid');
     }
     const tokenHash = sha256(token);
+
     const row = await this.database.withContext({ invitationTokenHash: tokenHash }, async (tx) => {
       const [found] = await tx
         .select({
@@ -239,20 +407,40 @@ export class InvitationsService {
       return found ?? null;
     });
     if (!row) throw apiError(HttpStatus.NOT_FOUND, 'invitation_invalid', 'This invitation link is not valid');
+
     const status = statusOf(row.invitation);
+    const callerMatchesEmail = Boolean(
+      caller?.emailVerified && caller.email && safeEqual(caller.email, row.invitation.email),
+    );
+    const isPending = status === 'pending';
+
     return {
       status,
-      role: row.invitation.role as InvitableRole,
-      emailHint: maskEmail(row.invitation.email),
       expiresAt: row.invitation.expiresAt.toISOString(),
+      role: isPending ? (row.invitation.role as InvitableRole) : null,
+      invitedEmail: isPending ? row.invitation.email : null,
+      verifiedEmail: isPending && callerMatchesEmail ? row.invitation.email : null,
       workspace:
-        status === 'pending' && row.workspaceName && row.workspaceSlug
+        isPending && row.workspaceName && row.workspaceSlug
           ? { name: row.workspaceName, slug: row.workspaceSlug }
           : null,
+      callerSession: caller
+        ? {
+            signedIn: true,
+            email: caller.email,
+            emailVerified: caller.emailVerified,
+            matchesInvitedEmail: callerMatchesEmail,
+          }
+        : {
+            signedIn: false,
+            email: null,
+            emailVerified: false,
+            matchesInvitedEmail: false,
+          },
     };
   }
 
-  /** Pending invitations addressed to the caller's verified email. */
+  /** Pending invitations addressed to the caller's Cognito/Google-verified email. */
   async listForUser(user: AuthContext) {
     if (!user.emailVerified || !user.email) return [];
     return this.database.withContext({ userId: user.userId, verifiedEmail: user.email }, async (tx) => {
@@ -285,9 +473,9 @@ export class InvitationsService {
   }
 
   /**
-   * Consumes the invitation and creates the membership atomically. Accepting
-   * twice (retry, double click) by the same person is idempotent; it never
-   * creates a workspace.
+   * Consumes the invitation and creates the membership atomically ONLY when
+   * caller holds a server-verified Cognito/Google session whose verified email
+   * matches invitation.email.
    */
   async accept(
     user: AuthContext,
@@ -324,7 +512,6 @@ export class InvitationsService {
             throw apiError(HttpStatus.NOT_FOUND, 'invitation_invalid', 'This invitation link is not valid');
           }
 
-          // From here on the invitation's workspace is the tenant of this transaction.
           await applyDbContext(tx, { workspaceId: located.workspaceId });
           await tx
             .select({ id: workspaces.id })
@@ -347,7 +534,7 @@ export class InvitationsService {
           }
 
           if (invitation.acceptedAt) {
-            if (invitation.acceptedByUserId === user.userId) {
+            if (invitation.acceptedByUserId === user.userId && user.emailVerified) {
               return { workspace, role: invitation.role as WorkspaceRole, alreadyAccepted: true };
             }
             throw apiError(HttpStatus.GONE, 'invitation_used', 'This invitation has already been used');
@@ -365,7 +552,7 @@ export class InvitationsService {
               'Verify your email address with the sign-in provider, then try again',
             );
           }
-          if (user.email !== invitation.email) {
+          if (!safeEqual(user.email, invitation.email)) {
             throw apiError(
               HttpStatus.FORBIDDEN,
               'invitation_email_mismatch',
@@ -376,7 +563,12 @@ export class InvitationsService {
           const [existing] = await tx
             .select({ role: memberships.role })
             .from(memberships)
-            .where(and(eq(memberships.workspaceId, invitation.workspaceId), eq(memberships.userId, user.userId)))
+            .where(
+              and(
+                eq(memberships.workspaceId, invitation.workspaceId),
+                eq(memberships.userId, user.userId),
+              ),
+            )
             .limit(1);
           if (existing) {
             throw apiError(HttpStatus.CONFLICT, 'already_member', 'You are already a member of this workspace');
@@ -390,7 +582,11 @@ export class InvitationsService {
           });
           const [consumed] = await tx
             .update(workspaceInvitations)
-            .set({ acceptedAt: new Date(), acceptedByUserId: user.userId })
+            .set({
+              acceptedAt: new Date(),
+              acceptedByUserId: user.userId,
+              otpHash: null,
+            })
             .where(
               and(
                 eq(workspaceInvitations.id, invitation.id),

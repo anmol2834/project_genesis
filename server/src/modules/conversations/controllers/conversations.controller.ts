@@ -10,7 +10,14 @@ import type { AuthContext } from '../../identity/auth.types.js';
 import type { WorkspaceAccess } from '../../workspaces/workspace.types.js';
 import { type Audience, turnInputSchema, type TurnInput } from '../dto/conversation.contracts.js';
 import { ConversationAttachmentService } from '../services/conversation-attachment.service.js';
+import {
+  commitWorkflowActionSchema,
+  ConversationWorkflowService,
+  startQuoteFromSelectionSchema,
+} from '../services/conversation-workflow.service.js';
 import { ConversationService } from '../services/conversation.service.js';
+import { ResultSessionService } from '../services/result-session.service.js';
+import { actorScopeFromAccess } from '../thread-access.js';
 
 const uuid = z.string().uuid();
 const audienceSchema = z.enum(['buyer', 'internal']).default('buyer');
@@ -35,6 +42,8 @@ export class ConversationsController {
   constructor(
     @Inject(ConversationService) private readonly conversations: ConversationService,
     @Inject(ConversationAttachmentService) private readonly attachments: ConversationAttachmentService,
+    @Inject(ResultSessionService) private readonly resultSessions: ResultSessionService,
+    @Inject(ConversationWorkflowService) private readonly workflows: ConversationWorkflowService,
   ) {}
 
   /* ------------------------------------------------------ Threads ------- */
@@ -42,10 +51,11 @@ export class ConversationsController {
   @RequireWorkspace('knowledge.read')
   @Get('threads')
   listThreads(
+    @CurrentUser() user: AuthContext,
     @CurrentWorkspace() access: WorkspaceAccess,
     @Query({ schema: z.object({ limit: z.coerce.number().int().min(1).max(100).optional() }) }) query: { limit?: number },
   ) {
-    return this.conversations.listThreads(access.workspaceId, query.limit);
+    return this.conversations.listThreads(access.workspaceId, query.limit, actorScopeFromAccess(user.userId, access));
   }
 
   @RequireWorkspace('knowledge.read')
@@ -72,11 +82,17 @@ export class ConversationsController {
   @RequireWorkspace('knowledge.read')
   @Get('threads/:threadId')
   getThread(
+    @CurrentUser() user: AuthContext,
     @CurrentWorkspace() access: WorkspaceAccess,
     @Param('threadId', { schema: uuid }) threadId: string,
     @Query({ schema: z.object({ audience: audienceSchema }) }) query: { audience: Audience },
   ) {
-    return this.conversations.getThread(access.workspaceId, threadId, authorizeAudience(access, query.audience));
+    return this.conversations.getThread(
+      access.workspaceId,
+      threadId,
+      authorizeAudience(access, query.audience),
+      actorScopeFromAccess(user.userId, access),
+    );
   }
 
   /* --------------------------------------------------- Attachments ------ */
@@ -106,7 +122,13 @@ export class ConversationsController {
     },
     @Req() req: FastifyRequest,
   ) {
-    return this.attachments.grant(access.workspaceId, user.userId, body, requestIdOf(req));
+    return this.attachments.grant(
+      access.workspaceId,
+      user.userId,
+      body,
+      requestIdOf(req),
+      access.capabilities.includes('conversations.view_all'),
+    );
   }
 
   @RequireWorkspace('knowledge.read')
@@ -161,11 +183,17 @@ export class ConversationsController {
   @RequireWorkspace('knowledge.read')
   @Get('turns/:turnId')
   getTurn(
+    @CurrentUser() user: AuthContext,
     @CurrentWorkspace() access: WorkspaceAccess,
     @Param('turnId', { schema: uuid }) turnId: string,
     @Query({ schema: z.object({ audience: audienceSchema }) }) query: { audience: Audience },
   ) {
-    return this.conversations.getTurn(access.workspaceId, turnId, authorizeAudience(access, query.audience));
+    return this.conversations.getTurn(
+      access.workspaceId,
+      turnId,
+      authorizeAudience(access, query.audience),
+      actorScopeFromAccess(user.userId, access),
+    );
   }
 
   /**
@@ -175,6 +203,7 @@ export class ConversationsController {
   @RequireWorkspace('knowledge.read')
   @Get('turns/:turnId/events')
   async turnEvents(
+    @CurrentUser() user: AuthContext,
     @CurrentWorkspace() access: WorkspaceAccess,
     @Param('turnId', { schema: uuid }) turnId: string,
     @Query({
@@ -188,7 +217,13 @@ export class ConversationsController {
     @Res() reply: FastifyReply,
   ) {
     const audience = authorizeAudience(access, query.audience);
-    const events = await this.conversations.listTurnEvents(access.workspaceId, turnId, audience, query.afterSeq);
+    const events = await this.conversations.listTurnEvents(
+      access.workspaceId,
+      turnId,
+      audience,
+      query.afterSeq,
+      actorScopeFromAccess(user.userId, access),
+    );
     if (query.format === 'json') {
       return reply.send({ turnId, afterSeq: query.afterSeq, events });
     }
@@ -209,7 +244,12 @@ export class ConversationsController {
     @CurrentWorkspace() access: WorkspaceAccess,
     @Param('turnId', { schema: uuid }) turnId: string,
   ) {
-    return this.conversations.cancelTurn(access.workspaceId, user.userId, turnId);
+    return this.conversations.cancelTurn(
+      access.workspaceId,
+      user.userId,
+      turnId,
+      access.capabilities.includes('conversations.view_all'),
+    );
   }
 
   @RequireWorkspace('knowledge.read')
@@ -273,5 +313,180 @@ export class ConversationsController {
     @Query({ schema: z.object({ audience: audienceSchema }) }) query: { audience: Audience },
   ) {
     return this.conversations.getAuthorizedEvidence(access.workspaceId, evidenceId, authorizeAudience(access, query.audience));
+  }
+
+  /* ------------------------------------ Paginated Result Sessions (A07) -- */
+
+  @RequireWorkspace('knowledge.read')
+  @Post('results/:sessionId/next')
+  @HttpCode(200)
+  nextResultPage(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('sessionId', { schema: uuid }) sessionId: string,
+    @Body({
+      schema: z.object({
+        cursorToken: z.string().min(4).max(500).nullable().optional(),
+        requestId: idemKey,
+        audience: audienceSchema,
+      }),
+    })
+    body: { cursorToken?: string | null; requestId: string; audience: Audience },
+  ) {
+    return this.resultSessions.nextPage(
+      access.workspaceId,
+      {
+        sessionId,
+        cursorToken: body.cursorToken ?? null,
+        requestId: body.requestId,
+        effectiveAudience: authorizeAudience(access, body.audience),
+      },
+      actorScopeFromAccess(user.userId, access),
+    );
+  }
+
+  @RequireWorkspace('knowledge.read')
+  @Get('results/:sessionId/pages/:pageNumber')
+  getResultPage(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('sessionId', { schema: uuid }) sessionId: string,
+    @Param('pageNumber', { schema: z.coerce.number().int().min(1).max(200) }) pageNumber: number,
+    @Query({ schema: z.object({ audience: audienceSchema }) }) query: { audience: Audience },
+  ) {
+    return this.resultSessions.getPageByNumber(
+      access.workspaceId,
+      sessionId,
+      pageNumber,
+      authorizeAudience(access, query.audience),
+      actorScopeFromAccess(user.userId, access),
+    );
+  }
+
+  @RequireWorkspace('knowledge.read')
+  @Post('results/:sessionId/reject')
+  @HttpCode(200)
+  rejectResults(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('sessionId', { schema: uuid }) sessionId: string,
+    @Body({ schema: z.object({ entityIds: z.array(uuid).min(1).max(50) }) }) body: { entityIds: string[] },
+  ) {
+    return this.resultSessions.rejectEntities(
+      access.workspaceId,
+      sessionId,
+      body.entityIds,
+      actorScopeFromAccess(user.userId, access),
+    );
+  }
+
+  /* -------------------------------------- Thread Decisions Ledger (A12) -- */
+
+  @RequireWorkspace('knowledge.read')
+  @Get('threads/:threadId/decisions')
+  listDecisions(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('threadId', { schema: uuid }) threadId: string,
+  ) {
+    return this.conversations.listThreadDecisions(
+      access.workspaceId,
+      threadId,
+      actorScopeFromAccess(user.userId, access),
+    );
+  }
+
+  @RequireWorkspace('knowledge.read')
+  @Post('threads/:threadId/decisions')
+  @HttpCode(200)
+  recordDecision(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('threadId', { schema: uuid }) threadId: string,
+    @Body({
+      schema: z.object({
+        decisionKey: z.string().trim().min(2).max(160),
+        requirementId: z.string().trim().min(1).max(80),
+        fieldKey: z.string().trim().min(1).max(80),
+        scopeKey: z.string().trim().max(80).optional(),
+        status: z.enum(['answered', 'skipped']),
+        value: z.unknown().optional(),
+        dependencyVersion: z.string().trim().max(40).optional(),
+      }),
+    })
+    body: {
+      decisionKey: string;
+      requirementId: string;
+      fieldKey: string;
+      scopeKey?: string;
+      status: 'answered' | 'skipped';
+      value?: unknown;
+      dependencyVersion?: string;
+    },
+  ) {
+    return this.conversations.recordThreadDecision(
+      access.workspaceId,
+      user.userId,
+      threadId,
+      body,
+      access.capabilities.includes('conversations.view_all'),
+    );
+  }
+
+  /* --------------------------- Durable Thread Workflow & Commands ------- */
+
+  @RequireWorkspace('knowledge.read')
+  @Get('threads/:threadId/workflow')
+  getThreadWorkflow(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('threadId', { schema: uuid }) threadId: string,
+    @Query({ schema: z.object({ audience: audienceSchema }) }) query: { audience: Audience },
+  ) {
+    return this.workflows.getThreadWorkflow(
+      access.workspaceId,
+      threadId,
+      authorizeAudience(access, query.audience),
+      access.capabilities,
+      actorScopeFromAccess(user.userId, access),
+    );
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Post('threads/:threadId/workflow/start-quote')
+  @HttpCode(201)
+  startQuoteFromSelection(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('threadId', { schema: uuid }) threadId: string,
+    @Body({ schema: startQuoteFromSelectionSchema }) body: z.infer<typeof startQuoteFromSelectionSchema>,
+  ) {
+    const audience = authorizeAudience(access, body.audience);
+    return this.workflows.startQuoteFromSelection(
+      access.workspaceId,
+      { userId: user.userId, capabilities: access.capabilities },
+      threadId,
+      { ...body, audience },
+    );
+  }
+
+  @RequireWorkspace('knowledge.read')
+  @Post('threads/:threadId/workflow/actions/:actionId/commit')
+  @HttpCode(200)
+  commitWorkflowAction(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('threadId', { schema: uuid }) threadId: string,
+    @Param('actionId', { schema: uuid }) actionId: string,
+    @Body({ schema: commitWorkflowActionSchema }) body: z.infer<typeof commitWorkflowActionSchema>,
+  ) {
+    const audience = authorizeAudience(access, body.audience);
+    return this.workflows.commitAction(
+      access.workspaceId,
+      { userId: user.userId, capabilities: access.capabilities },
+      threadId,
+      actionId,
+      { ...body, audience },
+    );
   }
 }

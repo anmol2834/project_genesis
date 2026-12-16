@@ -1,12 +1,14 @@
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve, sep } from 'node:path';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   DeleteObjectCommand,
+  DeleteObjectsCommand,
   GetObjectCommand,
   HeadBucketCommand,
   HeadObjectCommand,
+  ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
   type S3ClientConfig,
@@ -201,6 +203,143 @@ export class StorageService {
         Key: objectKey,
       }),
     );
+  }
+
+  private async countFilesRecursive(dir: string): Promise<number> {
+    try {
+      const entries = await readdir(dir, { withFileTypes: true });
+      let total = 0;
+      for (const entry of entries) {
+        const next = resolve(dir, entry.name);
+        if (entry.isDirectory()) total += await this.countFilesRecursive(next);
+        else if (entry.isFile()) total += 1;
+      }
+      return total;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * Deletes all objects belonging to a workspace from object storage (S3 or private
+   * local filesystem), covering both the workspace prefix (`workspaces/<id>/`) and
+   * any explicit keys collected from database records before the workspace row vanished.
+   */
+  async deleteWorkspaceData(
+    workspaceId: string,
+    explicitKeys: readonly string[] = [],
+  ): Promise<{ deletedCount: number; failedKeys: string[] }> {
+    const cleanExplicit = Array.from(
+      new Set(
+        explicitKeys
+          .map((k) => k.trim())
+          .filter((k) => k.length > 0 && !k.includes('..')),
+      ),
+    );
+    const workspacePrefix = `workspaces/${workspaceId}/`;
+
+    if (this.driver === 'filesystem') {
+      const root = resolve(
+        this.configService.get<string>('storage.filesystemRoot') ??
+          resolve(process.cwd(), '.storage', 'private'),
+      );
+      const wsDir = resolve(root, 'workspaces', workspaceId);
+      let deletedCount = 0;
+      const failedKeys: string[] = [];
+
+      if (wsDir.startsWith(root + sep)) {
+        deletedCount += await this.countFilesRecursive(wsDir);
+        try {
+          await rm(wsDir, { recursive: true, force: true });
+        } catch (error) {
+          this.logger.warn(
+            { err: error instanceof Error ? error.message : 'unknown', workspaceId },
+            'Failed removing filesystem workspace directory',
+          );
+          failedKeys.push(workspacePrefix);
+        }
+      }
+
+      for (const key of cleanExplicit) {
+        if (key.startsWith(workspacePrefix)) continue;
+        try {
+          const path = this.filesystemPath(key);
+          const existed = await stat(path).then(
+            (s) => s.isFile(),
+            () => false,
+          );
+          await rm(path, { force: true });
+          if (existed) deletedCount += 1;
+        } catch (error) {
+          this.logger.warn(
+            { err: error instanceof Error ? error.message : 'unknown', key },
+            'Failed deleting explicit filesystem object',
+          );
+          failedKeys.push(key);
+        }
+      }
+
+      return { deletedCount, failedKeys };
+    }
+
+    const client = this.getInternalClient();
+    const keysToDelete = new Set<string>(cleanExplicit);
+    let continuationToken: string | undefined;
+
+    try {
+      do {
+        const listed = await client.send(
+          new ListObjectsV2Command({
+            Bucket: this.bucket,
+            Prefix: workspacePrefix,
+            ...(continuationToken ? { ContinuationToken: continuationToken } : {}),
+          }),
+        );
+        for (const item of listed.Contents ?? []) {
+          if (item.Key) keysToDelete.add(item.Key);
+        }
+        continuationToken = listed.IsTruncated ? listed.NextContinuationToken : undefined;
+      } while (continuationToken);
+    } catch (error) {
+      this.logger.warn(
+        { err: error instanceof Error ? error.message : 'unknown', workspaceId },
+        'Failed listing workspace S3 prefix for deletion; deleting explicit keys only',
+      );
+    }
+
+    const allKeys = Array.from(keysToDelete);
+    if (allKeys.length === 0) {
+      return { deletedCount: 0, failedKeys: [] };
+    }
+
+    let deletedCount = 0;
+    const failedKeys: string[] = [];
+    for (let i = 0; i < allKeys.length; i += 1000) {
+      const batch = allKeys.slice(i, i + 1000);
+      try {
+        const res = await client.send(
+          new DeleteObjectsCommand({
+            Bucket: this.bucket,
+            Delete: {
+              Objects: batch.map((Key) => ({ Key })),
+              Quiet: false,
+            },
+          }),
+        );
+        deletedCount += res.Deleted?.length ?? 0;
+        for (const err of res.Errors ?? []) {
+          if (err.Key) failedKeys.push(err.Key);
+        }
+      } catch (error) {
+        this.logger.warn(
+          { err: error instanceof Error ? error.message : 'unknown', workspaceId },
+          'Failed batch deleting workspace S3 objects',
+        );
+        failedKeys.push(...batch);
+      }
+    }
+
+    return { deletedCount, failedKeys };
   }
 
   async pingBucket(timeoutMs = 2000): Promise<void> {

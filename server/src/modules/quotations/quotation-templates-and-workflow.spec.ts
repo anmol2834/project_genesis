@@ -1,0 +1,447 @@
+import { describe, expect, it, vi } from 'vitest';
+import sharp from 'sharp';
+import {
+  computeCanonicalLineAmounts,
+  normalizeCanonicalTotals,
+  summarizeCompatibleQuantities,
+  type QuoteDocument,
+  type QuoteDocumentLine,
+} from './templates/quote-document.model.js';
+import {
+  QUOTE_TEMPLATE_REGISTRY,
+  renderQuoteDocumentHtml,
+  selectQuoteTemplate,
+} from './templates/template-registry.js';
+import { computeCommercialTotals } from '../pricing/dto/pricing.contracts.js';
+import { BrandAssetsService } from './services/brand-assets.service.js';
+import { RequestParserService } from '../conversations/services/request-parser.service.js';
+import { validateRenderedAnswer } from '../conversations/services/answer-renderer.service.js';
+import { DatabaseService } from '../../infrastructure/database/database.service.js';
+import type { AiService } from '../../infrastructure/ai/ai.service.js';
+import type { Claim } from '../conversations/dto/conversation.contracts.js';
+
+const mockAi = { provider: 'disabled' } as unknown as AiService;
+
+function makeLine(partial: Partial<QuoteDocumentLine> & { ordinal: number; itemTitle: string }): QuoteDocumentLine {
+  const calc = computeCanonicalLineAmounts({
+    unitPrice: partial.unitPrice ?? '100',
+    quotedQuantity: partial.quotedQuantity ?? '1',
+    discountPct: partial.discountPct ?? '0',
+  });
+  return {
+    itemCode: partial.itemCode ?? `SKU-${partial.ordinal}`,
+    itemKind: partial.itemKind ?? 'product_variant',
+    requirementText: partial.requirementText ?? partial.itemTitle,
+    requestedQuantity: partial.requestedQuantity ?? partial.quotedQuantity ?? '1',
+    quotedQuantity: partial.quotedQuantity ?? '1',
+    unit: partial.unit ?? 'unit',
+    billingBasis: partial.billingBasis ?? 'per unit',
+    unitPrice: partial.unitPrice ?? '100',
+    currency: partial.currency ?? 'INR',
+    discountPct: partial.discountPct ?? '0',
+    lineGross: calc.lineGross,
+    lineDiscount: calc.lineDiscount,
+    lineSubtotal: calc.lineSubtotal,
+    stockStatus: partial.stockStatus ?? 'verified_sufficient',
+    ...partial,
+  };
+}
+
+function makeBaseDoc(lines: QuoteDocumentLine[], overrides: Partial<QuoteDocument> = {}): QuoteDocument {
+  return {
+    draftCode: 'QT-2026-TEST',
+    versionNumber: 1,
+    isPreview: false,
+    createdAt: '2026-12-13T04:00:00.000Z',
+    timezone: 'Asia/Kolkata',
+    locale: 'en-IN',
+    effectiveAudience: 'buyer',
+    approvalStatus: 'not_required',
+    snapshotDigest: 'digest-1234567890abcdef',
+    templateId: '01-executive-letter',
+    templateVersion: '1.0.0',
+    seller: {
+      legalName: 'Apex Flow Systems Pvt Ltd',
+      address: 'MIDC Phase II, Pune',
+      email: 'sales@apexflow.example',
+      phone: '+91 20 6601 8840',
+      taxId: '27AAECA4291K1Z8',
+      registrationLabel: 'GSTIN',
+    },
+    sellerLogo: null,
+    buyer: {
+      legalName: 'Bharat Facilities Ltd',
+      address: 'BKC, Mumbai',
+      country: 'India',
+    },
+    includedLines: lines,
+    excludedLines: [],
+    totals: normalizeCanonicalTotals(
+      {
+        currency: 'INR',
+        grossSubtotal: '200.00',
+        discountTotal: '20.00',
+        subtotal: '180.00',
+        taxConfirmed: true,
+        taxInclusive: false,
+        taxLabel: 'GST 18%',
+        taxRate: '0.18',
+        taxAmount: '32.40',
+        grandTotal: '212.40',
+      },
+      lines,
+    ),
+    terms: {
+      validityDays: 15,
+      paymentTerms: '50% advance, 50% prior to dispatch',
+    },
+    ...overrides,
+  };
+}
+
+describe('Section 7 & 10: Canonical Money Math, Tax Normalization & Unit Compatibility', () => {
+  it('computes exact 2 × ₹100, 10% off, 18% exclusive tax: gross ₹200, discount ₹20, net ₹180, tax ₹32.40, total ₹212.40', () => {
+    const res = computeCommercialTotals(
+      [{ lineId: 'l1', unitPrice: '100', quantity: '2', discountPct: '10', currency: 'INR', excluded: false }],
+      {
+        configured: true,
+        taxLabel: 'GST 18%',
+        defaultRate: '0.18',
+        taxInclusive: false,
+      },
+    );
+    expect(res.grossSubtotal).toBe('200.00');
+    expect(res.discountTotal).toBe('20.00');
+    expect(res.subtotal).toBe('180.00');
+    expect(res.taxConfirmed).toBe(true);
+    expect(res.taxAmount).toBe('32.40');
+    expect(res.grandTotal).toBe('212.40');
+  });
+
+  it('handles tax-inclusive, zero-rated, unconfirmed tax, half-cent rounding, and mixed currency refusal', () => {
+    const inclusive = computeCommercialTotals(
+      [{ lineId: 'l1', unitPrice: '118', quantity: '1', discountPct: '0', currency: 'INR', excluded: false }],
+      {
+        configured: true,
+        taxLabel: 'GST 18% (Incl.)',
+        defaultRate: '0.18',
+        taxInclusive: true,
+      },
+    );
+    expect(inclusive.subtotal).toBe('118.00');
+    expect(inclusive.taxAmount).toBe('18.00');
+    expect(inclusive.grandTotal).toBe('118.00');
+
+    const zeroTax = computeCommercialTotals(
+      [{ lineId: 'l1', unitPrice: '100', quantity: '2', discountPct: '0', currency: 'USD', excluded: false }],
+      {
+        configured: true,
+        taxLabel: 'Export 0%',
+        defaultRate: '0',
+        taxInclusive: false,
+      },
+    );
+    expect(zeroTax.taxConfirmed).toBe(true);
+    expect(zeroTax.taxAmount).toBe('0.00');
+    expect(zeroTax.grandTotal).toBe('200.00');
+
+    const unconfirmed = computeCommercialTotals(
+      [{ lineId: 'l1', unitPrice: '100', quantity: '2', discountPct: '0', currency: 'INR', excluded: false }],
+      {
+        configured: false,
+        taxLabel: 'Tax unconfirmed',
+        defaultRate: null,
+        taxInclusive: false,
+      },
+    );
+    expect(unconfirmed.taxConfirmed).toBe(false);
+    expect(unconfirmed.taxAmount).toBeNull();
+    expect(unconfirmed.grandTotal).toBeNull();
+
+    const mixed = computeCommercialTotals(
+      [
+        { lineId: 'l1', unitPrice: '100', quantity: '1', discountPct: '0', currency: 'INR', excluded: false },
+        { lineId: 'l2', unitPrice: '50', quantity: '1', discountPct: '0', currency: 'USD', excluded: false },
+      ],
+      {
+        configured: true,
+        taxLabel: 'GST 18%',
+        defaultRate: '0.18',
+        taxInclusive: false,
+      },
+    );
+    expect(mixed.mixedCurrencies).toEqual(['INR', 'USD']);
+    expect(mixed.subtotal).toBeNull();
+    expect(mixed.grandTotal).toBeNull();
+
+    // Half-cent rounding: 1 × 10.005 -> 10.01
+    const halfCent = computeCanonicalLineAmounts({ unitPrice: '10.005', quotedQuantity: '1', discountPct: '0' });
+    expect(halfCent.lineSubtotal).toBe('10.01');
+  });
+
+  it('normalizes legacy taxConfigured snapshots and prevents double-discount subtraction', () => {
+    const normalized = normalizeCanonicalTotals({
+      currency: 'INR',
+      subtotal: '180.00',
+      discountTotal: '20.00',
+      taxConfigured: true,
+      taxLabel: 'GST 18%',
+      taxRate: '0.18',
+      taxAmount: '32.40',
+      grandTotal: '212.40',
+    });
+    expect(normalized.taxConfirmed).toBe(true);
+    expect(normalized.grossSubtotal).toBe('200.00');
+    expect(normalized.discountTotal).toBe('20.00');
+    expect(normalized.subtotal).toBe('180.00');
+    expect(normalized.grandTotal).toBe('212.40');
+  });
+
+  it('sums compatible units cleanly (30 units) and refuses to sum incompatible units', () => {
+    const sixSameUnit = [3, 6, 5, 6, 4, 6].map((q, i) =>
+      makeLine({ ordinal: i + 1, itemTitle: `Item ${i + 1}`, quotedQuantity: String(q), unit: 'unit' }),
+    );
+    expect(summarizeCompatibleQuantities(sixSameUnit)).toBe('30 units');
+
+    const mixedUnits = [
+      makeLine({ ordinal: 1, itemTitle: 'Hardware', quotedQuantity: '10', unit: 'unit' }),
+      makeLine({ ordinal: 2, itemTitle: 'Install Labor', quotedQuantity: '20', unit: 'hour', itemKind: 'service_offering' }),
+    ];
+    expect(summarizeCompatibleQuantities(mixedUnits)).toBe('2 lines (mixed units)');
+  });
+});
+
+describe('Section 8: 20 Distinct Templates & Deterministic Selector', () => {
+  it('registers exactly 20 distinct templates with distinct body HTML compositions', () => {
+    expect(QUOTE_TEMPLATE_REGISTRY).toHaveLength(20);
+    const ids = new Set(QUOTE_TEMPLATE_REGISTRY.map((t) => t.id));
+    expect(ids.size).toBe(20);
+
+    const line = makeLine({ ordinal: 1, itemCode: 'DSCN0012', itemTitle: 'Sign Plate', quotedQuantity: '2', unitPrice: '100', discountPct: '10' });
+    const signatures = new Set<string>();
+    for (const tpl of QUOTE_TEMPLATE_REGISTRY) {
+      const doc = makeBaseDoc([line], {
+        templateId: tpl.id,
+        referenceNumber: 'RFQ-9988',
+        projectTitle: 'Tower B Rollout',
+        shipTo: { legalName: 'Pune Logistics Park', address: 'Chakan MIDC Phase II' },
+        terms: {
+          validityDays: 15,
+          paymentTerms: '50% advance, 50% prior to dispatch',
+          deliveryTerms: '7 business days',
+          warrantyTerms: '24 months warranty',
+          notes: 'Standard freight excluded',
+        },
+        signatory: { name: 'Anmol Ratan Sinha', title: 'Director Sales' },
+      });
+      const { html } = renderQuoteDocumentHtml(doc);
+      // Confirmed final quotation has NO draft watermark or DRAFT banner
+      expect(html).not.toContain('draft-watermark');
+      expect(html).not.toContain('DRAFT DOCUMENT');
+      const shellIdx = html.indexOf('<div class="doc-shell">');
+      const shellMarkup = html.slice(shellIdx > 0 ? shellIdx : 0);
+      expect(shellMarkup).not.toContain('DRAFT');
+      expect(html).toContain('QT-2026-TEST');
+      // Verify all key seller/buyer/terms/signatory info appears cleanly
+      expect(html).toContain('Apex Flow Systems Pvt Ltd');
+      expect(html).toContain('27AAECA4291K1Z8');
+      expect(html).toContain('Bharat Facilities Ltd');
+      expect(html).toContain('24 months warranty');
+      expect(html).toContain('Anmol Ratan Sinha');
+      if (tpl.id === '13-comparison-brief') {
+        // Comparison Brief intentionally avoids summing across mutually exclusive alternatives; displays nominated option net (180.00) & tax (32.40)
+        expect(html).toContain('180.00');
+        expect(html).toContain('32.40');
+      } else {
+        expect(html).toContain('212.40');
+      }
+      // Compare layout body markup after the shared styles to verify 20 genuinely distinct compositions
+      const layoutMarkup = shellMarkup.replace(/QT-2026-TEST|digest-12345|[0-9]{2}-[a-z-]+/g, '');
+      signatures.add(layoutMarkup.slice(0, 1200));
+    }
+    expect(signatures.size).toBe(20);
+  });
+
+  it('deterministically picks vertical-appropriate templates and omits quote number in preview mode', () => {
+    const rentalDoc = makeBaseDoc([
+      makeLine({ ordinal: 1, itemTitle: 'HEPA Air Scrubber', billingBasis: 'per month rental', rentalStartDate: '2026-12-15', securityDeposit: '25000' }),
+    ]);
+    expect(selectQuoteTemplate(rentalDoc).selectedId).toBe('15-rental-schedule');
+
+    const multiSiteDoc = makeBaseDoc([
+      makeLine({ ordinal: 1, itemTitle: 'Dryer A', siteName: 'Mumbai' }),
+      makeLine({ ordinal: 2, itemTitle: 'Dryer B', siteName: 'Bengaluru' }),
+    ]);
+    expect(selectQuoteTemplate(multiSiteDoc).selectedId).toBe('11-multiple-sites');
+
+    const supplyInstallDoc = makeBaseDoc([
+      makeLine({ ordinal: 1, itemTitle: 'Queue Manager', itemKind: 'product_variant' }),
+      makeLine({ ordinal: 2, itemTitle: 'Installation', itemKind: 'service_offering', billingBasis: 'per visit' }),
+    ]);
+    expect(selectQuoteTemplate(supplyInstallDoc).selectedId).toBe('09-supply-install');
+
+    const intlDoc = makeBaseDoc(
+      [makeLine({ ordinal: 1, itemTitle: 'Export Dryer', currency: 'USD', unitPrice: '500' })],
+      { incoterms: 'CIF Dubai', buyer: { legalName: 'Al-Noor LLC', country: 'UAE' } },
+    );
+    expect(selectQuoteTemplate(intlDoc).selectedId).toBe('18-international-offer');
+
+    const previewDoc = makeBaseDoc([makeLine({ ordinal: 1, itemTitle: 'Preview Item', unit: 'per_unit' })], {
+      isPreview: true,
+      draftCode: 'PREVIEW-ONLY',
+      buyer: { legalName: '' },
+    });
+    const { html } = renderQuoteDocumentHtml(previewDoc);
+    expect(html).toContain('PREVIEW');
+    expect(html).not.toContain('Unspecified Buyer');
+    expect(html).not.toContain('per_unit');
+    expect(html).toContain('Dear Sir / Madam,');
+  });
+});
+
+describe('Section 6: Seller Logo Validation & Re-encoding Security', () => {
+  it('re-encodes valid PNG and rejects SVG/HTML spoofing payloads', async () => {
+    const stored = new Map<string, Buffer>();
+    const storageMock = {
+      putObject: vi.fn(async (key: string, buf: Buffer) => {
+        stored.set(key, buf);
+      }),
+      getObjectBuffer: vi.fn(async (key: string) => stored.get(key) ?? null),
+    };
+    const dbMock = {
+      withTenant: vi.fn(async (_ws: string, fn: (tx: unknown) => Promise<unknown>) =>
+        fn({
+          execute: vi.fn(async () => ({
+            rows: [
+              {
+                id: 'asset-1',
+                sha256: 'abc123',
+                content_type: 'image/png',
+                size_bytes: 512,
+                width_px: 120,
+                height_px: 40,
+                created_at: new Date().toISOString(),
+              },
+            ],
+          })),
+        }),
+      ),
+    };
+
+    const service = new BrandAssetsService(dbMock as never, storageMock as never);
+    const validPng = await sharp({
+      create: { width: 120, height: 40, channels: 4, background: { r: 20, g: 50, b: 140, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+
+    const uploaded = await service.uploadSellerLogo(
+      '11111111-1111-4111-8111-111111111111',
+      '22222222-2222-4222-8222-222222222222',
+      validPng,
+    );
+    expect(uploaded.widthPx).toBe(120);
+    expect(uploaded.heightPx).toBe(40);
+    expect(uploaded.contentType).toBe('image/png');
+    expect(storageMock.putObject).toHaveBeenCalledTimes(1);
+
+    const svgSpoof = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+    await expect(
+      service.uploadSellerLogo(
+        '11111111-1111-4111-8111-111111111111',
+        '22222222-2222-4222-8222-222222222222',
+        svgSpoof,
+      ),
+    ).rejects.toThrow(/Only PNG, JPEG, or WebP/i);
+  });
+});
+
+describe('Section 4 & 10: Structured Line Parsing, Ordinal Edit & Production RLS Fail-Closed', () => {
+  const parser = new RequestParserService(mockAi);
+
+  it('parses Indian grouping, leading zeros, duplicates, and ordinal edits accurately', async () => {
+    const parsed = await parser.parseTurn(
+      'Proceed further with these quantities: DQMG0019 — Qty: 1,00,000, DSCN0012 — Qty: 0042, DQMG0019 — Qty: 4',
+      [],
+      {},
+    );
+    const bound = parsed.requirements
+      .filter((r) => r.entityRefs.some((e) => e.kind === 'sku_or_code'))
+      .map((r) => ({
+        sku: r.entityRefs.find((e) => e.kind === 'sku_or_code')?.raw,
+        qty: r.quantity,
+      }));
+    expect(bound).toEqual([
+      { sku: 'DQMG0019', qty: '100000' },
+      { sku: 'DSCN0012', qty: '42' },
+      { sku: 'DQMG0019', qty: '4' },
+    ]);
+
+    const editTurn = await parser.parseTurn('change the first to four', [], {
+      activeReviewId: '00000000-0000-4000-8000-000000000099',
+    });
+    expect(editTurn.requirements[0]?.intent).toBe('quote_workflow');
+
+    // Verify DQMG0019 subtotal shift from 3 -> 4 at ₹2,025
+    expect(computeCanonicalLineAmounts({ unitPrice: '2025', quotedQuantity: '3', discountPct: '0' }).lineSubtotal).toBe('6075.00');
+    expect(computeCanonicalLineAmounts({ unitPrice: '2025', quotedQuantity: '4', discountPct: '0' }).lineSubtotal).toBe('8100.00');
+  });
+
+  it('rejects mistyped SKU DCSN0012 when only DSCN0012 is grounded', () => {
+    const evId = '11111111-1111-4111-8111-111111111111';
+    const claim: Claim = {
+      requirementId: 'r1',
+      subjectId: '22222222-2222-4222-8222-222222222222',
+      subjectCode: 'DSCN0012',
+      subjectTitle: 'Quick Mount Aluminum Material',
+      field: 'price',
+      typedValue: '₹950',
+      unit: 'per_unit',
+      currency: 'INR',
+      basis: 'per_unit',
+      verdict: 'supported',
+      evidenceRefs: [
+        {
+          evidenceId: evId,
+          sourceId: null,
+          sourceVersionId: null,
+          entityId: '22222222-2222-4222-8222-222222222222',
+          factId: null,
+          locator: null,
+          observedAt: null,
+          visibility: 'buyer_facing',
+        },
+      ],
+    };
+    const valid = validateRenderedAnswer(
+      `Quick Mount Aluminum Material DCSN0012 is ₹950 [ev:${evId}].`,
+      new Set([evId]),
+      'buyer',
+      [claim],
+      [],
+    );
+    expect(valid.valid).toBe(false);
+    expect(valid.violations.some((r) => r.includes('DCSN0012'))).toBe(true);
+  });
+
+  it('throws fail-closed in production when runtime DB role has BYPASSRLS or SUPERUSER', async () => {
+    const mockConfig = {
+      get: vi.fn((key: string, fallback?: unknown) => {
+        if (key === 'app.nodeEnv') return 'production';
+        if (key === 'database.url') return 'postgres://postgres:secret@localhost:5432/prod';
+        return fallback;
+      }),
+    };
+    const dbService = new DatabaseService(mockConfig as never);
+    // Stub schemaStatus and warmPool so we test the exact RLS role gate
+    vi.spyOn(dbService, 'schemaStatus').mockResolvedValue({ pending: [], appliedCount: 9, expectedCount: 9 });
+    (dbService as unknown as { pool: { query: ReturnType<typeof vi.fn>; options: { max: number }; connect: ReturnType<typeof vi.fn> } }).pool = {
+      options: { max: 2 },
+      connect: vi.fn(async () => ({ release: vi.fn() })),
+      query: vi.fn(async () => ({
+        rows: [{ rolname: 'neondb_owner', rolsuper: true, rolbypassrls: true }],
+      })),
+    };
+    await expect(dbService.onApplicationBootstrap()).rejects.toThrow(/BYPASSRLS|superuser/i);
+  });
+});

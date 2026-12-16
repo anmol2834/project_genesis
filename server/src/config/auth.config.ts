@@ -39,6 +39,8 @@ export const authConfig = registerAs('auth', () => {
         ? 'email'
         : undefined) as 'email' | 'alias' | undefined,
     challengeCookieName: `${cookiePrefix}proxipilot_challenge`,
+    mfaCookieName: `${cookiePrefix}proxipilot_mfa`,
+    inviteProofCookieName: `${cookiePrefix}proxipilot_invite_proof`,
     sessionSecret: process.env.SESSION_SECRET,
     sessionCookieName: `${cookiePrefix}${process.env.SESSION_COOKIE_NAME ?? 'proxipilot_session'}`,
     loginCookieName: `${cookiePrefix}proxipilot_login`,

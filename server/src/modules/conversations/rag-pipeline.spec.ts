@@ -16,6 +16,7 @@ import {
 import { sanitizeCsvCell } from '../rfq/services/rfq.service.js';
 import { formatEmailBuyerDraft, formatWhatsAppBuyerDraft, stripQuotedEmailReply } from './channels/channel-adapter.js';
 import { validateRenderedAnswer } from './services/answer-renderer.service.js';
+import type { Claim } from './dto/conversation.contracts.js';
 import {
   detectLanguage,
   extractDocumentRefs,
@@ -164,11 +165,45 @@ describe('Grounded answer post-generation validation', () => {
   const validId = '11111111-1111-4111-8111-111111111111';
   const rogueId = '99999999-9999-4999-8999-999999999999';
 
-  it('rejects fabricated citations and forbidden action-completion claims', () => {
+  it('rejects fabricated citations, unbound numeric amounts, and multilingual action-completion claims', () => {
     const allowed = new Set([validId]);
-    expect(validateRenderedAnswer(`Verified price ₹8,400 [ev:${validId}]`, allowed, 'buyer', [], []).valid).toBe(true);
-    expect(validateRenderedAnswer(`Verified price ₹8,400 [ev:${rogueId}]`, allowed, 'buyer', [], []).valid).toBe(false);
+    const supportedPriceClaim = [
+      {
+        requirementId: 'req-1',
+        subjectId: 'e1',
+        subjectCode: 'SKU-84',
+        subjectTitle: 'Widget 84',
+        field: 'price',
+        typedValue: 'INR 8400 per unit',
+        unit: 'INR',
+        verdict: 'supported' as const,
+        evidenceRefs: [
+          {
+            evidenceId: validId,
+            sourceId: null,
+            sourceVersionId: null,
+            entityId: 'e1',
+            factId: null,
+            locator: null,
+            observedAt: null,
+            visibility: 'buyer_safe' as const,
+          },
+        ],
+      },
+    ];
+    // Valid amount bound to authorized claim & UUID
+    expect(validateRenderedAnswer(`Verified price ₹8,400 for SKU-84 [ev:${validId}]`, allowed, 'buyer', supportedPriceClaim, []).valid).toBe(true);
+    // A01: Fabricated/mismatched amount attached to valid UUID MUST be rejected
+    expect(validateRenderedAnswer(`Verified price ₹7,999 for SKU-84 [ev:${validId}]`, allowed, 'buyer', supportedPriceClaim, []).valid).toBe(false);
+    // A01: Unbacked amount with empty supported claims MUST be rejected
+    expect(validateRenderedAnswer(`Verified price ₹8,400 [ev:${validId}]`, allowed, 'buyer', [], []).valid).toBe(false);
+    // Fabricated citation UUID rejected
+    expect(validateRenderedAnswer(`Verified price ₹8,400 [ev:${rogueId}]`, allowed, 'buyer', supportedPriceClaim, []).valid).toBe(false);
+    // A02: Multilingual action-completion claims without committed receipts rejected
     expect(validateRenderedAnswer('Your order has been placed and stock has been reserved.', allowed, 'buyer', [], []).valid).toBe(false);
+    expect(validateRenderedAnswer('Maine quotation bhej diya hai buyer ko WhatsApp par.', allowed, 'buyer', [], []).valid).toBe(false);
+    expect(validateRenderedAnswer('आपका कोटेशन भेज दिया गया है और स्टॉक बुक हो गया।', allowed, 'buyer', [], []).valid).toBe(false);
+    expect(validateRenderedAnswer('Stock reserve kar diya hai 50 units ke liye.', allowed, 'buyer', [], []).valid).toBe(false);
   });
 
   it('blocks internal-only evidence from buyer answers', () => {
@@ -273,5 +308,123 @@ describe('OpenAI strict JSON schema normalization & direct vs indirect query int
 
     const indirect = await parser.parseTurn('dukaan ke darwaze se makkhi aur dhool rokni hai', [], {});
     expect(indirect.requirements[0].intent).toBe('capability_discovery');
+  });
+
+  it('renders comparison/catalog tables ONLY when appropriate and forbids tables when emails or negative constraints prohibit them', async () => {
+    const { AnswerRendererService } = await import('./services/answer-renderer.service.js');
+    const renderer = new AnswerRendererService({ provider: 'mock' } as never);
+    const ev1 = '11111111-1111-4111-8111-111111111111';
+    const ev2 = '22222222-2222-4222-8222-222222222222';
+    const claims: Claim[] = [
+      {
+        requirementId: 'r1',
+        subjectId: 'e1',
+        subjectCode: 'DAHD0032',
+        subjectTitle: 'Hand Dryer',
+        entityKind: 'product_variant',
+        field: 'attr.brand',
+        typedValue: 'DOLPHY INDIA PVT LTD.',
+        unit: null,
+        verdict: 'supported',
+        evidenceRefs: [{ evidenceId: ev1, sourceId: null, sourceVersionId: null, entityId: 'e1', factId: null, locator: null, observedAt: null, visibility: 'buyer_facing' }],
+      },
+      {
+        requirementId: 'r1',
+        subjectId: 'e1',
+        subjectCode: 'DAHD0032',
+        subjectTitle: 'Hand Dryer',
+        entityKind: 'product_variant',
+        field: 'attr.product_type',
+        typedValue: 'Spare Parts',
+        unit: null,
+        verdict: 'supported',
+        evidenceRefs: [{ evidenceId: ev1, sourceId: null, sourceVersionId: null, entityId: 'e1', factId: null, locator: null, observedAt: null, visibility: 'buyer_facing' }],
+      },
+      {
+        requirementId: 'r1',
+        subjectId: 'e1',
+        subjectCode: 'DAHD0032',
+        subjectTitle: 'Hand Dryer',
+        entityKind: 'product_variant',
+        field: 'price_list.mrp',
+        typedValue: '10900',
+        unit: 'per unit',
+        verdict: 'supported',
+        evidenceRefs: [{ evidenceId: ev1, sourceId: null, sourceVersionId: null, entityId: 'e1', factId: null, locator: null, observedAt: null, visibility: 'buyer_facing' }],
+      },
+      {
+        requirementId: 'r1',
+        subjectId: 'e1',
+        subjectCode: 'DAHD0032',
+        subjectTitle: 'Hand Dryer',
+        entityKind: 'product_variant',
+        field: 'price',
+        typedValue: '₹10,900 (per unit)',
+        currency: 'INR',
+        unit: 'per unit',
+        verdict: 'supported',
+        evidenceRefs: [{ evidenceId: ev1, sourceId: null, sourceVersionId: null, entityId: 'e1', factId: null, locator: null, observedAt: null, visibility: 'buyer_facing' }],
+      },
+      {
+        requirementId: 'r1',
+        subjectId: 'e2',
+        subjectCode: 'DAHD0047',
+        subjectTitle: 'Automatic Mini Jet Hand Dryer',
+        entityKind: 'product_variant',
+        field: 'attr.brand',
+        typedValue: 'DOLPHY INDIA PVT LTD.',
+        unit: null,
+        verdict: 'supported',
+        evidenceRefs: [{ evidenceId: ev2, sourceId: null, sourceVersionId: null, entityId: 'e2', factId: null, locator: null, observedAt: null, visibility: 'buyer_facing' }],
+      },
+      {
+        requirementId: 'r1',
+        subjectId: 'e2',
+        subjectCode: 'DAHD0047',
+        subjectTitle: 'Automatic Mini Jet Hand Dryer',
+        entityKind: 'product_variant',
+        field: 'price',
+        typedValue: '₹13,545 (per unit)',
+        currency: 'INR',
+        unit: 'per unit',
+        verdict: 'supported',
+        evidenceRefs: [{ evidenceId: ev2, sourceId: null, sourceVersionId: null, entityId: 'e2', factId: null, locator: null, observedAt: null, visibility: 'buyer_facing' }],
+      },
+    ];
+
+    // Positive comparison / catalog lookup allows a clean deduplicated Markdown table
+    const comparisonMd = renderer.buildDeterministicTemplate({
+      language: 'en',
+      effectiveAudience: 'buyer',
+      supportedClaims: claims,
+      conditionalClaims: [],
+      gaps: [],
+      clarification: null,
+      paginationNote: 'Showing 2 of 42 verified matches.',
+    });
+
+    expect(comparisonMd).toContain('### Verified Results');
+    expect(comparisonMd).toContain('| # | Item | Code | Brand | Type | Price |');
+    expect(comparisonMd).toContain('`DAHD0032`');
+    expect(comparisonMd).toContain('`DAHD0047`');
+    expect(comparisonMd).not.toContain('attr brand');
+    expect(comparisonMd).not.toContain('price list mrp');
+    expect(validateRenderedAnswer(comparisonMd, new Set([ev1, ev2]), 'buyer', claims, []).valid).toBe(true);
+
+    // Negative constraint: forbidTables / prose email NEVER emits a Markdown table and validator rejects injected tables
+    const proseWithoutTable = renderer.buildDeterministicTemplate({
+      language: 'en',
+      effectiveAudience: 'buyer',
+      supportedClaims: claims,
+      conditionalClaims: [],
+      gaps: [],
+      clarification: null,
+      allowTables: false,
+    });
+    expect(proseWithoutTable).not.toMatch(/\|[^\n]+\|/);
+    expect(proseWithoutTable).toContain('`DAHD0032`');
+    expect(
+      validateRenderedAnswer(comparisonMd, new Set([ev1, ev2]), 'buyer', claims, [], { forbidTables: true }).valid,
+    ).toBe(false);
   });
 });

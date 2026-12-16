@@ -1,0 +1,377 @@
+{
+  "generatedAt": "2026-12-12T22:38:56.553Z",
+  "totalTemplates": 20,
+  "distinctHtmlSignatures": 20,
+  "coldRenderMs": 10264,
+  "warmAvgRenderMs": 2873,
+  "warmP95RenderMs": 4347,
+  "allPassed": true,
+  "contactSheetPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\contact-sheet-20-templates.png",
+  "report": [
+    {
+      "id": "01-executive-letter",
+      "name": "Executive Letter",
+      "orientation": "portrait",
+      "selectedByRegistry": "01-executive-letter",
+      "pages": 1,
+      "sizeBytes": 65099,
+      "renderMs": 10264,
+      "browserReused": false,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\01-executive-letter.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\01-executive-letter.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 2436,
+        "exactMath21240": true,
+        "hindiGlyphs": true,
+        "rupeeGlyph": true
+      }
+    },
+    {
+      "id": "02-precision-ledger",
+      "name": "Precision Ledger",
+      "orientation": "landscape",
+      "selectedByRegistry": "02-precision-ledger",
+      "pages": 3,
+      "sizeBytes": 90454,
+      "renderMs": 2971,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\02-precision-ledger.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\02-precision-ledger.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 8038,
+        "isMultiPage": true
+      }
+    },
+    {
+      "id": "03-product-spotlight",
+      "name": "Product Spotlight",
+      "orientation": "portrait",
+      "selectedByRegistry": "03-product-spotlight",
+      "pages": 1,
+      "sizeBytes": 70301,
+      "renderMs": 2948,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\03-product-spotlight.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\03-product-spotlight.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 2157
+      }
+    },
+    {
+      "id": "04-technical-schedule",
+      "name": "Technical Schedule",
+      "orientation": "portrait",
+      "selectedByRegistry": "04-technical-schedule",
+      "pages": 1,
+      "sizeBytes": 68857,
+      "renderMs": 2892,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\04-technical-schedule.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\04-technical-schedule.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 2835
+      }
+    },
+    {
+      "id": "05-service-scope",
+      "name": "Service Scope",
+      "orientation": "portrait",
+      "selectedByRegistry": "05-service-scope",
+      "pages": 1,
+      "sizeBytes": 76514,
+      "renderMs": 2892,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\05-service-scope.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\05-service-scope.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 2599
+      }
+    },
+    {
+      "id": "06-milestone-proposal",
+      "name": "Milestone Proposal",
+      "orientation": "portrait",
+      "selectedByRegistry": "06-milestone-proposal",
+      "pages": 1,
+      "sizeBytes": 65008,
+      "renderMs": 2780,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\06-milestone-proposal.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\06-milestone-proposal.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 2190
+      }
+    },
+    {
+      "id": "07-recurring-plans",
+      "name": "Recurring Plans",
+      "orientation": "portrait",
+      "selectedByRegistry": "07-recurring-plans",
+      "pages": 1,
+      "sizeBytes": 67142,
+      "renderMs": 2740,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\07-recurring-plans.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\07-recurring-plans.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 2043
+      }
+    },
+    {
+      "id": "08-maintenance-coverage",
+      "name": "Maintenance Coverage",
+      "orientation": "portrait",
+      "selectedByRegistry": "08-maintenance-coverage",
+      "pages": 1,
+      "sizeBytes": 65287,
+      "renderMs": 2664,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\08-maintenance-coverage.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\08-maintenance-coverage.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 2255
+      }
+    },
+    {
+      "id": "09-supply-install",
+      "name": "Supply & Install",
+      "orientation": "portrait",
+      "selectedByRegistry": "09-supply-install",
+      "pages": 1,
+      "sizeBytes": 63562,
+      "renderMs": 4347,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\09-supply-install.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\09-supply-install.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 2107
+      }
+    },
+    {
+      "id": "10-rfq-compliance",
+      "name": "RFQ Compliance",
+      "orientation": "landscape",
+      "selectedByRegistry": "10-rfq-compliance",
+      "pages": 1,
+      "sizeBytes": 66947,
+      "renderMs": 2269,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\10-rfq-compliance.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\10-rfq-compliance.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 2563
+      }
+    },
+    {
+      "id": "11-multiple-sites",
+      "name": "Multiple Sites",
+      "orientation": "portrait",
+      "selectedByRegistry": "11-multiple-sites",
+      "pages": 1,
+      "sizeBytes": 66578,
+      "renderMs": 2837,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\11-multiple-sites.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\11-multiple-sites.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 2610
+      }
+    },
+    {
+      "id": "12-quantity-tiers",
+      "name": "Quantity Tiers",
+      "orientation": "portrait",
+      "selectedByRegistry": "12-quantity-tiers",
+      "pages": 1,
+      "sizeBytes": 122179,
+      "renderMs": 2598,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\12-quantity-tiers.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\12-quantity-tiers.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 2238
+      }
+    },
+    {
+      "id": "13-comparison-brief",
+      "name": "Comparison Brief",
+      "orientation": "landscape",
+      "selectedByRegistry": "13-comparison-brief",
+      "pages": 1,
+      "sizeBytes": 67755,
+      "renderMs": 2863,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\13-comparison-brief.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\13-comparison-brief.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 2384
+      }
+    },
+    {
+      "id": "14-time-materials",
+      "name": "Time & Materials",
+      "orientation": "portrait",
+      "selectedByRegistry": "14-time-materials",
+      "pages": 1,
+      "sizeBytes": 62528,
+      "renderMs": 2527,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\14-time-materials.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\14-time-materials.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 2161
+      }
+    },
+    {
+      "id": "15-rental-schedule",
+      "name": "Rental Schedule",
+      "orientation": "portrait",
+      "selectedByRegistry": "15-rental-schedule",
+      "pages": 1,
+      "sizeBytes": 69208,
+      "renderMs": 3831,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\15-rental-schedule.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\15-rental-schedule.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 1921
+      }
+    },
+    {
+      "id": "16-dispatch-plan",
+      "name": "Dispatch Plan",
+      "orientation": "portrait",
+      "selectedByRegistry": "16-dispatch-plan",
+      "pages": 1,
+      "sizeBytes": 76432,
+      "renderMs": 2590,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\16-dispatch-plan.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\16-dispatch-plan.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 2039
+      }
+    },
+    {
+      "id": "17-tax-breakdown",
+      "name": "Tax Breakdown",
+      "orientation": "portrait",
+      "selectedByRegistry": "17-tax-breakdown",
+      "pages": 1,
+      "sizeBytes": 66862,
+      "renderMs": 2686,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\17-tax-breakdown.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\17-tax-breakdown.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 2562
+      }
+    },
+    {
+      "id": "18-international-offer",
+      "name": "International Offer",
+      "orientation": "portrait",
+      "selectedByRegistry": "18-international-offer",
+      "pages": 1,
+      "sizeBytes": 67462,
+      "renderMs": 2569,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\18-international-offer.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\18-international-offer.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 2521
+      }
+    },
+    {
+      "id": "19-studio-proposal",
+      "name": "Studio Proposal",
+      "orientation": "portrait",
+      "selectedByRegistry": "19-studio-proposal",
+      "pages": 1,
+      "sizeBytes": 68840,
+      "renderMs": 2798,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\19-studio-proposal.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\19-studio-proposal.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 1919,
+        "honestTaxUnconfirmed": true
+      }
+    },
+    {
+      "id": "20-tender-dossier",
+      "name": "Tender Dossier",
+      "orientation": "portrait",
+      "selectedByRegistry": "20-tender-dossier",
+      "pages": 1,
+      "sizeBytes": 69275,
+      "renderMs": 2791,
+      "browserReused": true,
+      "pdfPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\20-tender-dossier.pdf",
+      "pngPath": "C:\\Users\\anmol\\webapp\\project_genesis\\server\\artifacts\\sample-pdfs\\thumbnails\\20-tender-dossier.png",
+      "checks": {
+        "hasDraft": true,
+        "hasCompany": true,
+        "hasAllCodes": true,
+        "searchableTextLen": 3358
+      }
+    }
+  ]
+}

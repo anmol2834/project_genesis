@@ -17,23 +17,38 @@ import { apiError } from '../../../common/utils/api-error.js';
 import { DatabaseService } from '../../../infrastructure/database/database.service.js';
 import { audit, jsonb, one, q, redact, textArray, uuidArray } from '../../knowledge/knowledge.db.js';
 import { KnowledgeRetrievalService } from '../../knowledge/services/knowledge-retrieval.service.js';
+import { QuotationsService } from '../../quotations/services/quotations.service.js';
 import { RfqService } from '../../rfq/services/rfq.service.js';
 import type {
+  AggregateProofReceipt,
   Audience,
   BranchOutcome,
+  BrowseCatalogItemView,
   Claim,
+  ConversationActorScope,
   ConversationChannel,
   DisplayedItemMemory,
   SuggestedAction,
+  ThreadArtifactMemory,
   ThreadMemoryState,
   TrustedScope,
   TurnGap,
   TurnInput,
   TurnResult,
+  TurnTask,
+  WorkspaceHelpReadiness,
+  WorkflowInteractionContract,
 } from '../dto/conversation.contracts.js';
+import { assertConversationThreadAccess } from '../thread-access.js';
 import { AnswerRendererService } from './answer-renderer.service.js';
-import { ClaimVerifierService, type RequirementExecutionResult } from './claim-verifier.service.js';
+import {
+  ClaimVerifierService,
+  isSelectableCatalogKind,
+  type RequirementExecutionResult,
+} from './claim-verifier.service.js';
+import { ConversationWorkflowService } from './conversation-workflow.service.js';
 import { RequestParserService } from './request-parser.service.js';
+import { ResultSessionService } from './result-session.service.js';
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 
@@ -71,11 +86,14 @@ export class ConversationService {
     @Inject(AnswerRendererService) private readonly renderer: AnswerRendererService,
     @Inject(KnowledgeRetrievalService) private readonly retrieval: KnowledgeRetrievalService,
     @Inject(RfqService) private readonly rfq: RfqService,
+    @Inject(ResultSessionService) private readonly resultSessions: ResultSessionService,
+    @Inject(QuotationsService) private readonly quotations: QuotationsService,
+    @Inject(ConversationWorkflowService) private readonly workflows: ConversationWorkflowService,
   ) {}
 
   /* ------------------------------------------------------ Threads ------- */
 
-  async listThreads(ws: string, limit = 40) {
+  async listThreads(ws: string, limit = 40, actor?: ConversationActorScope) {
     return this.database.withTenant(ws, (tx) =>
       q<{
         id: string;
@@ -86,12 +104,27 @@ export class ConversationService {
         created_at: string;
         updated_at: string;
         turn_count: number;
+        created_by: string | null;
+        created_by_name: string | null;
+        created_by_email: string | null;
+        created_by_role: string | null;
+        is_own_thread: boolean;
+        can_reply: boolean;
       }>(
         tx,
         sql`SELECT t.id, t.title, t.channel, t.default_audience, t.active_revision, t.created_at, t.updated_at,
+                   t.created_by,
+                   COALESCE(NULLIF(trim(u.display_name), ''), split_part(u.email, '@', 1), 'Team member') AS created_by_name,
+                   u.email AS created_by_email,
+                   COALESCE(m.role, 'member') AS created_by_role,
+                   ${actor ? sql`(t.created_by = ${actor.userId})` : sql`true`} AS is_own_thread,
+                   ${actor ? sql`(t.created_by = ${actor.userId})` : sql`true`} AS can_reply,
                    (SELECT count(*)::int FROM conversation_turns ct WHERE ct.workspace_id = t.workspace_id AND ct.thread_id = t.id) AS turn_count
             FROM conversation_threads t
+            LEFT JOIN users u ON u.id = t.created_by
+            LEFT JOIN memberships m ON m.workspace_id = t.workspace_id AND m.user_id = t.created_by
             WHERE t.workspace_id = ${ws} AND t.archived_at IS NULL
+              ${actor && !actor.canViewAll ? sql`AND t.created_by = ${actor.userId}` : sql``}
             ORDER BY t.updated_at DESC
             LIMIT ${Math.min(100, Math.max(1, limit))}`,
       ),
@@ -143,6 +176,9 @@ export class ConversationService {
           title: row!.title,
           channel: row!.channel,
           defaultAudience: row!.default_audience,
+          createdBy: userId,
+          isOwnThread: true,
+          canReply: true,
           createdAt: row!.created_at,
           memoryState: {} as ThreadMemoryState,
         };
@@ -151,7 +187,7 @@ export class ConversationService {
     );
   }
 
-  async getThread(ws: string, threadId: string, effectiveAudience: Audience) {
+  async getThread(ws: string, threadId: string, effectiveAudience: Audience, actor?: ConversationActorScope) {
     return this.database.withTenant(ws, async (tx) => {
       const thread = await one<{
         id: string;
@@ -160,15 +196,31 @@ export class ConversationService {
         default_audience: Audience;
         active_revision: number;
         memory_state: ThreadMemoryState;
+        created_by: string | null;
+        created_by_name: string | null;
+        created_by_email: string | null;
+        created_by_role: string | null;
         created_at: string;
         updated_at: string;
       }>(
         tx,
-        sql`SELECT id, title, channel, default_audience, active_revision, memory_state, created_at, updated_at
-            FROM conversation_threads
-            WHERE workspace_id = ${ws} AND id = ${threadId} AND archived_at IS NULL`,
+        sql`SELECT t.id, t.title, t.channel, t.default_audience, t.active_revision, t.memory_state,
+                   t.created_by,
+                   COALESCE(NULLIF(trim(u.display_name), ''), split_part(u.email, '@', 1), 'Team member') AS created_by_name,
+                   u.email AS created_by_email,
+                   COALESCE(m.role, 'member') AS created_by_role,
+                   t.created_at, t.updated_at
+            FROM conversation_threads t
+            LEFT JOIN users u ON u.id = t.created_by
+            LEFT JOIN memberships m ON m.workspace_id = t.workspace_id AND m.user_id = t.created_by
+            WHERE t.workspace_id = ${ws} AND t.id = ${threadId} AND t.archived_at IS NULL`,
       );
       if (!thread) throw apiError(HttpStatus.NOT_FOUND, 'thread_not_found', 'Conversation thread not found.');
+      const isCreator = Boolean(actor && thread.created_by && thread.created_by === actor.userId);
+      if (actor && !actor.canViewAll && !isCreator) {
+        throw apiError(HttpStatus.NOT_FOUND, 'thread_not_found', 'Conversation thread not found.');
+      }
+      const isOwnThread = actor ? isCreator : true;
 
       const turns = await q<{
         id: string;
@@ -208,6 +260,12 @@ export class ConversationService {
         channel: thread.channel,
         defaultAudience: thread.default_audience,
         activeRevision: thread.active_revision,
+        createdBy: thread.created_by,
+        createdByName: thread.created_by_name,
+        createdByEmail: thread.created_by_email,
+        createdByRole: thread.created_by_role,
+        isOwnThread,
+        canReply: isOwnThread,
         createdAt: thread.created_at,
         updatedAt: thread.updated_at,
         turns: turns.map((t) => this.toTurnView(t)),
@@ -241,10 +299,117 @@ export class ConversationService {
         : 'buyer';
     const trustedScope: TrustedScope = { ...scope, effectiveAudience };
 
-    // Atomic thread creation (if new) + idempotency check + turn row creation in one DB round-trip
+    // Atomic pre-thread idempotency claim + thread creation (if new) + turn row creation (fixes A14 duplicate first turn!)
+    const preThreadHash = sha256(
+      JSON.stringify([input.threadId ?? null, input.message, input.attachmentIds, effectiveAudience, input.parentTurnId ?? null]),
+    );
     const init = await this.database.withTenant(
       ws,
       async (tx) => {
+        if (input.threadId) {
+          const targetThread = await one<{ id: string; created_by: string | null }>(
+            tx,
+            sql`SELECT id, created_by FROM conversation_threads
+                WHERE workspace_id = ${ws} AND id = ${input.threadId} AND archived_at IS NULL FOR UPDATE`,
+          );
+          if (!targetThread) {
+            throw apiError(HttpStatus.NOT_FOUND, 'thread_not_found', 'Conversation thread not found.');
+          }
+          if (scope.actorId && targetThread.created_by !== scope.actorId) {
+            if (scope.capabilities.includes('conversations.view_all')) {
+              throw apiError(
+                HttpStatus.FORBIDDEN,
+                'thread_read_only',
+                'You have read-only visibility into teammate conversations. Start a new chat of your own to send messages.',
+              );
+            }
+            throw apiError(HttpStatus.NOT_FOUND, 'thread_not_found', 'Conversation thread not found.');
+          }
+        }
+
+        // 1) Atomic claim BEFORE creating any new thread!
+        // INSERT ... ON CONFLICT DO NOTHING ensures at most ONE concurrent request wins the claim;
+        // losing concurrent requests block on SELECT ... FOR UPDATE until the winner commits thread_id & turn_id!
+        const claimed = await one<{ request_id: string }>(
+          tx,
+          sql`INSERT INTO conversation_idempotency_keys (
+                workspace_id, actor_user_id, operation, request_id, request_hash, status
+              ) VALUES (
+                ${ws}, ${scope.actorId}, 'submit_turn', ${input.requestId}, ${preThreadHash}, 'claimed'
+              )
+              ON CONFLICT (workspace_id, operation, request_id) DO NOTHING
+              RETURNING request_id`,
+        );
+        if (!claimed) {
+          const existingClaim = await one<{
+            actor_user_id: string | null;
+            request_hash: string;
+            thread_id: string | null;
+            turn_id: string | null;
+          }>(
+            tx,
+            sql`SELECT actor_user_id, request_hash, thread_id, turn_id
+                FROM conversation_idempotency_keys
+                WHERE workspace_id = ${ws} AND operation = 'submit_turn' AND request_id = ${input.requestId}
+                FOR UPDATE`,
+          );
+          if (existingClaim) {
+            if (scope.actorId && existingClaim.actor_user_id && existingClaim.actor_user_id !== scope.actorId) {
+              throw apiError(
+                HttpStatus.CONFLICT,
+                'idempotency_key_reused',
+                'This requestId belongs to another user.',
+              );
+            }
+            if (existingClaim.request_hash !== preThreadHash) {
+              throw apiError(
+                HttpStatus.CONFLICT,
+                'idempotency_key_reused',
+                'This requestId was already used with a different message or scope.',
+              );
+            }
+            if (existingClaim.turn_id) {
+              const replayedTurn = await one<{
+                id: string;
+                thread_id: string;
+                parent_turn_id: string | null;
+                turn_ordinal: number;
+                request_id: string;
+                channel: ConversationChannel;
+                requested_audience: Audience;
+                effective_audience: Audience;
+                message_text: string;
+                attachment_ids: string[];
+                status: string;
+                revision: number;
+                answer_text: string | null;
+                answer_language: string;
+                displayed_entity_ids: string[];
+                result_payload: TurnResult | null;
+                error_code: string | null;
+                error_message: string | null;
+                created_at: string;
+                completed_at: string | null;
+              }>(
+                tx,
+                sql`SELECT id, thread_id, parent_turn_id, turn_ordinal, request_id, channel, requested_audience,
+                           effective_audience, message_text, attachment_ids, status, revision, answer_text, answer_language,
+                           displayed_entity_ids, result_payload, error_code, error_message, created_at, completed_at
+                    FROM conversation_turns
+                    WHERE workspace_id = ${ws} AND id = ${existingClaim.turn_id}`,
+              );
+              if (replayedTurn) {
+                return {
+                  replayed: true as const,
+                  turn: this.toTurnView(replayedTurn),
+                  memory: {} as ThreadMemoryState,
+                  threadId: replayedTurn.thread_id,
+                };
+              }
+            }
+          }
+        }
+
         let resolvedThreadId = input.threadId ?? null;
         let thread: { id: string; memory_state: ThreadMemoryState; title: string } | null = null;
         if (!resolvedThreadId) {
@@ -310,15 +475,18 @@ export class ConversationService {
           return { replayed: true as const, turn: this.toTurnView(existing), memory: thread.memory_state, threadId: resolvedThreadId };
         }
 
-        // Verify all attachmentIds belong to this workspace and are ready
+        // Verify all attachmentIds belong to this workspace, are uploaded by this actor, and are ready
         if (input.attachmentIds.length > 0) {
-          const attRows = await q<{ id: string; status: string }>(
+          const attRows = await q<{ id: string; status: string; uploaded_by: string | null }>(
             tx,
-            sql`SELECT id, status FROM conversation_attachments
+            sql`SELECT id, status, uploaded_by FROM conversation_attachments
                 WHERE workspace_id = ${ws} AND id = ANY(${uuidArray(input.attachmentIds)})`,
           );
-          if (attRows.length !== input.attachmentIds.length) {
-            throw apiError(HttpStatus.NOT_FOUND, 'attachment_not_found', 'One or more attachment IDs do not exist in this workspace.');
+          if (
+            attRows.length !== input.attachmentIds.length ||
+            (scope.actorId && attRows.some((a) => a.uploaded_by !== scope.actorId))
+          ) {
+            throw apiError(HttpStatus.NOT_FOUND, 'attachment_not_found', 'One or more attachment IDs do not exist in your scope.');
           }
           const notReady = attRows.find((a) => a.status !== 'ready');
           if (notReady) {
@@ -345,6 +513,17 @@ export class ConversationService {
             ${options?.externalEventId ?? null}, ${input.requestedAudience}, ${effectiveAudience},
             ${input.message}, ${uuidArray(input.attachmentIds)}, 'running', 1
           )`);
+
+        await tx.execute(sql`
+          INSERT INTO conversation_idempotency_keys (
+            workspace_id, actor_user_id, operation, request_id, request_hash, thread_id, turn_id, status
+          ) VALUES (
+            ${ws}, ${scope.actorId}, 'submit_turn', ${input.requestId}, ${preThreadHash}, ${resolvedThreadId}, ${turnId}, 'claimed'
+          )
+          ON CONFLICT (workspace_id, operation, request_id) DO UPDATE SET
+            thread_id = EXCLUDED.thread_id,
+            turn_id = EXCLUDED.turn_id,
+            updated_at = now()`);
 
         if (thread.title === 'New conversation' && turnOrdinal === 1) {
           await tx.execute(sql`
@@ -483,19 +662,19 @@ export class ConversationService {
       }
 
       if (req.intent === 'rfq_attachment' && ctx.attachmentIds.length > 0) {
-        await emitEvent('progress', 'Processing attached RFQ file', { requirementId: req.id });
+        await emitEvent('progress', `Processing ${ctx.attachmentIds.length} attached RFQ file(s)`, { requirementId: req.id });
         const attStarted = Date.now();
         try {
-          const rfqJob = await this.rfq.createFromAttachment(ws, scope.actorId, {
-            attachmentId: ctx.attachmentIds[0],
+          const rfqJob = await this.rfq.createFromAttachments(ws, scope.actorId, {
+            attachmentIds: ctx.attachmentIds,
             threadId: ctx.threadId,
             turnId: ctx.turnId,
             effectiveAudience: scope.effectiveAudience,
-            idempotencyKey: `turn-rfq:${ctx.turnId}:${ctx.attachmentIds[0]}`,
+            idempotencyKey: `turn-rfq:${ctx.turnId}:${ctx.attachmentIds.join(',')}`,
           });
           rfqJobId = rfqJob.id;
           rfqSummary =
-            `RFQ job queued (${rfqJob.totalLines} extracted line(s) across ${rfqJob.totalRegions} region(s)). ` +
+            `RFQ batch queued across ${ctx.attachmentIds.length} file(s) (${rfqJob.totalLines} extracted line(s) across ${rfqJob.totalRegions} region(s)). ` +
             `Open the RFQ ledger to inspect paginated line-by-line status or export to CSV once processing finishes.`;
           return {
             requirement: req,
@@ -569,6 +748,101 @@ export class ConversationService {
         }
       }
 
+      if ((req.intent === 'pagination_next' || req.intent === 'rejection_followup') && ctx.memory.activeResultSessionId) {
+        const startedPg = Date.now();
+        if (req.intent === 'rejection_followup') {
+          const prevItems = ctx.memory.displayedLists?.at(-1)?.items ?? [];
+          if (prevItems.length > 0) {
+            await this.resultSessions.rejectEntities(
+              ws,
+              ctx.memory.activeResultSessionId,
+              prevItems.map((i) => i.entityId),
+            );
+          }
+        }
+        const page = await this.resultSessions.nextPage(ws, {
+          sessionId: ctx.memory.activeResultSessionId,
+          requestId: ctx.requestId,
+          effectiveAudience: scope.effectiveAudience,
+        });
+        const pageClaims: Claim[] = page.items.map((item) => ({
+          requirementId: req.id,
+          subjectId: item.entityId,
+          subjectCode: item.code,
+          subjectTitle: item.title,
+          entityKind: item.entityKind,
+          field: item.entityKind === 'service_offering' ? 'service_rate' : item.priceAmount ? 'price' : 'offering',
+          typedValue: item.priceAmount
+            ? `${item.currency === 'INR' ? '₹' : item.currency ? `${item.currency} ` : ''}${item.priceAmount}${item.basis ? ` (${item.basis.replace(/_/g, ' ')})` : ''}`
+            : item.title,
+          unit: item.basis,
+          currency: item.currency,
+          basis: item.basis,
+          verdict: item.verified ? 'supported' : 'conditional',
+          reason: item.stockQuantity !== null ? `Verified stock: ${item.stockQuantity}` : item.reason,
+          evidenceRefs: item.evidenceId
+            ? [
+                {
+                  evidenceId: item.evidenceId,
+                  entityId: item.entityId,
+                  sourceId: null,
+                  sourceVersionId: item.sourceVersionId,
+                  factId: null,
+                  locator: null,
+                  observedAt: null,
+                  visibility: 'buyer_facing',
+                },
+              ]
+            : [],
+        }));
+        return {
+          requirement: req,
+          status: page.items.length > 0 ? 'verified' : 'partial',
+          branchOutcomes: [
+            {
+              requirementId: req.id,
+              route: 'typed_sql',
+              status: page.items.length > 0 ? 'ok' : 'empty',
+              candidates: page.items.length,
+              coverage: page.exhausted ? 'complete' : 'partial',
+              duration: Date.now() - startedPg,
+              safeError: null,
+            },
+          ],
+          supportedClaims: pageClaims.filter((c) => c.verdict === 'supported'),
+          conditionalClaims: pageClaims.filter((c) => c.verdict !== 'supported'),
+          gaps:
+            page.items.length === 0
+              ? [
+                  {
+                    requirementId: req.id,
+                    kind: 'no_verified_fit',
+                    message: `All ${page.totalEligible} eligible matches have been shown; no unseen items remain.`,
+                    retryable: false,
+                  },
+                ]
+              : [],
+          clarification: page.exhausted
+            ? `That covers all ${page.totalEligible} eligible match(es). Would you like to relax a filter or adjust requirements?`
+            : `Showing ${page.shownCount} of ${page.totalEligible} eligible matches (${page.remainingCount} remaining). Ask "show more" to continue.`,
+          actions: [],
+          displayedItems: page.items
+            .filter((item) => isSelectableCatalogKind(item.entityKind))
+            .map((item) => ({
+              entityId: item.entityId,
+              entityKind: item.entityKind,
+              code: item.code,
+              title: item.title,
+              priceAmount: item.priceAmount,
+              currency: item.currency,
+              basis: item.basis,
+              sourceVersionId: item.sourceVersionId,
+            })),
+          sourceVersions: page.items.map((i) => i.sourceVersionId).filter((x): x is string => Boolean(x)),
+          recoveryReason: null,
+        };
+      }
+
       return this.verifier.executeRequirement(
         scope,
         req,
@@ -597,9 +871,14 @@ export class ConversationService {
     const allConditional: Claim[] = [];
     const allGaps: TurnGap[] = [];
     const allActions: SuggestedAction[] = [];
+    const allAggregateProofs: AggregateProofReceipt[] = [];
     const allSourceVersions = new Set<string>();
     const rawDisplayed: Array<Omit<DisplayedItemMemory, 'ordinal' | 'turnId'>> = [];
     let clarification: string | null = null;
+    let directResponseText: string | null = null;
+    let workflowContract: WorkflowInteractionContract | null = null;
+    let nextActiveReviewId: string | null = ctx.memory.activeReviewId ?? null;
+    let nextExplicitSelected = ctx.memory.explicitSelectedItems;
 
     for (const r of reqResults) {
       allBranches.push(...r.branchOutcomes);
@@ -607,6 +886,7 @@ export class ConversationService {
       allConditional.push(...r.conditionalClaims);
       allGaps.push(...r.gaps);
       allActions.push(...r.actions);
+      if (r.aggregateProof) allAggregateProofs.push(r.aggregateProof);
       for (const sv of r.sourceVersions) allSourceVersions.add(sv);
       if (!clarification && r.clarification) clarification = r.clarification;
       for (const item of r.displayedItems) {
@@ -614,18 +894,302 @@ export class ConversationService {
       }
     }
 
-    await emitEvent('progress', 'Verifying citations and drafting answer', {});
+    // Handle workflow-aware intents deterministically BEFORE fallback rendering (Section 3 & 4)
+    const isMetaClarify = requirements.length === 1 && requirements[0].intent === 'workflow_clarify';
+    const isPureQuoteStart =
+      requirements.length === 1 &&
+      requirements[0].intent === 'quote_workflow' &&
+      requirements[0].queryMode === 'no_retrieval';
+    const isStructuredQuoteLines =
+      requirements.length > 0 && requirements.every((r) => r.intent === 'quote_workflow' && r.structuredSelection);
+
+    if (isMetaClarify) {
+      const currentWf = await this.workflows.getThreadWorkflow(ws, ctx.threadId, scope.effectiveAudience, scope.capabilities);
+      directResponseText = this.workflows.explainActiveWorkflowField(
+        currentWf.workflow?.nextAction ?? null,
+        parsed.language,
+      );
+      workflowContract = currentWf.workflow;
+    } else if (isStructuredQuoteLines && scope.actorId && scope.capabilities.includes('quotes.review')) {
+      // Every bound SKU-quantity line is preserved and converted directly into a durable Quote Review!
+      const reviewLines = requirements.map((req, idx) => {
+        const exec = reqResults[idx];
+        const matched = exec?.displayedItems[0] ?? null;
+        const skuRaw = req.entityRefs.find((e) => e.kind === 'sku_or_code' || e.kind === 'ordinal_ref')?.raw ?? req.rawText;
+        const resolvedId = matched?.entityId ?? req.entityRefs.find((e) => e.resolvedEntityId)?.resolvedEntityId ?? null;
+        const matchedKind = matched?.entityKind ?? exec?.supportedClaims[0]?.entityKind ?? 'product_variant';
+        return {
+          requirementText: req.rawText,
+          entityId: resolvedId,
+          itemCode: matched?.code ?? skuRaw,
+          itemTitle: matched?.title ?? null,
+          itemKind: (matchedKind === 'service_offering' ? 'service_offering' : 'product_variant') as
+            | 'product_variant'
+            | 'service_offering',
+          requestedQuantity: req.quantity ?? null,
+          quotedQuantity: req.quantity ?? null,
+          unit: req.unit ?? null,
+          location: 'default',
+          discountPct: 0,
+          excluded: false,
+          excludedAcknowledged: false,
+        };
+      });
+
+      const review = await this.quotations.createReview(ws, scope.actorId, scope.effectiveAudience, {
+        threadId: ctx.threadId,
+        audience: scope.effectiveAudience,
+        lines: reviewLines,
+      });
+      nextActiveReviewId = review.id;
+      nextExplicitSelected = review.lines
+        .filter((l) => Boolean(l.entityId))
+        .map((l) => ({
+          entityId: l.entityId!,
+          entityKind: l.itemKind ?? 'product_variant',
+          code: l.itemCode ?? '',
+          title: l.itemTitle ?? l.requirementText,
+          quantity: l.quotedQuantity,
+          unit: l.unit,
+        }));
+      workflowContract = await this.workflows.computeContractForReview(
+        ws,
+        ctx.threadId,
+        review.id,
+        scope.effectiveAudience,
+        scope.capabilities,
+        { turnId: ctx.turnId },
+      );
+
+      const lineSummary = review.lines
+        .map((l) => `- **${l.itemTitle ?? l.itemCode ?? l.requirementText}** (${l.itemCode ?? '—'}) · Qty: ${l.quotedQuantity ?? 'missing'}${l.unit ? ` ${l.unit}` : ''}${l.lineSubtotal ? ` · ${l.currency ?? ''} ${l.lineSubtotal}` : ''}`)
+        .join('\n');
+      directResponseText =
+        `Prepared your quotation review with all **${review.lines.length} lines** retained:\n\n${lineSummary}\n\n` +
+        (workflowContract.nextAction?.kind === 'resolve_shortfall'
+          ? 'Some lines exceed verified available stock — choose how to handle the shortfall below.'
+          : workflowContract.nextAction?.kind === 'verify_stock'
+            ? 'Review or skip stock verification below, then proceed to final confirmation.'
+            : 'Inspect totals, choose a PDF design, and click **Verify & Generate Quote PDF** when ready.');
+    } else if (isPureQuoteStart) {
+      const req0 = requirements[0];
+      if (req0.ordinalEdit && ctx.memory.activeReviewId && scope.actorId && scope.capabilities.includes('quotes.review')) {
+        // Edit a single ordinal line directly on the active quote review without touching the other lines!
+        const activeRev = await this.quotations.getReview(ws, ctx.memory.activeReviewId, scope.effectiveAudience).catch(() => null);
+        const targetLine = activeRev?.lines.find((l) => l.ordinal === req0.ordinalEdit!.ordinal) ?? null;
+        if (activeRev && targetLine) {
+          const updated = await this.quotations.patchReview(ws, scope.actorId, scope.effectiveAudience, activeRev.id, {
+            expectedRevision: activeRev.revision,
+            audience: scope.effectiveAudience,
+            lineUpdates: [
+              {
+                lineId: targetLine.id,
+                quotedQuantity: req0.ordinalEdit.newQuantity,
+                unit: req0.ordinalEdit.unit ?? targetLine.unit,
+              },
+            ],
+          });
+          workflowContract = await this.workflows.computeContractForReview(
+            ws,
+            ctx.threadId,
+            updated.id,
+            scope.effectiveAudience,
+            scope.capabilities,
+            { turnId: ctx.turnId },
+          );
+          const refreshedLine = updated.lines.find((l) => l.id === targetLine.id);
+          directResponseText = `Updated line #${targetLine.ordinal} (**${targetLine.itemCode ?? targetLine.itemTitle}**) to **${req0.ordinalEdit.newQuantity}** (preserving all other ${updated.lines.length - 1} line(s)). Updated line subtotal: ${refreshedLine?.currency ?? ''} ${refreshedLine?.lineSubtotal ?? '—'}.`;
+        }
+      }
+
+      if (!directResponseText && ctx.memory.activeReviewId) {
+        const activeRev = await this.quotations.getReview(ws, ctx.memory.activeReviewId, scope.effectiveAudience).catch(() => null);
+        if (activeRev && activeRev.status !== 'CANCELLED') {
+          workflowContract = await this.workflows.computeContractForReview(
+            ws,
+            ctx.threadId,
+            activeRev.id,
+            scope.effectiveAudience,
+            scope.capabilities,
+            { turnId: ctx.turnId },
+          );
+          directResponseText = `Resumed your active quotation review (${activeRev.lines.length} line(s), revision r${activeRev.revision}). Continue with the step below.`;
+        }
+      }
+
+      if (!directResponseText) {
+        const recentDisplayed = ctx.memory.displayedLists?.at(-1)?.items ?? [];
+        if (recentDisplayed.length > 0) {
+          const wfId = this.workflows.newWorkflowId();
+          const selectAction = await this.workflows.proposeAction(ws, {
+            threadId: ctx.threadId,
+            turnId: ctx.turnId,
+            reviewId: null,
+            workflowId: wfId,
+            kind: 'select_items',
+            effectiveAudience: scope.effectiveAudience,
+            revision: 1,
+            dependencyVersion: 'v1',
+            payload: {
+              reason: 'quote_requires_item_selection',
+              lineIds: [],
+              allowedChoices: ['start_quote', 'upload_rfq'],
+              canSkip: true,
+              items: recentDisplayed.map((d) => ({
+                entityId: d.entityId,
+                code: d.code,
+                title: d.title,
+                priceAmount: d.priceAmount ?? null,
+                currency: d.currency ?? null,
+                basis: d.basis ?? null,
+              })),
+            },
+          });
+          workflowContract = {
+            workflowId: wfId,
+            reviewId: null,
+            revision: 1,
+            state: 'needs_selection',
+            actionState: 'proposed',
+            nextAction: selectAction,
+          };
+          directResponseText =
+            'Yes — I can prepare a quotation. Select which of your recent options below you want to include (with quantities), or upload an RFQ file.';
+        } else {
+          directResponseText =
+            'Yes — I can prepare a quotation. Tell me which product or service codes and quantities you want to quote, or attach an RFQ spreadsheet/PDF.';
+        }
+      }
+    }
+
+    // Persist server-owned paginated ResultSession whenever discovery produced candidates (A07!)
+    let activeSessionMeta: TurnResult['resultSession'] = null;
+    const discoveryWithPool = reqResults.find((r) => (r.allEligibleCandidates?.length ?? 0) > 0);
+    if (discoveryWithPool?.allEligibleCandidates && discoveryWithPool.allEligibleCandidates.length > 0) {
+      const page1 = await this.resultSessions.createSession(ws, {
+        threadId: ctx.threadId,
+        actorUserId: scope.actorId,
+        effectiveAudience: scope.effectiveAudience,
+        requirementKey: discoveryWithPool.requirement.id,
+        queryText: discoveryWithPool.requirement.normalizedQuery || discoveryWithPool.requirement.rawText,
+        constraints: {
+          predicates: discoveryWithPool.requirement.hardPredicates,
+          exclusions: discoveryWithPool.requirement.exclusions,
+        },
+        candidates: discoveryWithPool.allEligibleCandidates,
+        pageSize: 6,
+      });
+      activeSessionMeta = {
+        sessionId: page1.sessionId,
+        pageNumber: page1.pageNumber,
+        totalEligible: page1.totalEligible,
+        shownCount: page1.shownCount,
+        remainingCount: page1.remainingCount,
+        exhausted: page1.exhausted,
+        nextCursor: page1.nextCursor,
+        revision: page1.revision,
+      };
+    }
+
+    // Exact decision-key suppression only (removed brittle global field-substring suppression per Section 4!)
+    const settledDecisions = await this.database.withTenant(ws, (tx) =>
+      q<{ decision_key: string; status: string }>(
+        tx,
+        sql`SELECT decision_key, status
+            FROM conversation_decisions
+            WHERE workspace_id = ${ws} AND thread_id = ${ctx.threadId} AND status IN ('answered','skipped')`,
+      ),
+    );
+    const settledKeys = new Set(settledDecisions.map((d) => d.decision_key));
+    if (clarification && requirements.length === 1 && settledKeys.has(`clarify:${requirements[0].id}`)) {
+      clarification = null;
+    }
+
+    const paginationNote =
+      activeSessionMeta && activeSessionMeta.remainingCount > 0
+        ? `Showing ${activeSessionMeta.shownCount} of ${activeSessionMeta.totalEligible} verified matches (${activeSessionMeta.remainingCount} more available — ask "show more" or "aur dikhao" to see the next page).`
+        : null;
+
+    // Load real workspace readiness when explaining capabilities or drafting emails
+    const needsHelpReadiness =
+      parsed.task === 'platform_help' || parsed.task === 'compose_email' || parsed.task === 'edit_draft';
+    const workspaceHelp = needsHelpReadiness ? await this.loadWorkspaceHelpReadiness(ws, scope) : undefined;
+
+    // Inspect attachment bytes read-only when summarizing files without triggering RFQ workflow
+    const attachmentSummaryData =
+      parsed.task === 'attachment_summary' && ctx.attachmentIds.length > 0
+        ? await this.rfq.inspectAttachmentsForSummary(ws, scope.actorId, ctx.attachmentIds)
+        : null;
+
+    // Filter displayed catalog memory strictly to authorized sellable entity kinds
+    const selectableDisplayed = rawDisplayed.filter(
+      (item) => !item.entityKind || isSelectableCatalogKind(item.entityKind),
+    );
+    const shouldExposeBrowseList =
+      parsed.task === 'catalog_browse' ||
+      parsed.task === 'pagination' ||
+      parsed.task === 'exact_lookup' ||
+      parsed.task === 'compare_options';
+
+    const displayedMemory: DisplayedItemMemory[] = shouldExposeBrowseList
+      ? selectableDisplayed.slice(0, 12).map((item, idx) => ({
+          ...item,
+          ordinal: idx + 1,
+          turnId: ctx.turnId,
+        }))
+      : [];
+    const displayedEntityIds = displayedMemory.map((d) => d.entityId);
+
+    // Build authoritative browseItems ONLY from genuine sellable items
+    const preliminaryBrowseItems: BrowseCatalogItemView[] = displayedMemory.map((d) => {
+      const claim = [...allSupported, ...allConditional].find(
+        (c) => c.subjectId === d.entityId && (c.field === 'price' || c.field === 'service_rate'),
+      );
+      const anyEntityClaim = claim ?? [...allSupported, ...allConditional].find((c) => c.subjectId === d.entityId);
+      const parsedNum = d.priceAmount ? Number(d.priceAmount) : null;
+      const entityKind =
+        d.entityKind ||
+        anyEntityClaim?.entityKind ||
+        (claim?.field === 'service_rate' ? 'service_offering' : 'product_variant');
+      return {
+        entityId: d.entityId,
+        code: d.code,
+        title: d.title,
+        entityKind,
+        unitPriceDisplay:
+          claim?.typedValue ??
+          (d.priceAmount ? `${d.currency === 'INR' ? '₹' : `${d.currency ?? ''} `}${d.priceAmount}` : null),
+        unitPriceNumeric: parsedNum !== null && Number.isFinite(parsedNum) ? parsedNum : null,
+        currency: d.currency ?? claim?.currency ?? null,
+        unit: claim?.unit ?? null,
+        basis: d.basis ?? claim?.basis ?? null,
+        evidenceId: claim?.evidenceRefs[0]?.evidenceId ?? anyEntityClaim?.evidenceRefs[0]?.evidenceId ?? null,
+        verdict: claim?.verdict === 'conditional' ? 'conditional' : 'supported',
+      };
+    });
+
+    await emitEvent('progress', 'Verifying citations and drafting answer', { task: parsed.task });
 
     const rendered = await this.renderer.render({
       userMessage: ctx.message,
       language: parsed.language,
       effectiveAudience: scope.effectiveAudience,
+      task: parsed.task,
+      responseFormat: parsed.responseFormat,
       requirements,
       supportedClaims: allSupported,
       conditionalClaims: allConditional,
       gaps: allGaps,
       clarification,
       rfqSummary,
+      paginationNote,
+      aggregateProofs: allAggregateProofs,
+      directResponseText,
+      workspaceHelp,
+      priorArtifact: ctx.memory.lastArtifact ?? null,
+      attachmentSummaryData,
+      browseItems: preliminaryBrowseItems,
+      hasActiveWorkflow: Boolean(workflowContract),
     });
 
     const verifiedCount = reqResults.filter((r) => r.status === 'verified').length;
@@ -640,18 +1204,23 @@ export class ConversationService {
           ? 'partial'
           : 'completed';
 
-    const displayedMemory: DisplayedItemMemory[] = rawDisplayed.slice(0, 12).map((item, idx) => ({
-      ...item,
-      ordinal: idx + 1,
-      turnId: ctx.turnId,
-    }));
-    const displayedEntityIds = displayedMemory.map((d) => d.entityId);
+    // Core invariant: expose interactive browseItems ONLY when presentation explicitly enables select_for_quote
+    // (or conservative legacy mode without presentation) and no active workflow step owns the selector.
+    const catalogMode = rendered.presentation?.catalogMode;
+    const visibleBrowseItems =
+      !workflowContract &&
+      preliminaryBrowseItems.length > 0 &&
+      (catalogMode === undefined || catalogMode === 'select_for_quote')
+        ? preliminaryBrowseItems.filter((item) => isSelectableCatalogKind(item.entityKind))
+        : [];
 
     const turnResult: TurnResult = {
       revision: ctx.revision,
       status: turnStatus,
+      task: rendered.presentation?.task ?? parsed.task,
       answerText: rendered.answerText,
       answerLanguage: parsed.language,
+      presentation: rendered.presentation,
       requirements,
       branchOutcomes: allBranches,
       supportedClaims: allSupported,
@@ -666,23 +1235,137 @@ export class ConversationService {
         failedRequirements: failedCount,
         degraded,
       },
-      displayedEntityIds,
+      displayedEntityIds: catalogMode === 'none' ? [] : displayedEntityIds,
       rfqJobId,
       sourceVersions: [...allSourceVersions],
+      resultSession: activeSessionMeta,
+      workflow: workflowContract,
+      browseItems: visibleBrowseItems.length > 0 ? visibleBrowseItems : undefined,
+      aggregateProofs: allAggregateProofs.length > 0 ? allAggregateProofs : undefined,
+      policyVersion: rendered.policyVersion,
     };
 
-    // Update thread memory with ordered displayed items & active constraints
+    // Update thread memory:
+    //  - Preserve active email draft / artifact across side-detours like platform_help or clarification!
+    //  - Keep displayedLists purely for sellable catalog browsing turns!
+    const inferredCategoryLabel =
+      discoveryWithPool?.requirement.normalizedQuery ||
+      allAggregateProofs[0]?.categoryFilter ||
+      ctx.memory.activeCategoryLabel ||
+      null;
+
+    const emailBlock = rendered.presentation?.blocks.find((b) => b.type === 'email_draft');
+    const compareBlock = rendered.presentation?.blocks.find((b) => b.type === 'comparison_table');
+    const referencedFromClaims = [...allSupported, ...allConditional]
+      .filter((c) => Boolean(c.subjectId))
+      .reduce<ThreadArtifactMemory['referencedEntities']>((acc, c) => {
+        if (!c.subjectId || acc.some((x) => x.entityId === c.subjectId)) return acc;
+        acc.push({
+          entityId: c.subjectId,
+          entityKind: c.entityKind ?? 'product_variant',
+          code: c.subjectCode ?? '',
+          title: c.subjectTitle ?? c.subjectCode ?? 'Item',
+          priceText: c.field === 'price' || c.field === 'service_rate' ? c.typedValue : null,
+          unit: c.unit,
+        });
+        return acc;
+      }, [])
+      .slice(0, 12);
+
+    let nextLastArtifact: ThreadArtifactMemory | null = ctx.memory.lastArtifact ?? null;
+    if (emailBlock && emailBlock.type === 'email_draft') {
+      nextLastArtifact = {
+        kind: 'email_draft',
+        revision: ctx.revision,
+        turnId: ctx.turnId,
+        subject: emailBlock.subject,
+        recipient: emailBlock.recipient,
+        tone: emailBlock.toneLabel ?? null,
+        language: emailBlock.language,
+        hasTable: Boolean(emailBlock.inlineTable),
+        content: emailBlock.copyText,
+        emailDraft: {
+          recipient: emailBlock.recipient,
+          subject: emailBlock.subject,
+          toneLabel: emailBlock.toneLabel ?? null,
+          greeting: emailBlock.greeting,
+          paragraphs: emailBlock.paragraphs,
+          inlineTable: emailBlock.inlineTable ?? null,
+          closing: emailBlock.closing,
+          signOff: emailBlock.signOff,
+          copyText: emailBlock.copyText,
+        },
+        referencedEntities: referencedFromClaims.length
+          ? referencedFromClaims
+          : ctx.memory.lastArtifact?.referencedEntities ?? [],
+      };
+    } else if (compareBlock) {
+      nextLastArtifact = {
+        kind: 'comparison',
+        revision: ctx.revision,
+        turnId: ctx.turnId,
+        title: parsed.task,
+        language: parsed.language,
+        hasTable: true,
+        content: rendered.answerText.slice(0, 3500),
+        emailDraft: null,
+        referencedEntities: referencedFromClaims,
+      };
+    } else if (parsed.task === 'attachment_summary') {
+      nextLastArtifact = {
+        kind: 'summary',
+        revision: ctx.revision,
+        turnId: ctx.turnId,
+        language: parsed.language,
+        content: rendered.answerText.slice(0, 3500),
+        emailDraft: null,
+        referencedEntities: [],
+      };
+    }
+
+    const nextRecentTurns = [
+      ...(ctx.memory.recentTurns ?? []).slice(-3),
+      {
+        turnId: ctx.turnId,
+        task: turnResult.task,
+        messageText: ctx.message.slice(0, 300),
+        answerSummary: rendered.answerText.slice(0, 350),
+        language: parsed.language,
+      },
+    ];
+
+    const shouldAppendDisplayedList =
+      displayedMemory.length > 0 &&
+      (parsed.task === 'catalog_browse' || parsed.task === 'pagination' || parsed.task === 'exact_lookup' || parsed.task === 'compare_options') &&
+      !parsed.responseFormat.namesOnly &&
+      parsed.responseFormat.maxLines !== 1;
+
     const nextMemory: ThreadMemoryState = {
-      displayedLists:
-        displayedMemory.length > 0
-          ? [
-              ...(ctx.memory.displayedLists ?? []).slice(-3),
-              { turnId: ctx.turnId, label: ctx.message.slice(0, 50), items: displayedMemory },
-            ]
-          : ctx.memory.displayedLists ?? [],
-      selectedEntityId: displayedMemory.length === 1 ? displayedMemory[0].entityId : ctx.memory.selectedEntityId ?? null,
-      selectedCode: displayedMemory.length === 1 ? displayedMemory[0].code : ctx.memory.selectedCode ?? null,
-      selectedTitle: displayedMemory.length === 1 ? displayedMemory[0].title : ctx.memory.selectedTitle ?? null,
+      displayedLists: shouldAppendDisplayedList
+        ? [
+            ...(ctx.memory.displayedLists ?? []).slice(-3),
+            {
+              turnId: ctx.turnId,
+              label: ctx.message.slice(0, 50),
+              categoryLabel: inferredCategoryLabel,
+              items: displayedMemory,
+            },
+          ]
+        : ctx.memory.displayedLists ?? [],
+      explicitSelectedItems: nextExplicitSelected,
+      selectedEntityId: ctx.memory.selectedEntityId ?? null,
+      selectedCode: ctx.memory.selectedCode ?? null,
+      selectedTitle: ctx.memory.selectedTitle ?? null,
+      activeCategoryLabel: inferredCategoryLabel,
+      activeResultSessionId: activeSessionMeta?.sessionId ?? ctx.memory.activeResultSessionId ?? null,
+      activeWorkflowId: workflowContract?.workflowId ?? ctx.memory.activeWorkflowId ?? null,
+      activeReviewId: nextActiveReviewId,
+      lastPendingActionId: workflowContract?.nextAction?.id ?? ctx.memory.lastPendingActionId ?? null,
+      lastPendingActionKind: workflowContract?.nextAction?.kind ?? ctx.memory.lastPendingActionKind ?? null,
+      lastTask: (turnResult.task ?? parsed.task) as TurnTask,
+      lastTopic: ctx.message.slice(0, 80),
+      lastArtifact: nextLastArtifact,
+      recentTurns: nextRecentTurns,
       activeConstraints: parsed.updatedConstraints ?? ctx.memory.activeConstraints,
     };
 
@@ -753,8 +1436,25 @@ export class ConversationService {
 
         await tx.execute(sql`
           UPDATE conversation_threads
-          SET memory_state = ${jsonb(nextMemory)}, active_revision = active_revision + 1, updated_at = now()
+          SET memory_state = ${jsonb(nextMemory)},
+              summary_json = ${jsonb({
+                lastTurnId: ctx.turnId,
+                activeConstraints: nextMemory.activeConstraints ?? {},
+                selectedCode: nextMemory.selectedCode ?? null,
+                activeResultSessionId: nextMemory.activeResultSessionId ?? null,
+                rfqJobId,
+                updatedAt: new Date().toISOString(),
+              })},
+              summary_revision = summary_revision + 1,
+              summary_through_ordinal = GREATEST(summary_through_ordinal, COALESCE((SELECT turn_ordinal FROM conversation_turns WHERE id = ${ctx.turnId}), 1)),
+              active_revision = active_revision + 1,
+              updated_at = now()
           WHERE workspace_id = ${ws} AND id = ${ctx.threadId}`);
+
+        await tx.execute(sql`
+          UPDATE conversation_idempotency_keys
+          SET status = ${turnStatus === 'failed' ? 'failed' : 'completed'}, updated_at = now()
+          WHERE workspace_id = ${ws} AND operation = 'submit_turn' AND request_id = ${ctx.requestId}`);
 
         await tx.execute(sql`
           INSERT INTO retrieval_traces (
@@ -766,7 +1466,7 @@ export class ConversationService {
             ${jsonb({ supported: allSupported.length, conditional: allConditional.length, gaps: allGaps.length, displayed: displayedEntityIds.length })},
             ${reqResults.find((r) => r.recoveryReason)?.recoveryReason ?? null},
             ${latencyMs},
-            ${jsonb({ usedSynthesis: rendered.usedSynthesis, validationViolations: rendered.validationViolations.length })}
+            ${jsonb({ usedSynthesis: rendered.usedSynthesis, validationViolations: rendered.validationViolations.length, policyVersion: rendered.policyVersion, modelUsed: rendered.modelUsed })}
           )`);
 
         await flushPendingEvents(tx);
@@ -784,11 +1484,17 @@ export class ConversationService {
 
   /* ----------------------- Turn Read, Events, Cancel, Retry, Draft ------ */
 
-  async getTurn(ws: string, turnId: string, effectiveAudience: Audience): Promise<PersistedTurnView> {
+  async getTurn(
+    ws: string,
+    turnId: string,
+    effectiveAudience: Audience,
+    actor?: ConversationActorScope,
+  ): Promise<PersistedTurnView> {
     const row = await this.database.withTenant(ws, (tx) =>
       one<{
         id: string;
         thread_id: string;
+        thread_created_by: string | null;
         parent_turn_id: string | null;
         turn_ordinal: number;
         request_id: string;
@@ -809,22 +1515,33 @@ export class ConversationService {
         completed_at: string | null;
       }>(
         tx,
-        sql`SELECT id, thread_id, parent_turn_id, turn_ordinal, request_id, channel, requested_audience, effective_audience,
-                   message_text, attachment_ids, status, revision, answer_text, answer_language, displayed_entity_ids,
-                   result_payload, error_code, error_message, created_at, completed_at
-            FROM conversation_turns
-            WHERE workspace_id = ${ws} AND id = ${turnId}`,
+        sql`SELECT ct.id, ct.thread_id, t.created_by AS thread_created_by, ct.parent_turn_id, ct.turn_ordinal,
+                   ct.request_id, ct.channel, ct.requested_audience, ct.effective_audience,
+                   ct.message_text, ct.attachment_ids, ct.status, ct.revision, ct.answer_text, ct.answer_language,
+                   ct.displayed_entity_ids, ct.result_payload, ct.error_code, ct.error_message, ct.created_at, ct.completed_at
+            FROM conversation_turns ct
+            INNER JOIN conversation_threads t ON t.workspace_id = ct.workspace_id AND t.id = ct.thread_id AND t.archived_at IS NULL
+            WHERE ct.workspace_id = ${ws} AND ct.id = ${turnId}`,
       ),
     );
     if (!row) throw apiError(HttpStatus.NOT_FOUND, 'turn_not_found', 'Turn not found.');
+    if (actor && !actor.canViewAll && row.thread_created_by !== actor.userId) {
+      throw apiError(HttpStatus.NOT_FOUND, 'turn_not_found', 'Turn not found.');
+    }
     if (effectiveAudience === 'buyer' && row.effective_audience === 'internal') {
       throw apiError(HttpStatus.FORBIDDEN, 'internal_turn_denied', 'Your role cannot open an internal-audience turn.');
     }
     return this.toTurnView(row);
   }
 
-  async listTurnEvents(ws: string, turnId: string, effectiveAudience: Audience, afterSeq = 0) {
-    await this.getTurn(ws, turnId, effectiveAudience);
+  async listTurnEvents(
+    ws: string,
+    turnId: string,
+    effectiveAudience: Audience,
+    afterSeq = 0,
+    actor?: ConversationActorScope,
+  ) {
+    await this.getTurn(ws, turnId, effectiveAudience, actor);
     return this.database.withTenant(ws, (tx) =>
       q<{ seq: number; event_type: string; label: string; payload: Record<string, unknown>; created_at: string }>(
         tx,
@@ -837,7 +1554,27 @@ export class ConversationService {
     );
   }
 
-  async cancelTurn(ws: string, userId: string, turnId: string) {
+  async cancelTurn(ws: string, userId: string, turnId: string, canViewAll = false) {
+    const turnOwner = await this.database.withTenant(ws, (tx) =>
+      one<{ created_by: string | null }>(
+        tx,
+        sql`SELECT t.created_by
+            FROM conversation_turns ct
+            INNER JOIN conversation_threads t ON t.workspace_id = ct.workspace_id AND t.id = ct.thread_id AND t.archived_at IS NULL
+            WHERE ct.workspace_id = ${ws} AND ct.id = ${turnId}`,
+      ),
+    );
+    if (!turnOwner) throw apiError(HttpStatus.NOT_FOUND, 'turn_not_found', 'Turn not found.');
+    if (turnOwner.created_by !== userId) {
+      if (canViewAll) {
+        throw apiError(
+          HttpStatus.FORBIDDEN,
+          'thread_read_only',
+          'You have read-only visibility into teammate conversations.',
+        );
+      }
+      throw apiError(HttpStatus.NOT_FOUND, 'turn_not_found', 'Turn not found.');
+    }
     const seq = await this.nextEventSeq(ws, turnId);
     await this.database.withTenant(
       ws,
@@ -857,13 +1594,45 @@ export class ConversationService {
   }
 
   async retryTurn(scope: TrustedScope, turnId: string, requirementIds?: string[]) {
-    const existing = await this.getTurn(scope.workspaceId, turnId, scope.effectiveAudience);
+    const actor: ConversationActorScope | undefined = scope.actorId
+      ? { userId: scope.actorId, canViewAll: scope.capabilities.includes('conversations.view_all') }
+      : undefined;
+    const existing = await this.getTurn(scope.workspaceId, turnId, scope.effectiveAudience, actor);
+    await assertConversationThreadAccess(this.database, scope.workspaceId, existing.threadId, actor, 'write');
     const thread = await this.database.withTenant(scope.workspaceId, (tx) =>
       one<{ memory_state: ThreadMemoryState }>(
         tx,
         sql`SELECT memory_state FROM conversation_threads WHERE workspace_id = ${scope.workspaceId} AND id = ${existing.threadId}`,
       ),
     );
+
+    // Load previously verified requirement outcomes so selective retry preserves them without re-executing!
+    const existingResultsByReqId = new Map<string, RequirementExecutionResult>();
+    if (existing.result) {
+      for (const req of existing.result.requirements) {
+        const reqClaims = existing.result.supportedClaims.filter((c) => c.requirementId === req.id);
+        const reqCond = existing.result.conditionalClaims.filter((c) => c.requirementId === req.id);
+        const reqGaps = existing.result.gaps.filter((g) => g.requirementId === req.id);
+        const reqBranches = existing.result.branchOutcomes.filter((b) => b.requirementId === req.id);
+        const failedOrRetryable = reqGaps.some((g) => g.retryable) || reqBranches.some((b) => b.status === 'error');
+        if (!failedOrRetryable && reqClaims.length > 0) {
+          existingResultsByReqId.set(req.id, {
+            requirement: req,
+            status: 'verified',
+            branchOutcomes: reqBranches,
+            supportedClaims: reqClaims,
+            conditionalClaims: reqCond,
+            gaps: reqGaps,
+            clarification: null,
+            actions: [],
+            displayedItems: [],
+            sourceVersions: existing.result.sourceVersions,
+            recoveryReason: null,
+          });
+        }
+      }
+    }
+
     const nextRevision = existing.revision + 1;
     await this.database.withTenant(scope.workspaceId, (tx) =>
       tx.execute(sql`
@@ -878,8 +1647,86 @@ export class ConversationService {
       attachmentIds: existing.attachmentIds,
       revision: nextRevision,
       memory: thread?.memory_state ?? {},
-      onlyRequirementIds: requirementIds?.length ? new Set(requirementIds) : undefined,
+      onlyRequirementIds: requirementIds?.length
+        ? new Set(requirementIds)
+        : existingResultsByReqId.size > 0
+          ? new Set(
+              (existing.result?.requirements ?? [])
+                .map((r) => r.id)
+                .filter((id) => !existingResultsByReqId.has(id)),
+            )
+          : undefined,
+      existingResultsByReqId,
     });
+  }
+
+  /** Record an explicit user answer or skip for a pending decision/question (A12). */
+  async recordThreadDecision(
+    ws: string,
+    actorUserId: string,
+    threadId: string,
+    input: {
+      decisionKey: string;
+      requirementId: string;
+      fieldKey: string;
+      scopeKey?: string;
+      status: 'answered' | 'skipped';
+      value?: unknown;
+      dependencyVersion?: string;
+    },
+    canViewAll = false,
+  ) {
+    await assertConversationThreadAccess(this.database, ws, threadId, { userId: actorUserId, canViewAll }, 'write');
+    return this.database.withTenant(
+      ws,
+      async (tx) => {
+        const saved = await one<{ id: string; decision_key: string; status: string; value_json: unknown }>(
+          tx,
+          sql`INSERT INTO conversation_decisions (
+                workspace_id, thread_id, requirement_id, decision_key, field_key, scope_key,
+                status, value_json, provenance_json, dependency_version, created_by
+              ) VALUES (
+                ${ws}, ${threadId}, ${input.requirementId}, ${input.decisionKey}, ${input.fieldKey},
+                ${input.scopeKey ?? 'thread'}, ${input.status}, ${jsonb(input.value ?? null)},
+                ${jsonb({ actorUserId, recordedAt: new Date().toISOString() })},
+                ${input.dependencyVersion ?? '1'}, ${actorUserId}
+              )
+              ON CONFLICT (workspace_id, thread_id, decision_key) DO UPDATE SET
+                previous_value_json = conversation_decisions.value_json,
+                status = EXCLUDED.status,
+                value_json = EXCLUDED.value_json,
+                provenance_json = EXCLUDED.provenance_json,
+                dependency_version = EXCLUDED.dependency_version,
+                updated_at = now()
+              RETURNING id, decision_key, status, value_json`,
+        );
+        return saved!;
+      },
+      { userId: actorUserId },
+    );
+  }
+
+  async listThreadDecisions(ws: string, threadId: string, actor?: ConversationActorScope) {
+    await assertConversationThreadAccess(this.database, ws, threadId, actor, 'read');
+    return this.database.withTenant(ws, (tx) =>
+      q<{
+        id: string;
+        decision_key: string;
+        requirement_id: string;
+        field_key: string;
+        scope_key: string;
+        status: string;
+        value_json: unknown;
+        previous_value_json: unknown;
+        updated_at: string;
+      }>(
+        tx,
+        sql`SELECT id, decision_key, requirement_id, field_key, scope_key, status, value_json, previous_value_json, updated_at
+            FROM conversation_decisions
+            WHERE workspace_id = ${ws} AND thread_id = ${threadId}
+            ORDER BY updated_at DESC`,
+      ),
+    );
   }
 
   /**
@@ -889,12 +1736,22 @@ export class ConversationService {
    * so only buyer-visible evidence can appear in the draft.
    */
   async buildBuyerSafeDraftFromTurn(scope: TrustedScope, turnId: string) {
-    const sourceTurn = await this.getTurn(scope.workspaceId, turnId, scope.effectiveAudience);
+    const actor: ConversationActorScope | undefined = scope.actorId
+      ? { userId: scope.actorId, canViewAll: scope.capabilities.includes('conversations.view_all') }
+      : undefined;
+    const sourceTurn = await this.getTurn(scope.workspaceId, turnId, scope.effectiveAudience, actor);
+    await assertConversationThreadAccess(this.database, scope.workspaceId, sourceTurn.threadId, actor, 'write');
+    const threadRow = await this.database.withTenant(scope.workspaceId, (tx) =>
+      one<{ memory_state: ThreadMemoryState }>(
+        tx,
+        sql`SELECT memory_state FROM conversation_threads WHERE workspace_id = ${scope.workspaceId} AND id = ${sourceTurn.threadId}`,
+      ),
+    );
     const buyerScope: TrustedScope = {
       ...scope,
       effectiveAudience: 'buyer',
     };
-    const parsed = await this.parser.parseTurn(sourceTurn.messageText, [], {});
+    const parsed = await this.parser.parseTurn(sourceTurn.messageText, [], threadRow?.memory_state ?? {});
     const results = await Promise.all(
       parsed.requirements.map((req) =>
         this.verifier.executeRequirement(buyerScope, req, async () => undefined),
@@ -907,21 +1764,78 @@ export class ConversationService {
       userMessage: sourceTurn.messageText,
       language: parsed.language,
       effectiveAudience: 'buyer',
+      task: parsed.task,
+      responseFormat: parsed.responseFormat,
       requirements: parsed.requirements,
       supportedClaims: supported,
       conditionalClaims: conditional,
       gaps,
       clarification: results.find((r) => r.clarification)?.clarification ?? null,
+      priorArtifact: threadRow?.memory_state?.lastArtifact ?? null,
     });
     return {
       sourceTurnId: turnId,
       effectiveAudience: 'buyer' as const,
       draftText: rendered.answerText,
+      presentation: rendered.presentation,
       supportedClaims: supported,
       conditionalClaims: conditional,
       gaps,
       requiresHumanApprovalBeforeSend: true,
     };
+  }
+
+  private async loadWorkspaceHelpReadiness(ws: string, scope: TrustedScope): Promise<WorkspaceHelpReadiness> {
+    try {
+      return await this.database.withTenant(ws, async (tx) => {
+        const wsRow = await one<{ name: string; business_type: 'product' | 'service' | 'hybrid' | null }>(
+          tx,
+          sql`SELECT name, business_type FROM workspaces WHERE id = ${ws}`,
+        );
+        const catRows = await q<{ category_slug: string; published: number }>(
+          tx,
+          sql`SELECT category_slug, count(*) FILTER (WHERE active_version_id IS NOT NULL)::int AS published
+              FROM knowledge_sources
+              WHERE workspace_id = ${ws} AND deleted_at IS NULL
+                AND category_slug IN ('company-info', 'products-services', 'policies-sla')
+              GROUP BY category_slug`,
+        );
+        const taxRow = await one<{ configured: boolean }>(
+          tx,
+          sql`SELECT configured FROM workspace_tax_settings WHERE workspace_id = ${ws}`,
+        );
+        const catMap = new Map(catRows.map((c) => [c.category_slug, c.published > 0]));
+        return {
+          workspaceId: ws,
+          companyName: wsRow?.name ?? 'your workspace',
+          businessType: wsRow?.business_type ?? null,
+          companyInfoReady: Boolean(catMap.get('company-info')),
+          catalogReady: Boolean(catMap.get('products-services')),
+          policiesReady: Boolean(catMap.get('policies-sla')),
+          taxConfigured: Boolean(taxRow?.configured),
+          canReadKnowledge: scope.capabilities.includes('knowledge.read'),
+          canReviewQuotes: scope.capabilities.includes('quotes.review'),
+          canApproveQuotes: scope.capabilities.includes('quotes.approve'),
+          emailDeliveryConnected: false,
+          schedulesBackendActive: false,
+        };
+      });
+    } catch {
+      return {
+        workspaceId: ws,
+        companyName: 'your workspace',
+        businessType: null,
+        companyInfoReady: false,
+        catalogReady: false,
+        policiesReady: false,
+        taxConfigured: false,
+        canReadKnowledge: scope.capabilities.includes('knowledge.read'),
+        canReviewQuotes: scope.capabilities.includes('quotes.review'),
+        canApproveQuotes: scope.capabilities.includes('quotes.approve'),
+        emailDeliveryConnected: false,
+        schedulesBackendActive: false,
+      };
+    }
   }
 
   async getAuthorizedEvidence(ws: string, evidenceId: string, effectiveAudience: Audience) {
