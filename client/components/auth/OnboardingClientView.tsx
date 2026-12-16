@@ -89,7 +89,11 @@ export function OnboardingClientView({ user }: { user: SessionUser }) {
 
   const accept = useMutation({
     mutationFn: (invitationId: string) => acceptInvitation({ invitationId }),
-    onSuccess: ({ workspace }) => router.replace(`/w/${workspace.slug}`),
+    onSuccess: ({ workspace }) => {
+      void queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.myWorkspaces(user.id) });
+      void queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.myInvitations(user.id) });
+      router.replace(`/w/${workspace.slug}`);
+    },
     onError: (error) => {
       if (onAuthError(error)) return;
       setNotice({

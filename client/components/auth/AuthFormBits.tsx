@@ -26,6 +26,35 @@ export function noticeFromError(error: unknown, fallback = AUTH_ERROR_MESSAGES.a
   return { tone: "error", text: fallback };
 }
 
+/**
+ * True when an unconfirmed-login 403 explicitly says Cognito did not dispatch a
+ * fresh code (throttled / delivery error), so the UI never claims one was sent.
+ */
+export function didConfirmationSendFail(error: ApiClientError): boolean {
+  return /could not send|rate[- ]limited|too many code requests|wait a minute/i.test(error.message);
+}
+
+export function useResendCooldown(cooldownSeconds = 15) {
+  const [resending, setResending] = React.useState(false);
+  const [cooldown, setCooldown] = React.useState(0);
+
+  React.useEffect(() => {
+    if (cooldown <= 0) return;
+    const timer = window.setTimeout(() => setCooldown((s) => (s > 1 ? s - 1 : 0)), 1000);
+    return () => window.clearTimeout(timer);
+  }, [cooldown]);
+
+  const markSent = React.useCallback(() => {
+    setCooldown(cooldownSeconds);
+  }, [cooldownSeconds]);
+
+  const resetCooldown = React.useCallback(() => {
+    setCooldown(0);
+  }, []);
+
+  return { resending, setResending, cooldown, markSent, resetCooldown };
+}
+
 export function StatusNotice({ notice }: { notice: Notice }) {
   return (
     <AnimatePresence mode="wait">

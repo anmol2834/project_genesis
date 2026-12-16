@@ -15,12 +15,14 @@ import {
   noticeFromError,
   PasswordField,
   StatusNotice,
+  useResendCooldown,
   type Notice,
 } from "./AuthFormBits";
 import { GoogleBrandIcon } from "./GoogleBrandIcon";
 import { SIGNUP_SHOWCASE_MODES } from "./auth-data";
 import { LOGIN_ERROR_MESSAGES, safeClientPath } from "./auth-messages";
 import {
+  ApiClientError,
   buildLoginUrl,
   confirmSignUp,
   fetchAuthConfig,
@@ -53,6 +55,7 @@ export function SignupClientView() {
   const [code, setCode] = React.useState("");
   const [agreedTerms, setAgreedTerms] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
+  const { resending, setResending, cooldown, markSent, resetCooldown } = useResendCooldown();
   const [notice, setNotice] = React.useState<Notice>(null);
 
   const config = useQuery({
@@ -142,9 +145,12 @@ export function SignupClientView() {
       }
       setStep("verify");
       setCode("");
+      resetCooldown();
       setNotice({
         tone: "info",
-        text: `We sent a verification code to ${result.delivery ?? trimmedEmail}. If you already have an account, sign in instead.`,
+        text: result.delivery
+          ? `We sent a verification code to ${result.delivery}.`
+          : `If ${trimmedEmail} needs verification, we sent a code to your inbox. Already have an account? Sign in instead.`,
       });
     } catch (error) {
       setNotice(noticeFromError(error));
@@ -163,20 +169,47 @@ export function SignupClientView() {
     setNotice(null);
     try {
       await confirmSignUp({ email: trimmedEmail, code });
+    } catch (error) {
+      setBusy(false);
+      if (error instanceof ApiClientError && error.code === "account_exists") {
+        setPassword("");
+        router.replace(`/login?email=${encodeURIComponent(trimmedEmail)}&exists=1`);
+        return;
+      }
+      setNotice(noticeFromError(error));
+      return;
+    }
+    try {
       await signIn();
     } catch (error) {
       setBusy(false);
+      if (error instanceof ApiClientError && error.code === "password_reset_required") {
+        setPassword("");
+        router.replace(`/forgot-password?email=${encodeURIComponent(trimmedEmail)}&required=1`);
+        return;
+      }
+      if (error instanceof ApiClientError && error.code === "invalid_credentials") {
+        // An unconfirmed account existed earlier with a different password and is now verified.
+        setPassword("");
+        router.replace(`/login?email=${encodeURIComponent(trimmedEmail)}&verified=1`);
+        return;
+      }
       setNotice(noticeFromError(error));
     }
   };
 
   const resend = async () => {
+    if (busy || resending || cooldown > 0) return;
+    setResending(true);
     setNotice(null);
     try {
       await resendSignUpCode(trimmedEmail);
+      markSent();
       setNotice({ tone: "info", text: "A new code is on its way. Check your inbox and spam folder." });
     } catch (error) {
       setNotice(noticeFromError(error));
+    } finally {
+      setResending(false);
     }
   };
 
@@ -307,8 +340,13 @@ export function SignupClientView() {
           <EmailField id="signup-verify-email" value={trimmedEmail} readOnly />
           <CodeField id="signup-verify-code" value={code} onChange={setCode} />
           <div className={styles.optionsRow}>
-            <button type="button" className={styles.forgotLinkBtn} onClick={() => void resend()}>
-              Resend code
+            <button
+              type="button"
+              className={styles.forgotLinkBtn}
+              disabled={busy || resending || cooldown > 0}
+              onClick={() => void resend()}
+            >
+              {resending ? "Sending code…" : cooldown > 0 ? `Resend code (${cooldown}s)` : "Resend code"}
             </button>
             <button
               type="button"

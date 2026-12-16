@@ -710,9 +710,14 @@ describe('Authentication and organization authorization (isolated DB + controlle
       expect(resentCode).toBeTruthy();
       expect(resentCode).not.toBe(firstCode);
 
+      const firstAfterRetry = issuer.cognitoCode(email);
+      expect(firstAfterRetry).toBeTruthy();
+
       const unconfirmed = await post(browser, 'login', { email, password: 'Correct-Horse-9' });
       expect(unconfirmed.statusCode).toBe(403);
       expect(unconfirmed.json().code).toBe('confirmation_required');
+      // Awaited resend must have already rotated the verification code BEFORE /login responded.
+      expect(issuer.cognitoCode(email)).not.toBe(firstAfterRetry);
 
       expect((await post(browser, 'confirm', { email, code: '000000' })).json().code).toBe('code_invalid');
       const confirmed = await post(browser, 'confirm', { email, code: issuer.cognitoCode(email)! });

@@ -8,17 +8,24 @@ import { motion } from "motion/react";
 import { AuthSplitShell } from "./AuthSplitShell";
 import {
   CodeField,
+  didConfirmationSendFail,
   EMAIL_PATTERN,
   EmailField,
   EXPO_EASE,
   noticeFromError,
   PasswordField,
   StatusNotice,
+  useResendCooldown,
   type Notice,
 } from "./AuthFormBits";
 import { GoogleBrandIcon } from "./GoogleBrandIcon";
 import { LOGIN_SHOWCASE_MODES } from "./auth-data";
-import { clearLegacyWorkspaceStorage, LOGIN_ERROR_MESSAGES, safeClientPath } from "./auth-messages";
+import {
+  AUTH_ERROR_MESSAGES,
+  clearLegacyWorkspaceStorage,
+  LOGIN_ERROR_MESSAGES,
+  safeClientPath,
+} from "./auth-messages";
 import {
   answerSignInChallenge,
   ApiClientError,
@@ -62,9 +69,22 @@ export function LoginClientView() {
   const [newPassword, setNewPassword] = React.useState("");
   const [remember, setRemember] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
+  const { resending, setResending, cooldown, markSent, resetCooldown } = useResendCooldown();
   const [notice, setNotice] = React.useState<Notice>(() => {
     if (errorCode) {
       return { tone: "error", text: LOGIN_ERROR_MESSAGES[errorCode] ?? LOGIN_ERROR_MESSAGES.callback_failed };
+    }
+    if (searchParams.get("verified")) {
+      return {
+        tone: "info",
+        text: "Email verified! Sign in with your password below, or click Forgot password? if you used another password earlier.",
+      };
+    }
+    if (searchParams.get("exists")) {
+      return {
+        tone: "info",
+        text: "An account already uses this email. Sign in below or reset your password.",
+      };
     }
     if (searchParams.get("reset")) return { tone: "info", text: "Password updated. Sign in with your new password." };
     return searchParams.get("signedOut") ? { tone: "info", text: "You have been signed out." } : null;
@@ -141,7 +161,16 @@ export function LoginClientView() {
     if (result.status === "challenge") {
       setCode("");
       setStep({ kind: "challenge", challenge: result.challenge, delivery: result.delivery });
-      setNotice(null);
+      setNotice(
+        result.challenge === "email" || result.challenge === "sms"
+          ? {
+              tone: "info",
+              text: result.delivery
+                ? `We sent a verification code to ${result.delivery}.`
+                : `Check your ${result.challenge === "sms" ? "phone" : "email"} for your verification code.`,
+            }
+          : null,
+      );
       setBusy(false);
       return;
     }
@@ -158,8 +187,13 @@ export function LoginClientView() {
       setBusy(false);
       if (error instanceof ApiClientError && error.code === "confirmation_required") {
         setCode("");
+        resetCooldown();
         setStep({ kind: "verify" });
-        setNotice({ tone: "info", text: `We sent a verification code to ${trimmedEmail}.` });
+        setNotice(
+          didConfirmationSendFail(error)
+            ? { tone: "error", text: error.message }
+            : { tone: "info", text: `We sent a verification code to ${trimmedEmail}.` },
+        );
         return;
       }
       if (error instanceof ApiClientError && error.code === "password_reset_required") {
@@ -222,21 +256,51 @@ export function LoginClientView() {
     setNotice(null);
     try {
       await confirmSignUp({ email: trimmedEmail, code });
+    } catch (error) {
+      setBusy(false);
+      if (error instanceof ApiClientError && error.code === "account_exists") {
+        setCode("");
+        setStep({ kind: "credentials" });
+        setNotice({ tone: "info", text: AUTH_ERROR_MESSAGES.account_exists });
+        return;
+      }
+      setNotice(noticeFromError(error));
+      return;
+    }
+    try {
       // The password is still in memory from this form: finish signing in.
       finish(await passwordSignIn({ email: trimmedEmail, password, remember, returnTo }));
     } catch (error) {
       setBusy(false);
+      if (error instanceof ApiClientError && error.code === "password_reset_required") {
+        router.push(`/forgot-password?email=${encodeURIComponent(trimmedEmail)}&required=1`);
+        return;
+      }
+      if (error instanceof ApiClientError && error.code === "invalid_credentials") {
+        setCode("");
+        setStep({ kind: "credentials" });
+        setNotice({
+          tone: "info",
+          text: "Email verified! Sign in with your existing password below, or reset it.",
+        });
+        return;
+      }
       setNotice(noticeFromError(error));
     }
   };
 
   const resend = async () => {
+    if (busy || resending || cooldown > 0) return;
+    setResending(true);
     setNotice(null);
     try {
       await resendSignUpCode(trimmedEmail);
+      markSent();
       setNotice({ tone: "info", text: "A new code is on its way. Check your inbox and spam folder." });
     } catch (error) {
       setNotice(noticeFromError(error));
+    } finally {
+      setResending(false);
     }
   };
 
@@ -403,8 +467,13 @@ export function LoginClientView() {
           <EmailField id="login-verify-email" value={trimmedEmail} readOnly />
           <CodeField id="login-verify-code" value={code} onChange={setCode} />
           <div className={styles.optionsRow}>
-            <button type="button" className={styles.forgotLinkBtn} onClick={() => void resend()}>
-              Resend code
+            <button
+              type="button"
+              className={styles.forgotLinkBtn}
+              disabled={busy || resending || cooldown > 0}
+              onClick={() => void resend()}
+            >
+              {resending ? "Sending code…" : cooldown > 0 ? `Resend code (${cooldown}s)` : "Resend code"}
             </button>
             <button type="button" className={styles.forgotLinkBtn} onClick={backToCredentials}>
               Back

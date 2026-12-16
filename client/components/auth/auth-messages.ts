@@ -19,6 +19,7 @@ export const AUTH_ERROR_MESSAGES: Record<string, string> = {
   account_exists: "An account already uses this email. Sign in or reset your password.",
   challenge_expired: "This verification step expired. Please sign in again.",
   code_delivery_failed: "We couldn't send the code. Please try again shortly.",
+  mfa_pool_unsupported: "Authenticator app MFA is not enabled on this identity pool.",
   rate_limited: "Too many attempts. Wait a few minutes and try again.",
   auth_failed: "We couldn't verify the sign-in. Please try again.",
   csrf_origin: "This request was blocked for your security. Reload the page and try again.",

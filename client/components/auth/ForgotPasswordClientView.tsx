@@ -14,6 +14,7 @@ import {
   noticeFromError,
   PasswordField,
   StatusNotice,
+  useResendCooldown,
   type Notice,
 } from "./AuthFormBits";
 import { LOGIN_SHOWCASE_MODES } from "./auth-data";
@@ -37,6 +38,7 @@ export function ForgotPasswordClientView() {
   const [code, setCode] = React.useState("");
   const [password, setPassword] = React.useState("");
   const [busy, setBusy] = React.useState(false);
+  const { resending, setResending, cooldown, markSent, resetCooldown } = useResendCooldown();
   const [notice, setNotice] = React.useState<Notice>(
     searchParams.get("required") ? { tone: "info", text: "Your password must be reset before you can sign in." } : null,
   );
@@ -52,6 +54,8 @@ export function ForgotPasswordClientView() {
 
   const sendCode = async (event?: React.FormEvent<HTMLFormElement>) => {
     event?.preventDefault();
+    const isResend = !event;
+    if (isResend && (busy || resending || cooldown > 0)) return;
     if (unavailable) {
       setNotice({ tone: "error", text: LOGIN_ERROR_MESSAGES.auth_unavailable });
       return;
@@ -60,11 +64,20 @@ export function ForgotPasswordClientView() {
       setNotice({ tone: "error", text: "Please enter a valid work email address." });
       return;
     }
-    setBusy(true);
+    if (isResend) {
+      setResending(true);
+    } else {
+      setBusy(true);
+    }
     setNotice(null);
     try {
       await requestPasswordReset(trimmedEmail);
       setStep("reset");
+      if (isResend) {
+        markSent();
+      } else {
+        resetCooldown();
+      }
       setNotice({
         tone: "info",
         text: `If an account exists for ${trimmedEmail}, we've emailed a reset code.`,
@@ -72,7 +85,11 @@ export function ForgotPasswordClientView() {
     } catch (error) {
       setNotice(noticeFromError(error));
     } finally {
-      setBusy(false);
+      if (isResend) {
+        setResending(false);
+      } else {
+        setBusy(false);
+      }
     }
   };
 
@@ -180,8 +197,13 @@ export function ForgotPasswordClientView() {
             minLength={minLength}
           />
           <div className={styles.optionsRow}>
-            <button type="button" className={styles.forgotLinkBtn} onClick={() => void sendCode()}>
-              Resend code
+            <button
+              type="button"
+              className={styles.forgotLinkBtn}
+              disabled={busy || resending || cooldown > 0}
+              onClick={() => void sendCode()}
+            >
+              {resending ? "Sending code…" : cooldown > 0 ? `Resend code (${cooldown}s)` : "Resend code"}
             </button>
           </div>
           <StatusNotice notice={notice} />

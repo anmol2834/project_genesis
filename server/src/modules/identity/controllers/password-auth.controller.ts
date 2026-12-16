@@ -56,6 +56,13 @@ const mfaStartSchema = z.object({
 });
 const mfaConfirmSchema = z.object({ code });
 
+class UnconfirmedLoginError extends Error {
+  constructor(readonly username: string) {
+    super('User is not confirmed.');
+    this.name = 'UnconfirmedLoginError';
+  }
+}
+
 type ChallengeKind = 'totp' | 'sms' | 'email' | 'new_password';
 
 const CHALLENGES: Record<string, { kind: ChallengeKind; responseKey: string }> = {
@@ -139,6 +146,9 @@ export class PasswordAuthController {
 
   private toApiError(error: unknown, context: 'signup' | 'confirm' | 'login' | 'challenge' | 'reset' | 'mfa'): ApiError {
     if (error instanceof ApiError) return error;
+    if (error instanceof UnconfirmedLoginError) {
+      return apiError(HttpStatus.FORBIDDEN, 'confirmation_required', 'Verify your email to finish signing up.');
+    }
     if (error instanceof IdTokenInvalidError) {
       this.logger.warn({ reason: error.message }, 'Provider ID token rejected');
       return apiError(HttpStatus.BAD_GATEWAY, 'auth_failed', 'Sign-in could not be verified. Please try again.');
@@ -295,16 +305,35 @@ export class PasswordAuthController {
     try {
       const result = await this.cognito.signUp(body.email, body.password, body.name);
       if (result.UserConfirmed) return { status: 'confirmed' as const };
-      return { status: 'confirmation_required' as const, delivery: result.CodeDeliveryDetails?.Destination ?? null };
+      let delivery: string | null = result.CodeDeliveryDetails?.Destination ?? null;
+      // Ensure Cognito dispatched a confirmation code even if SignUp omitted CodeDeliveryDetails.
+      if (!delivery) {
+        try {
+          const resent = await this.cognito.resendConfirmationCode(body.email);
+          delivery = resent.CodeDeliveryDetails?.Destination ?? null;
+        } catch (resendError) {
+          const mapped = this.toApiError(resendError, 'confirm');
+          if ([429, 502, 503].includes(mapped.getStatus())) throw mapped;
+          this.logger.warn(
+            { type: resendError instanceof CognitoApiError ? resendError.type : 'unknown' },
+            'Initial confirmation code dispatch failed after SignUp',
+          );
+        }
+      }
+      return { status: 'confirmation_required' as const, delivery };
     } catch (error) {
+      if (error instanceof ApiError) throw error;
       if (error instanceof CognitoApiError && error.type === 'UsernameExistsException') {
         // If this account exists but is still unconfirmed, trigger Cognito's verification
         // code immediately so the user does not have to click Resend manually. Confirmed or
-        // rate-limited accounts keep the exact same response (zero enumeration).
+        // unknown accounts keep the exact same response (zero enumeration), while transient
+        // rate-limit / delivery failures are surfaced honestly.
         try {
           await this.cognito.resendConfirmationCode(body.email);
-        } catch {
-          /* already confirmed or throttled — fail silently to preserve non-enumeration */
+        } catch (resendError) {
+          const mapped = this.toApiError(resendError, 'confirm');
+          if ([429, 502, 503].includes(mapped.getStatus())) throw mapped;
+          /* already confirmed or nonexistent — fail silently to preserve non-enumeration */
         }
         return { status: 'confirmation_required' as const, delivery: null };
       }
@@ -341,7 +370,7 @@ export class PasswordAuthController {
       await this.cognito.resendConfirmationCode(body.email);
     } catch (error) {
       const mapped = this.toApiError(error, 'confirm');
-      if ([429, 503].includes(mapped.getStatus())) throw mapped;
+      if ([429, 502, 503].includes(mapped.getStatus())) throw mapped;
       // Unknown or already-confirmed accounts get the same answer.
     }
     return { status: 'code_sent' as const };
@@ -368,9 +397,40 @@ export class PasswordAuthController {
       const result = await this.initiateLogin(body.email, body.password);
       return await this.settle(request, reply, result, pending);
     } catch (error) {
+      if (error instanceof UnconfirmedLoginError) {
+        try {
+          await this.cognito.resendConfirmationCode(body.email, error.username);
+          throw apiError(
+            HttpStatus.FORBIDDEN,
+            'confirmation_required',
+            'Verify your email to finish signing up. We sent a fresh verification code to your email.',
+          );
+        } catch (resendError) {
+          if (resendError instanceof ApiError) throw resendError;
+          const mapped = this.toApiError(resendError, 'confirm');
+          this.logger.warn(
+            {
+              type: resendError instanceof CognitoApiError ? resendError.type : 'unknown',
+              code: mapped.code,
+            },
+            'Confirmation code resend failed during unconfirmed sign-in',
+          );
+          if (mapped.code === 'rate_limited') {
+            throw apiError(
+              HttpStatus.FORBIDDEN,
+              'confirmation_required',
+              'Verify your email to finish signing up. Cognito temporarily rate-limited sending another code — check your inbox for an earlier code or click Resend in a moment.',
+            );
+          }
+          throw apiError(
+            HttpStatus.FORBIDDEN,
+            'confirmation_required',
+            'Verify your email to finish signing up. We could not send a fresh code right now — check your inbox or click Resend shortly.',
+          );
+        }
+      }
       if (error instanceof CognitoApiError && error.type === 'UserNotConfirmedException') {
-        // Correct password but unverified email: send a fresh code (best effort).
-        void this.cognito.resendConfirmationCode(body.email).catch(() => undefined);
+        await this.cognito.resendConfirmationCode(body.email).catch(() => undefined);
       }
       throw this.toApiError(error, 'login');
     }
@@ -381,22 +441,39 @@ export class PasswordAuthController {
    * attempt is retried with the generated username; that is what surfaces
    * UserNotConfirmed (and a fresh code) for people who never finished verifying.
    */
-  private async initiateLogin(email: string, password: string) {
+  private async initiateLogin(email: string, password: string): Promise<CognitoAuthResponse> {
     try {
       return await this.cognito.initiatePasswordAuth(email, password);
     } catch (error) {
+      if (error instanceof CognitoApiError && error.type === 'UserNotConfirmedException') {
+        throw new UnconfirmedLoginError(email);
+      }
       const notFound =
         error instanceof CognitoApiError &&
         (error.type === 'UserNotFoundException' ||
           (error.type === 'NotAuthorizedException' && /incorrect username or password/i.test(error.message)));
-      const retry = notFound ? this.cognito.initiateUnconfirmedPasswordAuth(email, password) : null;
-      if (!retry) throw error;
+      if (!notFound) throw error;
       try {
-        return await retry;
+        const retryResult = await this.cognito.initiateUnconfirmedPasswordAuth(email, password);
+        if (retryResult) return retryResult;
       } catch (retryError) {
-        if (retryError instanceof CognitoApiError && retryError.type === 'UserNotConfirmedException') throw retryError;
+        if (retryError instanceof CognitoApiError) {
+          if (retryError.type === 'UserNotConfirmedException') {
+            throw new UnconfirmedLoginError(CognitoPasswordService.generatedUsername(email));
+          }
+          if (
+            retryError.type === 'PasswordResetRequiredException' ||
+            retryError.type === 'TooManyFailedAttemptsException' ||
+            retryError.type === 'LimitExceededException' ||
+            retryError.type === 'TooManyRequestsException' ||
+            (retryError.type === 'NotAuthorizedException' && /attempts exceeded/i.test(retryError.message))
+          ) {
+            throw retryError;
+          }
+        }
         throw error;
       }
+      throw error;
     }
   }
 

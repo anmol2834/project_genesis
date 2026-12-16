@@ -74,20 +74,67 @@ export class CognitoPasswordService {
   }
 
   /** Runs an operation addressed by username, switching to alias mode if Cognito says the pool needs it. */
-  private async byUsername<T>(email: string, run: (username: string) => Promise<T>): Promise<T> {
-    if (this.aliasPool) return run(CognitoPasswordService.generatedUsername(email));
+  private async byUsername<T>(
+    email: string,
+    run: (username: string) => Promise<T>,
+    options: { fallbackOnNotFound?: boolean } = {},
+  ): Promise<T> {
+    if (this.aliasPool) {
+      const generated = CognitoPasswordService.generatedUsername(email);
+      try {
+        return await run(generated);
+      } catch (error) {
+        if (
+          options.fallbackOnNotFound &&
+          error instanceof CognitoApiError &&
+          error.type === 'UserNotFoundException'
+        ) {
+          try {
+            return await run(email);
+          } catch (fallbackError) {
+            if (
+              fallbackError instanceof CognitoApiError &&
+              fallbackError.type === 'InvalidParameterException' &&
+              ALIAS_POOL_RE.test(fallbackError.message)
+            ) {
+              throw error;
+            }
+            throw fallbackError;
+          }
+        }
+        throw error;
+      }
+    }
+
     try {
       return await run(email);
     } catch (error) {
-      if (
-        this.auth.cognitoUsernameMode === undefined &&
+      const aliasRejected =
         error instanceof CognitoApiError &&
         error.type === 'InvalidParameterException' &&
-        ALIAS_POOL_RE.test(error.message)
-      ) {
-        this.detectedAliasPool = true;
-        this.logger.warn('Cognito pool uses email as an alias; set COGNITO_USERNAME_MODE=alias to skip detection');
-        return run(CognitoPasswordService.generatedUsername(email));
+        ALIAS_POOL_RE.test(error.message);
+      const retryGenerated =
+        this.auth.cognitoUsernameMode === undefined &&
+        (aliasRejected ||
+          (Boolean(options.fallbackOnNotFound) &&
+            error instanceof CognitoApiError &&
+            error.type === 'UserNotFoundException'));
+
+      if (retryGenerated) {
+        if (aliasRejected) {
+          this.detectedAliasPool = true;
+          this.logger.warn('Cognito pool uses email as an alias; set COGNITO_USERNAME_MODE=alias to skip detection');
+        }
+        try {
+          const result = await run(CognitoPasswordService.generatedUsername(email));
+          this.detectedAliasPool = true;
+          return result;
+        } catch (retryError) {
+          if (retryError instanceof CognitoApiError && retryError.type !== 'UserNotFoundException') {
+            this.detectedAliasPool = true;
+          }
+          throw retryError;
+        }
       }
       throw error;
     }
@@ -208,24 +255,38 @@ export class CognitoPasswordService {
   }
 
   confirmSignUp(email: string, code: string) {
-    return this.byUsername(email, (username) =>
-      this.call<Record<string, never>>('ConfirmSignUp', {
-        ClientId: this.clientId,
-        ...this.secretHash(username),
-        Username: username,
-        ConfirmationCode: code,
-      }),
+    return this.byUsername(
+      email,
+      (username) =>
+        this.call<Record<string, never>>('ConfirmSignUp', {
+          ClientId: this.clientId,
+          ...this.secretHash(username),
+          Username: username,
+          ConfirmationCode: code,
+        }),
+      { fallbackOnNotFound: true },
     );
   }
 
-  resendConfirmationCode(email: string) {
-    return this.byUsername(email, (username) =>
+  async resendConfirmationCode(email: string, preferredUsername?: string) {
+    const sendForUsername = (username: string) =>
       this.call<{ CodeDeliveryDetails?: CognitoCodeDelivery }>('ResendConfirmationCode', {
         ClientId: this.clientId,
         ...this.secretHash(username),
         Username: username,
-      }),
-    );
+      });
+
+    if (preferredUsername) {
+      try {
+        return await sendForUsername(preferredUsername);
+      } catch (error) {
+        if (!(error instanceof CognitoApiError && error.type === 'UserNotFoundException')) {
+          throw error;
+        }
+      }
+    }
+
+    return this.byUsername(email, sendForUsername, { fallbackOnNotFound: true });
   }
 
   initiatePasswordAuth(email: string, password: string) {
@@ -234,9 +295,20 @@ export class CognitoPasswordService {
   }
 
   /** Alias pools only: an unconfirmed account can't be found by email, only by its generated username. */
-  initiateUnconfirmedPasswordAuth(email: string, password: string) {
-    if (!this.aliasPool) return null;
-    return this.initiate(CognitoPasswordService.generatedUsername(email), password);
+  async initiateUnconfirmedPasswordAuth(email: string, password: string) {
+    if (this.auth.cognitoUsernameMode === 'email') return null;
+    try {
+      return await this.initiate(CognitoPasswordService.generatedUsername(email), password);
+    } catch (error) {
+      if (
+        this.auth.cognitoUsernameMode === undefined &&
+        error instanceof CognitoApiError &&
+        error.type === 'UserNotConfirmedException'
+      ) {
+        this.detectedAliasPool = true;
+      }
+      throw error;
+    }
   }
 
   private async initiate(username: string, password: string): Promise<CognitoAuthResponse> {

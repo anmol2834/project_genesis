@@ -6,7 +6,15 @@ import { useRouter } from "next/navigation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, ArrowRight, Building2, CheckCircle2, Lock, ShieldCheck } from "lucide-react";
 import { AuthSplitShell } from "./AuthSplitShell";
-import { CodeField, PasswordField, StatusNotice, noticeFromError, type Notice } from "./AuthFormBits";
+import {
+  CodeField,
+  didConfirmationSendFail,
+  PasswordField,
+  StatusNotice,
+  noticeFromError,
+  useResendCooldown,
+  type Notice,
+} from "./AuthFormBits";
 import { GoogleBrandIcon } from "./GoogleBrandIcon";
 import { LOGIN_SHOWCASE_MODES } from "./auth-data";
 import { INVITATION_ERROR_MESSAGES, clearLegacyWorkspaceStorage, safeClientPath } from "./auth-messages";
@@ -168,6 +176,7 @@ export function InviteClientView() {
   } | null>(null);
   const [mfaNewPassword, setMfaNewPassword] = React.useState("");
   const [busy, setBusy] = React.useState(false);
+  const { resending, setResending, cooldown, markSent, resetCooldown } = useResendCooldown();
   const [notice, setNotice] = React.useState<Notice>(null);
 
   const autoAcceptRef = React.useRef<string | null>(null);
@@ -256,12 +265,16 @@ export function InviteClientView() {
       setPendingNewPassword("");
       setMfaNewPassword("");
       queryClient.clear();
+      // Reserve auto-accept before refetching preview so the effect cannot double-fire accept.mutate().
+      if (token) autoAcceptRef.current = token;
       const refreshed = await preview.refetch();
       if (refreshed.data?.callerSession.matchesInvitedEmail && token) {
-        autoAcceptRef.current = token;
-        accept.mutate();
+        if (!accept.isPending && !accept.isSuccess) {
+          accept.mutate();
+        }
         return;
       }
+      autoAcceptRef.current = null;
       if (refreshed.data && refreshed.data.callerSession.signedIn && !refreshed.data.callerSession.matchesInvitedEmail) {
         setBusy(false);
         setNotice({
@@ -277,17 +290,46 @@ export function InviteClientView() {
       setCognitoCode("");
       setMfaChallenge({ challenge: result.challenge, delivery: result.delivery });
       setAuthStep("mfa_challenge");
-      setNotice(null);
+      setNotice(
+        result.challenge === "email" || result.challenge === "sms"
+          ? {
+              tone: "info",
+              text: result.delivery
+                ? `We sent a verification code to ${result.delivery}.`
+                : `Check your ${result.challenge === "sms" ? "phone" : "email"} for your verification code.`,
+            }
+          : null,
+      );
       setBusy(false);
       return;
     }
     startGoogleSignIn();
   };
 
-  const startInlineReset = async (preferredPassword?: string) => {
+  const resendVerificationCode = async () => {
+    if (!invitedEmail || busy || resending || cooldown > 0) return;
+    setResending(true);
+    setNotice(null);
+    try {
+      await resendSignUpCode(invitedEmail);
+      markSent();
+      setNotice({ tone: "info", text: "Cognito sent a fresh verification code to your email." });
+    } catch (err) {
+      setNotice(noticeFromError(err));
+    } finally {
+      setResending(false);
+    }
+  };
+
+  const startInlineReset = async (preferredPassword?: string, isResend = false) => {
     if (!invitedEmail) return;
+    if (isResend && (busy || resending || cooldown > 0)) return;
     const minLength = authConfig.data?.passwordMinLength ?? 8;
-    setBusy(true);
+    if (isResend) {
+      setResending(true);
+    } else {
+      setBusy(true);
+    }
     setNotice(null);
     try {
       await requestPasswordReset(invitedEmail);
@@ -297,14 +339,23 @@ export function InviteClientView() {
       setConfirmPassword(nextPass);
       setCognitoCode("");
       setAuthStep("cognito_reset");
+      if (isResend) {
+        markSent();
+      } else {
+        resetCooldown();
+      }
       setNotice({
         tone: "info",
-        text: `Cognito sent a reset code to ${invitedEmail}. Enter it below to join ${workspaceName ?? "your workspace"}.`,
+        text: `If ${invitedEmail} is already verified, Cognito sent a reset code. Haven't verified your email yet? Go back and confirm your account first.`,
       });
     } catch (err) {
       setNotice(noticeFromError(err));
     } finally {
-      setBusy(false);
+      if (isResend) {
+        setResending(false);
+      } else {
+        setBusy(false);
+      }
     }
   };
 
@@ -332,11 +383,45 @@ export function InviteClientView() {
           await finishPasswordAuth(signedIn);
           return;
         }
+        if (!res.delivery) {
+          // Account already existed in Cognito: verify whether it's already confirmed with this password,
+          // unconfirmed (triggering awaited confirmation dispatch), or confirmed under a prior password.
+          try {
+            const signedIn = await passwordSignIn({ email: invitedEmail, password, returnTo: "/invite" });
+            await finishPasswordAuth(signedIn);
+            return;
+          } catch (signInErr) {
+            if (signInErr instanceof ApiClientError && signInErr.code === "password_reset_required") {
+              await startInlineReset(password);
+              return;
+            }
+            setAuthStep("cognito_confirm");
+            setCognitoCode("");
+            resetCooldown();
+            if (signInErr instanceof ApiClientError && signInErr.code === "confirmation_required") {
+              setNotice(
+                didConfirmationSendFail(signInErr)
+                  ? { tone: "error", text: signInErr.message }
+                  : {
+                      tone: "info",
+                      text: `Cognito sent a verification code to ${invitedEmail}. Enter it below to join ${workspaceName ?? "your workspace"}.`,
+                    },
+              );
+              return;
+            }
+            setNotice({
+              tone: "info",
+              text: `If ${invitedEmail} wasn't verified yet, Cognito sent a code to your inbox. Already have a verified account? Sign in with your existing password or reset it below.`,
+            });
+            return;
+          }
+        }
         setAuthStep("cognito_confirm");
         setCognitoCode("");
+        resetCooldown();
         setNotice({
           tone: "info",
-          text: `Cognito sent a verification code to ${res.delivery ?? invitedEmail}. Enter it below to join ${workspaceName ?? "your workspace"}.`,
+          text: `Cognito sent a verification code to ${res.delivery}. Enter it below to join ${workspaceName ?? "your workspace"}.`,
         });
       } catch (err) {
         setNotice(noticeFromError(err));
@@ -374,7 +459,12 @@ export function InviteClientView() {
         setPendingNewPassword(password);
         setAuthStep("cognito_confirm");
         setCognitoCode("");
-        setNotice({ tone: "info", text: `Cognito sent a verification code to ${invitedEmail}.` });
+        resetCooldown();
+        setNotice(
+          didConfirmationSendFail(err)
+            ? { tone: "error", text: err.message }
+            : { tone: "info", text: `Cognito sent a verification code to ${invitedEmail}.` },
+        );
         return;
       }
       setNotice(noticeFromError(err));
@@ -785,14 +875,22 @@ export function InviteClientView() {
                 <button
                   type="button"
                   className={styles.forgotLinkBtn}
-                  disabled={busy}
-                  onClick={() =>
-                    void resendSignUpCode(invitedEmail)
-                      .then(() => setNotice({ tone: "info", text: "Cognito sent a fresh verification code to your email." }))
-                      .catch((e) => setNotice(noticeFromError(e)))
-                  }
+                  disabled={busy || resending || cooldown > 0}
+                  onClick={() => void resendVerificationCode()}
                 >
-                  Resend Cognito code
+                  {resending
+                    ? "Sending code…"
+                    : cooldown > 0
+                      ? `Resend Cognito code (${cooldown}s)`
+                      : "Resend Cognito code"}
+                </button>
+                <button
+                  type="button"
+                  className={styles.forgotLinkBtn}
+                  disabled={busy || resending}
+                  onClick={() => void startInlineReset(password || pendingNewPassword)}
+                >
+                  Reset password
                 </button>
                 <button
                   type="button"
@@ -858,10 +956,10 @@ export function InviteClientView() {
                 <button
                   type="button"
                   className={styles.forgotLinkBtn}
-                  disabled={busy}
-                  onClick={() => void startInlineReset(password || pendingNewPassword)}
+                  disabled={busy || resending || cooldown > 0}
+                  onClick={() => void startInlineReset(password || pendingNewPassword, true)}
                 >
-                  Resend reset code
+                  {resending ? "Sending code…" : cooldown > 0 ? `Resend reset code (${cooldown}s)` : "Resend reset code"}
                 </button>
                 <button
                   type="button"
