@@ -114,13 +114,18 @@ describe('duplicate codes', () => {
     ({ unitId: `u${row}`, sourceRow: row, entity: entity(key, price), issues: [], outcome: 'accepted', reason: null }) as unknown as RowResult;
   const ctx = { categorySlug: 'products-services', businessType: 'product', fields, columns: [], importCurrency: 'INR', currencyConfirmed: true } as unknown as BuildContext;
 
-  it('keeps the last row automatically and reports it', () => {
-    const results = [result(491, 'DPS1', '100'), result(942, 'DPS1', '120'), result(5, 'OTHER', '1')];
-    const issues = crossRowIssues(results, ctx, { resolveDuplicates: true });
-    expect(results[0]).toMatchObject({ outcome: 'excluded', entity: null });
-    expect(results[0].reason).toContain('row 942 was kept');
-    expect(results[1]).toMatchObject({ outcome: 'accepted' });
-    expect(issues).toEqual([expect.objectContaining({ code: 'duplicate_auto_resolved', severity: 'warning', rows: [491, 942] })]);
+  it('blocks conflicting duplicates even when resolveDuplicates is enabled, while deduplicating identical rows', () => {
+    const conflicting = [result(491, 'DPS1', '100'), result(942, 'DPS1', '120'), result(5, 'OTHER', '1')];
+    const conflictIssues = crossRowIssues(conflicting, ctx, { resolveDuplicates: true });
+    expect(conflicting[0].outcome).toBe('needs_review');
+    expect(conflicting[1].outcome).toBe('needs_review');
+    expect(conflictIssues).toEqual([expect.objectContaining({ code: 'duplicate_identity', severity: 'blocking_error', rows: [491, 942] })]);
+
+    const identical = [result(10, 'SAME1', '100'), result(20, 'SAME1', '100')];
+    const identIssues = crossRowIssues(identical, ctx, { resolveDuplicates: true });
+    expect(identical[0]).toMatchObject({ outcome: 'excluded', entity: null });
+    expect(identical[1]).toMatchObject({ outcome: 'accepted' });
+    expect(identIssues).toEqual([expect.objectContaining({ code: 'duplicate_auto_resolved', severity: 'warning', rows: [10, 20] })]);
   });
 
   it('still blocks when automatic resolution is off', () => {

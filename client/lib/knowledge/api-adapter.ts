@@ -223,7 +223,7 @@ export function createKnowledgeApiAdapter(): KnowledgeDataProvider {
         sourceDetail(scope, done.sourceId, 1, 1),
         getRun(scope, done.importId).catch(() => null),
       ]);
-      return { source: detail.source, importRun };
+      return { source: detail.source, importRun, importId: done.importId };
     },
 
     submitServiceOrProduct(scope, submission) {

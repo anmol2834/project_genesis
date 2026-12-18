@@ -2194,7 +2194,7 @@ export class QuotationsService {
                     draftId: committed.draft.id,
                     draftCode: committed.draft.draftCode,
                   })}::jsonb,
-                  settled_by = ${userId},
+                  actor_user_id = ${userId},
                   settled_at = now(),
                   updated_at = now()
               WHERE workspace_id = ${ws}

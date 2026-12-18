@@ -15,12 +15,12 @@ import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { sql } from 'drizzle-orm';
 import { apiError } from '../../../common/utils/api-error.js';
-import { AiService } from '../../../infrastructure/ai/ai.service.js';
+import { AiService, MOCK_EMBEDDING_MODEL } from '../../../infrastructure/ai/ai.service.js';
 import { DatabaseService } from '../../../infrastructure/database/database.service.js';
 import { manifestHash } from '../domain/projection.js';
 import { buildChunks } from '../domain/projection.js';
 import { audit, one, q, redact, slices, type Tx, uuidArray } from '../knowledge.db.js';
-import { type KnowledgeJob, KnowledgeJobsService } from './knowledge-jobs.service.js';
+import { type KnowledgeJob, KnowledgeJobsService, PermanentJobError } from './knowledge-jobs.service.js';
 import { KnowledgePublicationService } from './knowledge-publication.service.js';
 
 /**
@@ -35,6 +35,22 @@ const LEASE_REFRESH_MS = 60_000;
 const MAX_BATCH_CHARS = 120_000;
 /** Cap vectors written per single SQL jsonb_to_recordset payload (~6 MB compact JSON). */
 const DB_VECTOR_WRITE_BATCH = 512;
+const MAX_EMBED_RETRIES = 3;
+
+function estimateEmbeddingCostUsd(model: string, promptTokens: number): number {
+  if (promptTokens <= 0 || model === MOCK_EMBEDDING_MODEL) return 0;
+  const usdPerMillion = model.includes('3-large') ? 0.13 : model.includes('ada-002') ? 0.1 : 0.02;
+  return Number(((promptTokens / 1_000_000) * usdPerMillion).toFixed(6));
+}
+
+function isRetryableEmbedError(error: unknown): boolean {
+  const status = (error as { status?: number; statusCode?: number })?.status ?? (error as { statusCode?: number })?.statusCode;
+  if (status === 429 || status === 408 || status === 500 || status === 502 || status === 503 || status === 504) return true;
+  const msg = error instanceof Error ? error.message.toLowerCase() : '';
+  return /rate limit|timeout|timed out|econnreset|etimedout|socket hang up|fetch failed|temporarily unavailable|overloaded/.test(msg);
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export interface PendingChunkRow {
   id: string;
@@ -138,12 +154,20 @@ export class KnowledgeIndexService {
                          WHERE workspace_id = ${ws} AND source_id = ${sourceId} AND generation = ${generation} AND status IN ('pending','embedded','failed')`);
   }
 
-  async runIndexJob(job: KnowledgeJob, extendLease: () => Promise<void>): Promise<Record<string, unknown>> {
+  async runIndexJob(job: KnowledgeJob, extendLease: () => Promise<unknown>): Promise<Record<string, unknown>> {
     const ws = job.workspace_id;
     const sourceId = job.ref_id!;
     const generation = Number(job.payload.generation);
     const model = String(job.payload.model ?? this.ai.embeddingModel);
-    const metrics = { reused: 0, embedded: 0, batches: 0, promptTokens: 0, activated: false, skipped: null as string | null };
+    const metrics = { reused: 0, embedded: 0, batches: 0, promptTokens: 0, estimatedCostUsd: 0, activated: false, skipped: null as string | null };
+
+    if (this.ai.isProduction && (this.ai.isMockEmbedding || model === MOCK_EMBEDDING_MODEL)) {
+      await this.database.withTenant(ws, (tx) =>
+        tx.execute(sql`UPDATE knowledge_index_generations SET status = 'failed', last_error = 'mock embeddings cannot activate production knowledge'
+                       WHERE workspace_id = ${ws} AND source_id = ${sourceId} AND generation = ${generation} AND model = ${model} AND status = 'building'`),
+      );
+      throw new PermanentJobError('mock_embeddings_disallowed_in_production', 'Mock embeddings cannot activate production knowledge.');
+    }
 
     if (model !== this.ai.embeddingModel) {
       // The configured model changed since publication; a reindex builds a new generation.
@@ -214,10 +238,23 @@ export class KnowledgeIndexService {
               nextIdx += 1;
               const items = subBatches[idx];
               try {
-                const response = await this.ai.embedBatch(
-                  items.map((item) => item.content),
-                  { timeoutMs: this.timeoutMs },
-                );
+                let response: Awaited<ReturnType<AiService['embedBatch']>> | null = null;
+                let lastErr: unknown = null;
+                for (let attempt = 0; attempt <= MAX_EMBED_RETRIES; attempt += 1) {
+                  try {
+                    response = await this.ai.embedBatch(
+                      items.map((item) => item.content),
+                      { timeoutMs: this.timeoutMs },
+                    );
+                    break;
+                  } catch (err) {
+                    lastErr = err;
+                    if (attempt >= MAX_EMBED_RETRIES || !isRetryableEmbedError(err)) throw err;
+                    const delay = Math.min(8_000, 500 * 2 ** attempt) + Math.floor(Math.random() * 250);
+                    await sleep(delay);
+                  }
+                }
+                if (!response) throw lastErr ?? new Error('Embedding request returned empty response');
                 if (response.vectors.length !== items.length || response.model !== model) {
                   throw new Error(`Embedding response mismatch: ${response.vectors.length}/${items.length} vectors, model ${response.model}`);
                 }
@@ -326,6 +363,7 @@ export class KnowledgeIndexService {
       throw error;
     }
 
+    metrics.estimatedCostUsd = estimateEmbeddingCostUsd(model, metrics.promptTokens);
     const activated = await this.activate(ws, sourceId, generation, model);
     metrics.activated = activated === 'activated';
     if (activated !== 'activated') metrics.skipped = activated;
@@ -333,27 +371,77 @@ export class KnowledgeIndexService {
       { workspace: redact(ws), source: redact(sourceId), generation, ...metrics },
       'Knowledge index generation finished',
     );
+    if (activated === 'incomplete') {
+      throw new Error(`Index generation ${generation} failed completeness verification before activation`);
+    }
     return metrics;
   }
 
   /** Activates a complete generation with a conditional update. */
   async activate(ws: string, sourceId: string, generation: number, model: string): Promise<'activated' | 'incomplete' | 'stale' | 'deleted'> {
+    if (this.ai.isProduction && (this.ai.isMockEmbedding || model === MOCK_EMBEDDING_MODEL)) {
+      return 'incomplete';
+    }
+    const expectedDims = this.ai.embeddingDimensions;
     return this.database.withTenant(ws, async (tx) => {
-      const gen = await one<{ expected_chunks: number; manifest_hash: string }>(
+      const gen = await one<{ expected_chunks: number; manifest_hash: string; source_version_id: string }>(
         tx,
-        sql`SELECT expected_chunks, manifest_hash FROM knowledge_index_generations
+        sql`SELECT expected_chunks, manifest_hash, source_version_id FROM knowledge_index_generations
             WHERE workspace_id = ${ws} AND source_id = ${sourceId} AND generation = ${generation} AND model = ${model} FOR UPDATE`,
       );
       if (!gen) return 'stale';
-      const stored = await q<{ chunk_key: string; content_hash: string; status: string }>(
+      const srcCheck = await one<{ deleted_at: string | null; active_version_id: string | null; active_generation: number }>(
         tx,
-        sql`SELECT chunk_key, content_hash, status FROM knowledge_chunks WHERE workspace_id = ${ws} AND source_id = ${sourceId} AND generation = ${generation}`,
+        sql`SELECT deleted_at, active_version_id, active_generation FROM knowledge_sources
+            WHERE workspace_id = ${ws} AND id = ${sourceId}`,
       );
-      const embedded = stored.filter((c) => c.status === 'embedded');
-      await tx.execute(sql`UPDATE knowledge_index_generations SET embedded_chunks = ${embedded.length}
+      if (!srcCheck || srcCheck.deleted_at) {
+        await this.retire(tx, ws, sourceId, generation, model, 'deleted');
+        return 'deleted';
+      }
+      if (srcCheck.active_generation >= generation || (srcCheck.active_version_id && srcCheck.active_version_id !== gen.source_version_id)) {
+        await this.retire(tx, ws, sourceId, generation, model, 'stale');
+        return 'stale';
+      }
+
+      const stored = await q<{
+        id: string;
+        chunk_key: string;
+        content_hash: string;
+        status: string;
+        has_valid_vector: boolean;
+        missing_evidence: boolean;
+      }>(
+        tx,
+        sql`SELECT c.id, c.chunk_key, c.content_hash, c.status,
+                   EXISTS (
+                     SELECT 1 FROM knowledge_embeddings e
+                     WHERE e.workspace_id = c.workspace_id
+                       AND e.chunk_id = c.id
+                       AND e.model = ${model}
+                       AND e.dimensions = ${expectedDims}
+                       AND e.content_hash = c.content_hash
+                   ) AS has_valid_vector,
+                   (c.evidence_id IS NULL
+                    AND EXISTS (SELECT 1 FROM knowledge_entities ke WHERE ke.workspace_id = c.workspace_id AND ke.id = c.entity_id AND ke.evidence_id IS NOT NULL)
+                    AND NOT EXISTS (SELECT 1 FROM chunk_evidence ce WHERE ce.workspace_id = c.workspace_id AND ce.chunk_id = c.id)) AS missing_evidence
+            FROM knowledge_chunks c
+            WHERE c.workspace_id = ${ws} AND c.source_id = ${sourceId} AND c.generation = ${generation}`,
+      );
+      const validEmbedded = stored.filter((c) => c.status === 'embedded' && c.has_valid_vector && !c.missing_evidence);
+      await tx.execute(sql`UPDATE knowledge_index_generations SET embedded_chunks = ${validEmbedded.length}
                            WHERE workspace_id = ${ws} AND source_id = ${sourceId} AND generation = ${generation} AND model = ${model}`);
-      // Release gate: the stored eligible chunk set must equal the expected manifest.
-      if (embedded.length !== gen.expected_chunks || stored.length !== gen.expected_chunks || manifestHash(stored.map((c) => ({ chunkKey: c.chunk_key, contentHash: c.content_hash }))) !== gen.manifest_hash) {
+      // Release gate: stored eligible chunks, actual verified vectors, evidence links, and manifest must all match.
+      if (
+        validEmbedded.length !== gen.expected_chunks ||
+        stored.length !== gen.expected_chunks ||
+        manifestHash(stored.map((c) => ({ chunkKey: c.chunk_key, contentHash: c.content_hash }))) !== gen.manifest_hash
+      ) {
+        const missingVec = stored.filter((c) => !c.has_valid_vector).length;
+        const missingEv = stored.filter((c) => c.missing_evidence).length;
+        const reason = `incomplete activation: valid=${validEmbedded.length}/${gen.expected_chunks}, missingVectors=${missingVec}, missingEvidence=${missingEv}`;
+        await tx.execute(sql`UPDATE knowledge_index_generations SET last_error = ${reason}
+                             WHERE workspace_id = ${ws} AND source_id = ${sourceId} AND generation = ${generation} AND model = ${model}`);
         return 'incomplete';
       }
       const won = await one<{ id: string }>(
@@ -371,10 +459,18 @@ export class KnowledgeIndexService {
                            WHERE workspace_id = ${ws} AND source_id = ${sourceId} AND status = 'active' AND generation <> ${generation}`);
       await tx.execute(sql`UPDATE knowledge_chunks SET status = 'active', activated_at = now()
                            WHERE workspace_id = ${ws} AND source_id = ${sourceId} AND generation = ${generation} AND status = 'embedded'`);
-      // Reclaim chunks + cascaded vector storage from superseded generations of
-      // this source once the new generation is active.
+      // Retain the immediately preceding active generation's chunks so operators
+      // can roll back to the last verified generation instantaneously, while
+      // reclaiming older superseded generations' chunk + vector storage.
+      const prevActive = await one<{ prev_gen: number | null }>(
+        tx,
+        sql`SELECT max(generation) AS prev_gen FROM knowledge_index_generations
+            WHERE workspace_id = ${ws} AND source_id = ${sourceId} AND generation < ${generation} AND activated_at IS NOT NULL`,
+      );
+      const keepGen = prevActive?.prev_gen ?? -1;
       await tx.execute(sql`DELETE FROM knowledge_chunks
-                           WHERE workspace_id = ${ws} AND source_id = ${sourceId} AND generation <> ${generation} AND status = 'superseded'`);
+                           WHERE workspace_id = ${ws} AND source_id = ${sourceId}
+                             AND generation <> ${generation} AND generation <> ${keepGen} AND status = 'superseded'`);
       await tx.execute(sql`UPDATE knowledge_index_generations SET status = 'superseded'
                            WHERE workspace_id = ${ws} AND source_id = ${sourceId} AND status IN ('active','building','ready') AND generation < ${generation}`);
       await tx.execute(sql`UPDATE knowledge_index_generations SET status = 'active', ready_at = COALESCE(ready_at, now()), activated_at = now()

@@ -431,7 +431,7 @@ export class KnowledgeCapabilityService {
 
   /* ---------------------------------- Background Enrichment Worker Job -- */
 
-  async runEnrichCapabilitiesJob(job: KnowledgeJob, extendLease: () => Promise<void>): Promise<Record<string, unknown>> {
+  async runEnrichCapabilitiesJob(job: KnowledgeJob, extendLease: () => Promise<unknown>): Promise<Record<string, unknown>> {
     const ws = job.workspace_id;
     const sourceId = job.ref_id;
     if (!sourceId) return { skipped: 'missing_source' };

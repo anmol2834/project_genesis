@@ -5,6 +5,7 @@ import { KnowledgeCoreModule } from '../knowledge/knowledge-core.module.js';
 import { PricingModule } from '../pricing/pricing.module.js';
 import { QuotationsModule } from '../quotations/quotations.module.js';
 import { RfqModule } from '../rfq/rfq.module.js';
+import { ChannelAdapterService } from './channels/channel-adapter.js';
 import { ConversationsController } from './controllers/conversations.controller.js';
 import { AnswerRendererService } from './services/answer-renderer.service.js';
 import { ClaimVerifierService } from './services/claim-verifier.service.js';
@@ -23,7 +24,8 @@ import { ResultSessionService } from './services/result-session.service.js';
     ResultSessionService,
     ConversationWorkflowService,
     ConversationService,
+    ChannelAdapterService,
   ],
-  exports: [ConversationService, ResultSessionService, ConversationWorkflowService],
+  exports: [ConversationService, ResultSessionService, ConversationWorkflowService, ChannelAdapterService],
 })
 export class ConversationsModule {}

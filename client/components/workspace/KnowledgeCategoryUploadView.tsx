@@ -132,6 +132,7 @@ export function KnowledgeCategoryUploadView() {
     directComplete: boolean;
     uploadError: string | null;
   } | null>(null);
+  const uploadInFlightRef = React.useRef(false);
 
   // Company Info Manual Form
   const [legalName, setLegalName] = React.useState(companyName);
@@ -268,7 +269,8 @@ export function KnowledgeCategoryUploadView() {
   };
 
   const handleContinueStagedFile = async () => {
-    if (!stagedFile || stageFile.isPending) return;
+    if (!stagedFile || stageFile.isPending || uploadInFlightRef.current) return;
+    uploadInFlightRef.current = true;
     const ext = stagedFile.name.includes(".")
       ? stagedFile.name.slice(stagedFile.name.lastIndexOf(".")).toLowerCase()
       : "";
@@ -312,9 +314,9 @@ export function KnowledgeCategoryUploadView() {
               ...prev,
               uploadPct: 100,
               uploadedBytes: stagedFile.size,
-              importId: res.importRun?.importId ?? null,
+              importId: res.importRun?.importId ?? res.importId ?? null,
               sourceId: res.source.sourceId,
-              directComplete: !res.importRun,
+              directComplete: !res.importRun && !res.importId,
             }
           : prev,
       );
@@ -324,6 +326,8 @@ export function KnowledgeCategoryUploadView() {
         prev ? { ...prev, uploadError: message } : prev,
       );
       showToast(message);
+    } finally {
+      uploadInFlightRef.current = false;
     }
   };
 

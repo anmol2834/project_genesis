@@ -22,6 +22,7 @@ const RETRY_AFTER_MS = 10 * 60_000;
 export class ColumnModelService implements TextEmbedder {
   private readonly logger = new Logger(ColumnModelService.name);
   private loading: Promise<FeatureExtractor | null> | null = null;
+  private extractorReady = false;
   private failedAt = 0;
   private readonly fieldCache = new Map<string, number[][]>();
 
@@ -29,6 +30,24 @@ export class ColumnModelService implements TextEmbedder {
 
   get enabled(): boolean {
     return this.config.get<string>('knowledge.mapper', 'model') === 'model';
+  }
+
+  get modelName(): string {
+    return this.config.get<string>('knowledge.mapperModel', 'Xenova/multilingual-e5-small');
+  }
+
+  get isReady(): boolean {
+    return this.extractorReady;
+  }
+
+  getStatus() {
+    return {
+      enabled: this.enabled,
+      model: this.modelName,
+      ready: this.extractorReady,
+      recentlyFailed: this.failedAt > 0 && Date.now() - this.failedAt < RETRY_AFTER_MS,
+      cachedFieldSets: this.fieldCache.size,
+    };
   }
 
   private load(): Promise<FeatureExtractor | null> {
@@ -42,6 +61,7 @@ export class ColumnModelService implements TextEmbedder {
         const cacheDir = this.config.get<string>('knowledge.modelCacheDir');
         if (cacheDir) transformers.env.cacheDir = cacheDir;
         const extractor = (await transformers.pipeline('feature-extraction', model, { dtype: 'q8' })) as unknown as FeatureExtractor;
+        this.extractorReady = true;
         this.logger.log({ model, loadMs: Date.now() - started }, 'Column mapping model ready');
         return extractor;
       } catch (error) {

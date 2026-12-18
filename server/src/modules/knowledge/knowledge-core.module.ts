@@ -11,6 +11,7 @@ import { KnowledgeIndexService } from './services/knowledge-index.service.js';
 import { KnowledgeJobsService } from './services/knowledge-jobs.service.js';
 import { KnowledgePublicationService } from './services/knowledge-publication.service.js';
 import { KnowledgeReadService } from './services/knowledge-read.service.js';
+import { KnowledgeRemediationService } from './services/knowledge-remediation.service.js';
 import { KnowledgeRetrievalService } from './services/knowledge-retrieval.service.js';
 import { type ImportDrafts, KnowledgeStagingService } from './services/knowledge-staging.service.js';
 import { KnowledgeUploadService } from './services/knowledge-upload.service.js';
@@ -24,6 +25,7 @@ const SERVICES = [
   KnowledgeIndexService,
   KnowledgeCapabilityService,
   KnowledgeReadService,
+  KnowledgeRemediationService,
   KnowledgeRetrievalService,
 ];
 
@@ -51,46 +53,61 @@ export class KnowledgeCoreModule implements OnModuleInit, OnApplicationBootstrap
     @Inject(DatabaseService) private readonly database: DatabaseService,
   ) {}
 
-  private get automatic(): boolean {
-    return this.config.get<boolean>('knowledge.autoMap', true) && this.config.get<boolean>('knowledge.workerInApi', false);
+  private workerBootstrapped = false;
+
+  private get autoMapEnabled(): boolean {
+    return this.config.get<boolean>('knowledge.autoMap', true);
   }
 
   /**
-   * Imports left in review by an earlier version (questions instead of
-   * automatic decisions) are re-mapped and, when clean, published. Runs in
-   * the background once per start, in the process that runs the worker.
+   * Warms the local column embedder and recovers imports stranded in
+   * needs_review/ready when automatic mode is enabled. Invoked both when
+   * workerInApi=true (API dev mode) and from WorkerModule (standalone worker).
    */
-  onApplicationBootstrap(): void {
-    if (!this.automatic) return;
-    // Warm up the local ONNX column mapper in the background so the first
-    // upload doesn't wait ~3.5 s for cold model initialization.
+  warmUpAndRecover(): void {
+    if (this.workerBootstrapped || !this.autoMapEnabled) return;
+    this.workerBootstrapped = true;
     setTimeout(() => void this.columnModel.embedder().catch(() => undefined), 500).unref?.();
     setTimeout(() => void this.sweepPendingImports(), 3_000).unref?.();
+    setInterval(() => void this.sweepPendingImports(), 5 * 60_000).unref?.();
+  }
+
+  onApplicationBootstrap(): void {
+    if (!this.config.get<boolean>('knowledge.workerInApi', false)) return;
+    this.warmUpAndRecover();
   }
 
   async sweepPendingImports(): Promise<number> {
     let done = 0;
     try {
       const pending = await withSystemWorkerContext(this.database.getDb(), (tx) =>
-        q<{ id: string; workspace_id: string }>(
+        q<{ id: string; workspace_id: string; status: string }>(
           tx,
-          sql`SELECT i.id, i.workspace_id FROM knowledge_imports i
+          sql`SELECT i.id, i.workspace_id, i.status FROM knowledge_imports i
               JOIN knowledge_source_versions v ON v.workspace_id = i.workspace_id AND v.id = i.source_version_id
               JOIN knowledge_sources s ON s.workspace_id = i.workspace_id AND s.id = i.source_id
               WHERE i.status IN ('needs_review', 'ready') AND v.format <> 'manual' AND s.deleted_at IS NULL
+                AND NOT EXISTS (
+                  SELECT 1 FROM knowledge_jobs j
+                  WHERE j.workspace_id = i.workspace_id AND j.kind = 'parse_import' AND j.ref_id = i.id AND j.status IN ('queued','running')
+                )
               ORDER BY i.updated_at LIMIT 200`,
         ),
       );
       for (const imp of pending) {
         try {
-          if (!(await this.staging.reapplyAutoMapping(imp.workspace_id, imp.id))) continue;
-          done += 1;
-          if (this.config.get<boolean>('knowledge.autoPublish', true)) await this.publication.autoPublish(imp.workspace_id, imp.id);
+          const remapped = await this.staging.reapplyAutoMapping(imp.workspace_id, imp.id);
+          if (remapped) done += 1;
+          // Recover imports stranded in 'ready' (e.g. crash after staging commit before autoPublish)
+          if (this.config.get<boolean>('knowledge.autoPublish', true) && (remapped || imp.status === 'ready')) {
+            const res = await this.publication.autoPublish(imp.workspace_id, imp.id);
+            if (res.published && !remapped) done += 1;
+          }
         } catch (error) {
-          this.logger.warn({ err: error instanceof Error ? error.message : 'unknown' }, 'Could not re-map a pending import');
+          this.logger.warn({ err: error instanceof Error ? error.message : 'unknown' }, 'Could not recover pending import');
         }
       }
-      if (done) this.logger.log({ imports: done }, 'Pending imports re-mapped automatically');
+      if (done) this.logger.log({ imports: done }, 'Pending imports recovered automatically');
     } catch (error) {
       this.logger.warn({ err: error instanceof Error ? error.message : 'unknown' }, 'Pending import sweep failed');
     }
@@ -98,6 +115,7 @@ export class KnowledgeCoreModule implements OnModuleInit, OnApplicationBootstrap
   }
 
   onModuleInit(): void {
+    this.jobs.onStart(() => this.warmUpAndRecover());
     this.jobs.register('parse_import', async (job) => {
       let validated: { drafts: ImportDrafts; revision: number } | undefined;
       const result = await this.staging.runParseJob(job, {
@@ -106,7 +124,17 @@ export class KnowledgeCoreModule implements OnModuleInit, OnApplicationBootstrap
         },
       });
       // Upload → parse → map → publish → index, with no manual step.
-      if (this.config.get<boolean>('knowledge.autoPublish', true) && this.config.get<boolean>('knowledge.autoMap', true) && job.ref_id && !result.skipped) {
+      // Even when parse was already completed on an earlier attempt (result.skipped is 'ready'/'needs_review'),
+      // invoke autoPublish so transient post-parse failures cannot strand an import in limbo.
+      if (
+        this.config.get<boolean>('knowledge.autoPublish', true) &&
+        this.autoMapEnabled &&
+        job.ref_id &&
+        result.skipped !== 'source_deleted' &&
+        result.skipped !== 'published' &&
+        result.skipped !== 'superseded' &&
+        result.skipped !== 'failed'
+      ) {
         return { ...result, autoPublish: await this.publication.autoPublish(job.workspace_id, job.ref_id, validated) };
       }
       return result;

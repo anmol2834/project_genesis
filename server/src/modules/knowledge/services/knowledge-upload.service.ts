@@ -14,6 +14,11 @@ import { HttpStatus, Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { sql } from 'drizzle-orm';
 import { apiError } from '../../../common/utils/api-error.js';
+import {
+  DEFAULT_UPLOAD_CHUNK_BYTES,
+  type UploadChunkMeta,
+  receiveOrAssembleChunk,
+} from '../../../infrastructure/storage/chunked-upload.js';
 import { DatabaseService } from '../../../infrastructure/database/database.service.js';
 import { StorageService } from '../../../infrastructure/storage/storage.service.js';
 import {
@@ -81,9 +86,6 @@ export function signatureMatches(format: SourceFormat, buffer: Buffer): boolean 
     case 'xlsx':
     case 'docx':
       return isZip;
-    case 'xls':
-    case 'doc':
-      return isOle;
     case 'pdf':
       return isPdf;
     case 'csv':
@@ -108,6 +110,7 @@ export class KnowledgeUploadService {
   limits() {
     return {
       maxBytes: this.maxBytes,
+      recommendedChunkBytes: DEFAULT_UPLOAD_CHUNK_BYTES,
       maxRowsPerFile: this.config.get<number>('knowledge.maxRowsPerFile', 50_000),
       maxDocumentPages: this.config.get<number>('knowledge.maxDocumentPages', 400),
       acceptedFormats: CATEGORY_FORMATS,
@@ -122,6 +125,14 @@ export class KnowledgeUploadService {
   async grant(workspaceId: string, userId: string, input: UploadGrantInput, requestId?: string) {
     if (!this.storage.isConfigured) {
       throw apiError(HttpStatus.SERVICE_UNAVAILABLE, 'storage_unavailable', 'File storage is not configured on this server.');
+    }
+    const rawExt = input.fileName.trim().split('.').pop()?.toLowerCase() ?? '';
+    if (rawExt === 'xls' || rawExt === 'doc') {
+      throw apiError(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'legacy_format_unsupported',
+        `Legacy .${rawExt} files are not supported. Save the file as .${rawExt}x${rawExt === 'xls' ? ' or .csv' : ''} and upload it again.`,
+      );
     }
     const format = formatFromFileName(input.fileName);
     if (!format || !CATEGORY_FORMATS[input.categorySlug].includes(format)) {
@@ -201,7 +212,13 @@ export class KnowledgeUploadService {
     return row;
   }
 
-  async receive(workspaceId: string, userId: string, uploadId: string, body: unknown) {
+  async receive(
+    workspaceId: string,
+    userId: string,
+    uploadId: string,
+    body: unknown,
+    chunkMeta: UploadChunkMeta | null = null,
+  ) {
     if (!Buffer.isBuffer(body)) {
       throw apiError(HttpStatus.UNSUPPORTED_MEDIA_TYPE, 'invalid_body', 'Send the file bytes as application/octet-stream.');
     }
@@ -214,27 +231,50 @@ export class KnowledgeUploadService {
       await this.reject(workspaceId, uploadId, 'expired');
       throw apiError(HttpStatus.GONE, 'upload_expired', 'This upload grant has expired. Start the upload again.');
     }
-    const checks: Array<[boolean, string, string]> = [
-      [body.length === Number(row.declared_size), 'size_mismatch', 'The received file size does not match the declared size.'],
-      [body.length <= Number(row.max_bytes), 'file_too_large', 'The file is larger than the accepted limit.'],
-      [!row.declared_sha256 || sha256(body) === row.declared_sha256, 'checksum_mismatch', 'The file checksum does not match.'],
-      [signatureMatches(row.format, body), 'signature_mismatch', `The file content is not a valid .${row.format} file.`],
-    ];
-    for (const [ok, code, message] of checks) {
-      if (!ok) {
-        await this.reject(workspaceId, uploadId, code);
-        throw apiError(HttpStatus.UNPROCESSABLE_ENTITY, code, message);
-      }
+    const stage = await receiveOrAssembleChunk({
+      storage: this.storage,
+      objectKey: row.object_key,
+      declaredSize: Number(row.declared_size),
+      maxBytes: Number(row.max_bytes),
+      body,
+      chunkMeta,
+    });
+    if (!stage.complete) {
+      return {
+        uploadId,
+        status: 'chunk_received' as const,
+        chunkIndex: stage.chunkIndex,
+        chunkTotal: stage.chunkTotal,
+        receivedChunkBytes: stage.receivedChunkBytes,
+      };
     }
-    await this.storage.putObject(row.object_key, body, 'application/octet-stream');
-    await this.database.withTenant(
-      workspaceId,
-      (tx) =>
-        tx.execute(sql`UPDATE knowledge_uploads SET status = 'received', received_size = ${body.length}, received_sha256 = ${sha256(body)}, updated_at = now()
-                       WHERE workspace_id = ${workspaceId} AND id = ${uploadId} AND status IN ('granted','received')`),
-      { userId },
-    );
-    return { uploadId, status: 'received' as const, receivedBytes: body.length };
+
+    const fullBuffer = stage.buffer;
+    try {
+      const checks: Array<[boolean, string, string]> = [
+        [fullBuffer.length === Number(row.declared_size), 'size_mismatch', 'The received file size does not match the declared size.'],
+        [fullBuffer.length <= Number(row.max_bytes), 'file_too_large', 'The file is larger than the accepted limit.'],
+        [!row.declared_sha256 || sha256(fullBuffer) === row.declared_sha256, 'checksum_mismatch', 'The file checksum does not match.'],
+        [signatureMatches(row.format, fullBuffer), 'signature_mismatch', `The file content is not a valid .${row.format} file.`],
+      ];
+      for (const [ok, code, message] of checks) {
+        if (!ok) {
+          await this.reject(workspaceId, uploadId, code);
+          throw apiError(HttpStatus.UNPROCESSABLE_ENTITY, code, message);
+        }
+      }
+      await this.storage.putObject(row.object_key, fullBuffer, 'application/octet-stream');
+      await this.database.withTenant(
+        workspaceId,
+        (tx) =>
+          tx.execute(sql`UPDATE knowledge_uploads SET status = 'received', received_size = ${fullBuffer.length}, received_sha256 = ${sha256(fullBuffer)}, updated_at = now()
+                         WHERE workspace_id = ${workspaceId} AND id = ${uploadId} AND status IN ('granted','received')`),
+        { userId },
+      );
+      return { uploadId, status: 'received' as const, receivedBytes: fullBuffer.length };
+    } finally {
+      await stage.cleanupParts().catch(() => undefined);
+    }
   }
 
   private async reject(workspaceId: string, uploadId: string, code: string) {

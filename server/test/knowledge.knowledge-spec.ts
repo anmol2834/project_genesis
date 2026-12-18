@@ -238,7 +238,7 @@ describe('Knowledge ingestion → publication → index (isolated PG + pgvector,
       expect(detail.records.every((r) => Boolean((r.evidence as { evidenceId?: string } | undefined)?.evidenceId))).toBe(true);
     });
 
-    it('member cannot call manual-entries; admin manual entry stays a reviewable draft until published', async () => {
+    it('member cannot call manual-entries; admin manual entry publishes immediately with knowledge.publish', async () => {
       const body = {
         kind: 'service', idempotencyKey: key('man'), serviceCode: 'SVC-900', serviceName: 'Water tank cleaning',
         scopeSummary: 'Tank up to 2000 L', exclusions: '', billingBasis: 'per_visit', durationMinutes: 120,
@@ -250,12 +250,9 @@ describe('Knowledge ingestion → publication → index (isolated PG + pgvector,
       const res = await d.call(admin, 'POST', d.k(ws, 'manual-entries'), body);
       expect(res.statusCode, res.body).toBe(201);
       const out = res.json() as { importId: string; published: boolean };
-      expect(out.published).toBe(false);
+      expect(out.published).toBe(true);
       const replay = await d.call(admin, 'POST', d.k(ws, 'manual-entries'), body);
       expect((replay.json() as { replayed: boolean }).replayed).toBe(true);
-      const v = await d.view(owner, ws, out.importId);
-      const pub = await d.publish(owner, ws, out.importId, { expectedRevision: v.expectedVersion });
-      expect(pub.statusCode, pub.body).toBe(200);
       await drain();
       const r = await d.get<{ total: number }>(member, ws, 'retrieval/services-by-rate?min=2000&max=5000&currency=INR');
       expect(r.total).toBe(5);
@@ -277,8 +274,11 @@ describe('Knowledge ingestion → publication → index (isolated PG + pgvector,
     ].join('\n');
 
     const publishAll = async (b: Browser, w: string, importId: string) => {
-      await drain();
+      await jobs.drain(200, 'parse_import');
       let v = await d.view(b, w, importId);
+      if (v.importState === 'published') {
+        return { inserted: v.rowOutcomes?.published ?? v.rowOutcomes?.accepted ?? v.totalRowCount };
+      }
       expect(v.importState, `${v.errorCode} ${JSON.stringify(v.issues)}`).toBe('needs_review');
       for (const col of v.columns.filter((c) => c.status === 'needs_confirmation' && c.proposedTargetField)) {
         const r = await d.call(b, 'PATCH', d.k(w, `imports/${importId}/columns/${col.columnId}`), { expectedRevision: v.expectedVersion, targetField: col.proposedTargetField });
@@ -587,10 +587,11 @@ describe('Knowledge ingestion → publication → index (isolated PG + pgvector,
     });
 
     const settle = async (importId: string) => {
-      await drain();
+      await jobs.drain(200, 'parse_import');
       const tv = Date.now();
       let v = await d.view(owner, ws, importId);
       lap(`view ${importId.slice(0, 6)} (${v.issues.length} issues, ${v.columns.length} cols)`, tv);
+      if (v.importState === 'published') return v;
       expect(v.importState, `${v.errorCode} ${JSON.stringify(v.issues)}`).toBe('needs_review');
       for (const col of v.columns.filter((c) => c.status === 'needs_confirmation' && c.proposedTargetField)) {
         const r = await d.call(owner, 'PATCH', d.k(ws, `imports/${importId}/columns/${col.columnId}`), { expectedRevision: v.expectedVersion, targetField: col.proposedTargetField });
@@ -637,12 +638,14 @@ describe('Knowledge ingestion → publication → index (isolated PG + pgvector,
 
       for (const up of [catalog, offers, faqs, policy, brand]) {
         const v = await settle(up.importId);
-        const blocking = v.issues.filter((i) => !i.resolved && i.severity === 'blocking_error');
-        expect(blocking, `${up.importId}: ${JSON.stringify(blocking)}`).toEqual([]);
-        const tp = Date.now();
-        const pub = await d.publish(owner, ws, up.importId, { expectedRevision: v.expectedVersion });
-        lap('publish', tp);
-        expect(pub.statusCode, pub.body).toBe(200);
+        if (v.importState !== 'published') {
+          const blocking = v.issues.filter((i) => !i.resolved && i.severity === 'blocking_error');
+          expect(blocking, `${up.importId}: ${JSON.stringify(blocking)}`).toEqual([]);
+          const tp = Date.now();
+          const pub = await d.publish(owner, ws, up.importId, { expectedRevision: v.expectedVersion });
+          lap('publish', tp);
+          expect(pub.statusCode, pub.body).toBe(200);
+        }
       }
       // unreadable scanned page: reported and kept out; the readable page still publishes
       const pv = await d.view(owner, ws, policy.importId);
@@ -683,9 +686,11 @@ describe('Knowledge ingestion → publication → index (isolated PG + pgvector,
       expect(v.totalRowCount).toBe(3); // the wrapped cell did not split a row
       const descs = v.columns.filter((c) => c.sourceHeader.startsWith('Description'));
       expect(descs).toHaveLength(2); // duplicate headers are both kept, not merged or dropped
-      const blocking = v.issues.filter((i) => !i.resolved && i.severity === 'blocking_error');
-      const pub = await d.publish(owner, ws, up.importId, { expectedRevision: v.expectedVersion, publishValidOnly: blocking.length > 0 });
-      expect(pub.statusCode, `${pub.body} ${JSON.stringify(blocking)}`).toBe(200);
+      if (v.importState !== 'published') {
+        const blocking = v.issues.filter((i) => !i.resolved && i.severity === 'blocking_error');
+        const pub = await d.publish(owner, ws, up.importId, { expectedRevision: v.expectedVersion, publishValidOnly: blocking.length > 0 });
+        expect(pub.statusCode, `${pub.body} ${JSON.stringify(blocking)}`).toBe(200);
+      }
       await drain();
       const keys = await sql<{ entity_key: string }>(
         `SELECT entity_key FROM knowledge_entities WHERE workspace_id = $1 AND owner_source_id = $2 AND entity_kind = 'product_variant'`, [ws, up.sourceId],

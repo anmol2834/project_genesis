@@ -9,6 +9,7 @@
 import { createHash } from 'node:crypto';
 import type { RegionColumn, StagedRow } from '../parsing/types.js';
 import {
+  isSensitiveHeader,
   normalizeHeader,
   TAX_RATE_HEADERS,
   TAX_RATE_IGNORE_REASON,
@@ -42,6 +43,14 @@ export interface ValueProfile {
   bases: string[];
   units: string[];
   samples: string[];
+  anomalies?: string[];
+  blankRatio?: number;
+  unknownRatio?: number;
+  distinctRatio?: number;
+  identifierRatio?: number;
+  leadingZeroRate?: number;
+  numericMin?: string | null;
+  numericMax?: string | null;
 }
 
 export interface ColumnProposal {
@@ -56,6 +65,10 @@ export interface ColumnProposal {
   currency: Currency | null;
   basis: BillingBasis | null;
   question: string | null;
+  sensitive?: boolean;
+  visibilityOverride?: 'internal_only' | 'buyer_facing';
+  alternatives?: string[];
+  qualifierTag?: string | null;
 }
 
 export interface TemplateDecision {
@@ -87,12 +100,25 @@ export function profileColumn(rows: readonly StagedRow[], ordinal: number): Valu
     bases: [],
     units: [],
     samples: [],
+    anomalies: [],
+    blankRatio: 0,
+    unknownRatio: 0,
+    distinctRatio: 0,
+    identifierRatio: 0,
+    leadingZeroRate: 0,
+    numericMin: null,
+    numericMax: null,
   };
   const distinct = new Set<string>();
   const currencies = new Set<string>();
   const bases = new Set<string>();
   const units = new Set<string>();
-  for (const row of rows) {
+  const presentEntries: Array<{ idx: number; value: string; numeric: boolean }> = [];
+  let minNum: number | null = null;
+  let maxNum: number | null = null;
+
+  for (let rowIdx = 0; rowIdx < rows.length; rowIdx += 1) {
+    const row = rows[rowIdx];
     const cell = row.cells.find((c) => c.c === ordinal);
     const value = (cell?.display ?? '').trim();
     profile.total += 1;
@@ -106,8 +132,16 @@ export function profileColumn(rows: readonly StagedRow[], ordinal: number): Valu
       continue;
     }
     distinct.add(value);
-    if (profile.samples.length < 5) profile.samples.push(value);
-    if (NUMERIC_RE.test(value)) profile.numeric += 1;
+    const isNum = NUMERIC_RE.test(value);
+    if (isNum) {
+      profile.numeric += 1;
+      const numVal = Number(value.replace(/[₹$€£,\s()%]/g, ''));
+      if (Number.isFinite(numVal)) {
+        minNum = minNum === null ? numVal : Math.min(minNum, numVal);
+        maxNum = maxNum === null ? numVal : Math.max(maxNum, numVal);
+      }
+    }
+    presentEntries.push({ idx: presentEntries.length, value, numeric: isNum });
     if (/^0\d+$/.test(value)) profile.leadingZero += 1;
     if (MONEY_RE.test(value)) {
       profile.withCurrency += 1;
@@ -126,11 +160,56 @@ export function profileColumn(rows: readonly StagedRow[], ordinal: number): Valu
     if (/^\d{4}-\d{2}-\d{2}$|^\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}$/.test(value)) profile.dateLike += 1;
     if (IDENTIFIER_RE.test(value) && /\d/.test(value) && /[A-Za-z-]/.test(value)) profile.identifierLike += 1;
   }
+
+  // Stratified sample selection: head + middle + tail + anomalous formats
+  const sampled: string[] = [];
+  const addSample = (val: string | undefined) => {
+    if (!val || sampled.includes(val) || sampled.length >= 12) return;
+    sampled.push(val);
+  };
+  for (const e of presentEntries.slice(0, 4)) addSample(e.value);
+  if (presentEntries.length > 8) {
+    const midStart = Math.floor(presentEntries.length / 2) - 2;
+    for (const e of presentEntries.slice(midStart, midStart + 4)) addSample(e.value);
+  }
+  for (const e of presentEntries.slice(-2)) addSample(e.value);
+
+  const present = presentEntries.length;
+  const mostlyNumeric = present > 0 && profile.numeric / present >= 0.7;
+  const anomalies: string[] = [];
+  for (const e of presentEntries) {
+    if (anomalies.length >= 3) break;
+    if (mostlyNumeric && !e.numeric) anomalies.push(e.value);
+    else if (/\b(up\s*to|upto|at\s*least|min(imum)?|approx|call|tbd|n\/a)\b/i.test(e.value)) anomalies.push(e.value);
+  }
+  for (const a of anomalies.slice(0, 2)) addSample(a);
+
+  profile.samples = sampled;
+  profile.anomalies = anomalies;
   profile.distinct = distinct.size;
+  profile.blankRatio = profile.total > 0 ? Number((profile.blank / profile.total).toFixed(4)) : 0;
+  profile.unknownRatio = profile.total > 0 ? Number((profile.unknown / profile.total).toFixed(4)) : 0;
+  profile.distinctRatio = present > 0 ? Number((distinct.size / present).toFixed(4)) : 0;
+  profile.identifierRatio = present > 0 ? Number((profile.identifierLike / present).toFixed(4)) : 0;
+  profile.leadingZeroRate = present > 0 ? Number((profile.leadingZero / present).toFixed(4)) : 0;
+  profile.numericMin = minNum !== null ? String(minNum) : null;
+  profile.numericMax = maxNum !== null ? String(maxNum) : null;
   profile.currencies = [...currencies].sort();
   profile.bases = [...bases].sort();
   profile.units = [...units].sort().slice(0, 10);
   return profile;
+}
+
+export function detectColumnQualifier(header: string, profile: ValueProfile): string | null {
+  const hints = headerHints(header);
+  if (hints.currency) return `currency:${hints.currency}`;
+  if (profile.currencies.length === 1) return `currency:${profile.currencies[0]}`;
+  if (hints.basis) return `basis:${hints.basis}`;
+  const wh = /\b(delhi|mumbai|pune|bangalore|bengaluru|chennai|kolkata|hyderabad|ahmedabad|surat|noida|gurgaon|warehouse\s*[a-z0-9]+|godown\s*[a-z0-9]+|depot\s*[a-z0-9]+|hub\s*[a-z0-9]+)\b/i.exec(header);
+  if (wh) return `warehouse:${wh[1].toLowerCase()}`;
+  const tier = /\b(\d+\s*[-–to]+\s*\d+|\d+\+|tier\s*[a-z0-9]+|moq\s*\d+)\b/i.exec(header);
+  if (tier) return `tier:${tier[1].toLowerCase()}`;
+  return null;
 }
 
 export function layoutFingerprint(categorySlug: string, columns: readonly RegionColumn[]): string {
@@ -234,9 +313,11 @@ export function proposeColumns(
 
   // 1. Approved template for the same layout (or same header in this category).
   columns.forEach((col, i) => {
+    const header = col.headerPath.at(-1) ?? col.display;
     const headerNorm = normalizeHeader(col.headerPath.join(' / '));
     // A header with no readable text identifies nothing: never reuse a decision for it.
     if (!headerNorm) return;
+    if (isSensitiveHeader(header)) return;
     const template =
       ctx.templates.find((t) => ctx.templateFingerprint === ctx.fingerprint && t.columnOrdinal === col.ordinal && t.headerNorm === headerNorm) ??
       ctx.templates.find((t) => t.headerNorm === headerNorm);
@@ -245,6 +326,9 @@ export function proposeColumns(
     if (d.targetField && used.has(d.targetField)) return;
     if (d.targetField && !ctx.fields.some((field) => field.key === d.targetField)) return;
     const drift = profileDrift(template.valueProfile, profiles[i]);
+    const targetObj = ctx.fields.find((field) => field.key === d.targetField);
+    const bareHeaderNorm = normalizeHeader(header.replace(/\(.*?\)|\[.*?\]/g, ' '));
+    const isAmbiguous = Boolean(targetObj?.ambiguous?.map(normalizeHeader).includes(bareHeaderNorm));
     if (d.targetField) used.add(d.targetField);
     out[i] = {
       ...blankProposal(profiles[i]),
@@ -257,12 +341,40 @@ export function proposeColumns(
       currency: d.currency,
       basis: d.basis,
       origin: 'template',
-      confident: drift === null,
-      question: drift ? `You approved this mapping before, but ${drift}. Confirm it still applies.` : null,
+      confident: drift === null && !isAmbiguous,
+      question: drift
+        ? `You approved this mapping before, but ${drift}. Confirm it still applies.`
+        : isAmbiguous
+          ? `Column "${header}" was mapped from a previous template; confirm its commercial meaning still applies.`
+          : null,
     };
   });
 
-  // 2-4. Tax rule, exact aliases, containment.
+  // 2-4. Sensitive isolation, tax rule, exact aliases, containment.
+  columns.forEach((col, i) => {
+    if (out[i]) return;
+    const header = col.headerPath.at(-1) ?? col.display;
+    const profile = profiles[i];
+    const present = profile.total - profile.blank - profile.unknown;
+    if (present > 0 && isSensitiveHeader(header)) {
+      const type = inferAttributeType(profile);
+      const hints = headerHints(header);
+      out[i] = {
+        ...blankProposal(profile),
+        outcome: 'attribute',
+        origin: 'attribute',
+        confident: false,
+        sensitive: true,
+        visibilityOverride: 'internal_only',
+        attributeKey: attributeKeyFor(header, col),
+        attributeType: type,
+        unit: hints.unit,
+        currency: hints.currency,
+        basis: hints.basis,
+        question: `"${header}" looks like internal or cost data and was kept internal-only until reviewed.`,
+      };
+    }
+  });
   for (const exact of [true, false]) {
     columns.forEach((col, i) => {
       if (out[i]) return;

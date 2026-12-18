@@ -1,4 +1,4 @@
-import { Controller, Get, Inject, VERSION_NEUTRAL } from '@nestjs/common';
+import { Controller, Get, Inject, Optional, VERSION_NEUTRAL } from '@nestjs/common';
 import { HttpAdapterHost } from '@nestjs/core';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import {
@@ -9,6 +9,9 @@ import {
 } from '@nestjs/terminus';
 import { SkipThrottle } from '@nestjs/throttler';
 import { Public } from '../../common/decorators/public.decorator.js';
+import { AiService } from '../ai/ai.service.js';
+import { ColumnModelService } from '../../modules/knowledge/services/column-model.service.js';
+import { KnowledgeJobsService } from '../../modules/knowledge/services/knowledge-jobs.service.js';
 import { CacheService } from '../cache/cache.service.js';
 import { DatabaseService } from '../database/database.service.js';
 import { StorageService } from '../storage/storage.service.js';
@@ -26,6 +29,9 @@ export class HealthController {
     @Inject(DatabaseService) private readonly database: DatabaseService,
     @Inject(CacheService) private readonly cache: CacheService,
     @Inject(StorageService) private readonly storage: StorageService,
+    @Optional() @Inject(KnowledgeJobsService) private readonly knowledgeJobs?: KnowledgeJobsService,
+    @Optional() @Inject(AiService) private readonly ai?: AiService,
+    @Optional() @Inject(ColumnModelService) private readonly columnModel?: ColumnModelService,
   ) {}
 
   @Get('health')
@@ -104,5 +110,38 @@ export class HealthController {
     }
 
     return this.health.check(checks);
+  }
+
+  @Get('health/knowledge')
+  @ApiOperation({ summary: 'Safe aggregate operational telemetry for the knowledge ingestion and indexing pipeline' })
+  @ApiResponse({ status: 200, description: 'Operational indicators (no tenant data or credentials)' })
+  async knowledgeHealth() {
+    const metrics = this.knowledgeJobs
+      ? await this.knowledgeJobs.getOperationalMetrics()
+      : { workerInApi: false, inProcessWorkerRunning: false, lastTickAt: null, inFlightInProcess: 0, queue: null, indexLag: null };
+    const embeddingAvailable = this.ai ? (this.ai.provider === 'openai' || this.ai.provider === 'mock') : false;
+    const mappingModelReady = this.columnModel?.isReady ?? false;
+    const dead = metrics.queue?.dead ?? 0;
+    const failedGens = metrics.indexLag?.failedGenerations ?? 0;
+    return {
+      status: dead > 0 || failedGens > 0 ? 'degraded' : 'ok',
+      worker: {
+        workerInApi: metrics.workerInApi,
+        inProcessWorkerRunning: metrics.inProcessWorkerRunning,
+        lastTickAt: metrics.lastTickAt,
+        inFlightInProcess: metrics.inFlightInProcess,
+      },
+      queue: metrics.queue,
+      indexLag: metrics.indexLag,
+      providers: {
+        embeddingProviderConfigured: embeddingAvailable,
+        embeddingModel: this.ai?.embeddingModel ?? null,
+        embeddingDimensions: this.ai?.embeddingDimensions ?? null,
+        mockEmbeddingsDisallowedInProduction: this.ai?.isProduction ?? false,
+        mappingModelEnabled: this.columnModel?.enabled ?? false,
+        mappingModelReady,
+        mappingModel: this.columnModel?.getStatus() ?? null,
+      },
+    };
   }
 }

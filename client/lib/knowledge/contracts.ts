@@ -225,10 +225,25 @@ export interface ReviewIssueGroup {
   title: string;
   description: string;
   sampleCellRefs: readonly string[];
+  rowCount?: number;
   columnId?: string;
   resolved: boolean;
   /** Server only: machine code of the issue (e.g. duplicate_auto_resolved). */
   code?: string;
+}
+
+export interface ReadinessLedger {
+  totalRows: number;
+  acceptedRows: number;
+  publishedRows: number;
+  duplicateRows: number;
+  excludedRows: number;
+  needsReviewRows: number;
+  invalidRows: number;
+  customAttributeCount: number;
+  searchableReadyRows: number;
+  commercialReadyRows: number;
+  quoteReadyRows: number;
 }
 
 export interface ImportRunDetail {
@@ -262,6 +277,7 @@ export interface ImportRunDetail {
   errorCode?: string | null;
   currencyConfirmed?: boolean;
   rowOutcomes?: Readonly<Record<string, number>>;
+  readinessLedger?: ReadinessLedger;
   sheets: readonly ImportSheetInventory[];
   columns: readonly MappingColumnProposal[];
   issues: readonly ReviewIssueGroup[];

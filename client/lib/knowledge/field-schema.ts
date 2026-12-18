@@ -214,6 +214,66 @@ export function rowCatalogKind(value: string | undefined): CatalogKind | null {
 
 export { ITEM_TYPE_FIELD };
 
+const FRIENDLY_FIELD_LABELS: Readonly<Record<string, string>> = {
+  "details.specs": "Specifications",
+  "details.conditions": "Operating conditions",
+  "details.notes": "Notes",
+  "order.moq": "Minimum order quantity",
+  "order.lead_time_days": "Lead time",
+  "price.dealer_net": "Unit price",
+  "price.list_mrp": "List price (MRP)",
+  "price.tier_discount_pct": "Tier discount %",
+  "price.valid_until": "Price valid until",
+  "price.currency": "Currency",
+  "stock.available": "Available stock",
+  "stock.on_hand": "On-hand stock",
+  "stock.reserved": "Reserved stock",
+  "stock.location": "Stock location",
+  "tax.hsn": "HSN code",
+  "tax.sac": "SAC code",
+  "tax.hsn_sac": "HSN / SAC code",
+  "service.rate": "Service rate",
+  "service.billing_basis": "Billing basis",
+  "service.duration": "Duration",
+  "service.area": "Service area",
+  "service.capacity": "Service capacity",
+  "service.sla_hours": "Response SLA",
+  "service.scope": "Scope of work",
+  "service.exclusions": "Exclusions",
+  "catalog.price_or_rate": "Price / rate",
+  "catalog.stock_or_area": "Stock / service area",
+  "catalog.item_type": "Offering type",
+};
+
+/** Converts raw canonical or attribute keys into clean human-readable labels. */
+export function humanizeFieldKey(
+  fieldKey: string | null | undefined,
+  fields?: readonly TargetField[],
+): string {
+  const raw = (fieldKey ?? "").trim();
+  if (!raw) return "Detail";
+  const matched = fields?.find((fld) => fld.key === raw)?.label;
+  if (matched) return matched;
+  const lower = raw.toLowerCase();
+  if (FRIENDLY_FIELD_LABELS[lower]) return FRIENDLY_FIELD_LABELS[lower];
+  for (const list of [PRODUCT_FIELDS, SERVICE_FIELDS, HYBRID_FIELDS, ...Object.values(CATEGORY_FIELDS), GENERIC_FIELDS]) {
+    const found = list.find((fld) => fld.key === lower);
+    if (found) return found.label;
+  }
+  const stripped = raw
+    .replace(/^attr\./i, "")
+    .replace(
+      /^(company|clause|brand|faq|offer|service|product|details|playbook|order|stock|price|tax|catalog|record)\./i,
+      "",
+    );
+  const words = stripped
+    .replace(/[._]+/g, " ")
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .trim();
+  if (!words) return "Detail";
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
 /**
  * Columns an upload must have for its rows to be usable, as groups where any
  * one member is enough (e.g. a product needs a name OR a SKU).

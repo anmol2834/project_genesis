@@ -196,8 +196,12 @@ export function useImportRun(importId: string, options?: { enabled?: boolean }) 
     queryKey: keys.importRun(importId),
     queryFn: () => provider.getImportRun(scope, importId),
     enabled: Boolean(importId) && (options?.enabled ?? true),
+    // Bounded exponential backoff when checking status (§4F / §20)
+    retry: 5,
+    retryDelay: (attempt) => Math.min(16_000, 1000 * 2 ** attempt),
     // Parsing, auto-publishing, and vector indexing run on the worker: poll rapidly until settled.
     refetchInterval: (query) => {
+      if (query.state.status === "error") return false;
       const run = query.state.data;
       if (!run) return 1500;
       if (

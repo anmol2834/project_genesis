@@ -138,10 +138,31 @@ export interface DiscoverResult {
 const STALE_PRICE_DAYS = 90;
 /** Batch size for bulk trigram lookup — all unresolved items are processed in waves of 500 (never truncated!). */
 const BULK_FUZZY_BATCH = 500;
-const LEXICAL_BUDGET = 40;
-const SEMANTIC_BUDGET = 60;
+const BASE_LEXICAL_BUDGET = 40;
+const BASE_SEMANTIC_BUDGET = 60;
+const MAX_LEXICAL_BUDGET = 250;
+const MAX_SEMANTIC_BUDGET = 300;
 const MAX_DIVERSE_CANDIDATES = 24;
 const RRF_K = 60;
+
+export function computeAdaptiveRetrievalBudgets(input: {
+  k: number;
+  constraintSelectivity?: 'low' | 'medium' | 'high';
+  isRecoveryPass?: boolean;
+}): { lexical: number; semantic: number; capability: number } {
+  const multiplier = input.constraintSelectivity === 'high' ? 2.5 : input.constraintSelectivity === 'medium' ? 1.6 : 1.0;
+  const recoveryBoost = input.isRecoveryPass ? 1.75 : 1.0;
+  const lexical = Math.min(
+    MAX_LEXICAL_BUDGET,
+    Math.max(BASE_LEXICAL_BUDGET, Math.round(input.k * 2 * multiplier * recoveryBoost)),
+  );
+  const semantic = Math.min(
+    MAX_SEMANTIC_BUDGET,
+    Math.max(BASE_SEMANTIC_BUDGET, Math.round(input.k * 2.5 * multiplier * recoveryBoost)),
+  );
+  const capability = Math.min(120, Math.max(MAX_DIVERSE_CANDIDATES, Math.round(input.k * 1.5 * recoveryBoost)));
+  return { lexical, semantic, capability };
+}
 const ROUTE_WEIGHTS: Record<RetrievalRouteName, number> = {
   exact: 3.0,
   capability: 2.2,
@@ -1077,6 +1098,7 @@ export class KnowledgeRetrievalService {
       categoryHint?: string | null;
       entityKinds?: string[];
       semanticQueries?: string[];
+      constraintSelectivity?: 'low' | 'medium' | 'high';
       disableSemantic?: boolean;
       disableCapability?: boolean;
       allowRecovery?: boolean;
@@ -1094,6 +1116,7 @@ export class KnowledgeRetrievalService {
         cat: input.categoryHint ?? null,
         kinds: input.entityKinds ?? null,
         sq: input.semanticQueries ?? null,
+        cs: input.constraintSelectivity ?? 'low',
         ds: Boolean(input.disableSemantic),
         dc: Boolean(input.disableCapability),
         ar: input.allowRecovery !== false,
@@ -1111,6 +1134,7 @@ export class KnowledgeRetrievalService {
       categoryHint?: string | null;
       entityKinds?: string[];
       semanticQueries?: string[];
+      constraintSelectivity?: 'low' | 'medium' | 'high';
       disableSemantic?: boolean;
       disableCapability?: boolean;
       allowRecovery?: boolean;
@@ -1118,13 +1142,18 @@ export class KnowledgeRetrievalService {
       asOf?: string;
     },
   ): Promise<DiscoverResult> {
-    const k = Math.min(200, Math.max(1, input.k ?? MAX_DIVERSE_CANDIDATES));
+    const k = Math.min(250, Math.max(1, input.k ?? MAX_DIVERSE_CANDIDATES));
     const model = this.ai.embeddingModel;
     const timeoutMs = input.routeTimeoutMs ?? 8_000;
     const variants = queryVariants(input.query);
     const routes: RouteOutcome[] = [];
 
-    const runPass = async (passVariants: string[], categoryHint: string | null) => {
+    const runPass = async (passVariants: string[], categoryHint: string | null, isRecoveryPass = false) => {
+      const budgets = computeAdaptiveRetrievalBudgets({
+        k,
+        constraintSelectivity: input.constraintSelectivity,
+        isRecoveryPass,
+      });
       const projectionFilter = this.projectionChunkFilter(input.projection);
       const kindFilter = input.entityKinds?.length ? sql`AND e.entity_kind = ANY(${textArray(input.entityKinds)})` : sql``;
       const catFilter = categoryHint ? sql`AND e.category_slug = ${categoryHint}` : sql``;
@@ -1170,7 +1199,7 @@ export class KnowledgeRetrievalService {
         try {
           const res = await this.capabilities.discoverByNeed(ws, passVariants.join(' '), input.projection, {
             asOf: input.asOf,
-            limit: MAX_DIVERSE_CANDIDATES,
+            limit: budgets.capability,
             entityKinds: input.entityKinds,
           });
           routes.push({
@@ -1259,7 +1288,7 @@ export class KnowledgeRetrievalService {
                       OR (length(${norm}) >= 3 AND e.title IS NOT NULL AND ${norm} <% e.title)
                     )
                   ORDER BY rank DESC
-                  LIMIT ${LEXICAL_BUDGET}`,
+                  LIMIT ${budgets.lexical}`,
             );
           });
           routes.push({ route: 'lexical', status: rows.length ? 'ok' : 'empty', hitCount: rows.length, durationMs: Date.now() - started, safeError: null });
@@ -1292,38 +1321,59 @@ export class KnowledgeRetrievalService {
             throw new Error(`Embedding model mismatch: expected ${model}, got ${embedded.model}`);
           }
           const vectors = embedded.vectors.map((v) => `[${v.join(',')}]`);
-          const distance =
-            vectors.length === 1
-              ? sql`(emb.embedding <=> ${vectors[0]}::vector)`
-              : sql`LEAST(${sql.join(vectors.map((v) => sql`(emb.embedding <=> ${v}::vector)`), sql`, `)})`;
 
-          const rows = await this.run(ws, (tx) =>
-            q<{
-              chunk_id: string;
-              entity_id: string | null;
-              title: string | null;
-              content: string;
-              evidence_id: string | null;
-              source_id: string;
-              source_version_id: string;
-              active_version_id: string | null;
-              distance: number;
-            }>(
-              tx,
-              sql`SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id,
-                         c.source_id, c.source_version_id, s.active_version_id, ${distance}::float AS distance
-                  FROM knowledge_chunks c
-                  JOIN knowledge_embeddings emb ON emb.workspace_id = c.workspace_id AND emb.chunk_id = c.id AND emb.model = ${model}
-                  JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
-                  LEFT JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
-                  WHERE c.workspace_id = ${ws} AND c.status = 'active' AND ${projectionFilter}
-                    AND s.deleted_at IS NULL AND c.generation = s.active_generation
-                    AND (c.entity_id IS NULL OR e.status = 'active')
-                    ${kindFilter} ${catFilter}
-                  ORDER BY distance ASC
-                  LIMIT ${SEMANTIC_BUDGET}`,
+          // Issue one index-friendly single-vector `ORDER BY emb.embedding <=> $vec LIMIT N`
+          // query per query vector (avoiding LEAST(...) which disables pgvector HNSW/IVFFlat
+          // index scans) and merge by minimum cosine distance per chunk.
+          type SemanticRow = {
+            chunk_id: string;
+            entity_id: string | null;
+            title: string | null;
+            content: string;
+            evidence_id: string | null;
+            source_id: string;
+            source_version_id: string;
+            active_version_id: string | null;
+            distance: number;
+          };
+          const perVectorLimit = vectors.length === 1 ? budgets.semantic : Math.max(30, Math.ceil(budgets.semantic / Math.min(vectors.length, 2)));
+          const perVectorResults = await Promise.all(
+            vectors.map((vecLit) =>
+              this.run(ws, async (tx) => {
+                // Tune HNSW recall + iterative scan safely across pgvector 0.7 and 0.8+
+                await tx.execute(sql`SELECT
+                  CASE WHEN current_setting('hnsw.ef_search', true) IS NOT NULL THEN set_config('hnsw.ef_search', '100', true) END,
+                  CASE WHEN current_setting('hnsw.iterative_scan', true) IS NOT NULL THEN set_config('hnsw.iterative_scan', 'relaxed_order', true) END`);
+                return q<SemanticRow>(
+                  tx,
+                  sql`SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id,
+                             c.source_id, c.source_version_id, s.active_version_id,
+                             (emb.embedding <=> ${vecLit}::vector)::float AS distance
+                      FROM knowledge_embeddings emb
+                      JOIN knowledge_chunks c ON c.workspace_id = emb.workspace_id AND c.id = emb.chunk_id
+                      JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
+                      LEFT JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
+                      WHERE emb.workspace_id = ${ws} AND emb.model = ${model}
+                        AND c.status = 'active' AND ${projectionFilter}
+                        AND s.deleted_at IS NULL AND c.generation = s.active_generation
+                        AND (c.entity_id IS NULL OR e.status = 'active')
+                        ${kindFilter} ${catFilter}
+                      ORDER BY emb.embedding <=> ${vecLit}::vector ASC
+                      LIMIT ${perVectorLimit}`,
+                );
+              }),
             ),
           );
+          const bestByChunk = new Map<string, SemanticRow>();
+          for (const batch of perVectorResults) {
+            for (const row of batch) {
+              const prev = bestByChunk.get(row.chunk_id);
+              if (!prev || row.distance < prev.distance) bestByChunk.set(row.chunk_id, row);
+            }
+          }
+          const rows = [...bestByChunk.values()]
+            .sort((a, b) => a.distance - b.distance)
+            .slice(0, budgets.semantic);
           routes.push({ route: 'semantic', status: rows.length ? 'ok' : 'empty', hitCount: rows.length, durationMs: Date.now() - started, safeError: null });
           return rows;
         } catch (err) {
@@ -1350,14 +1400,19 @@ export class KnowledgeRetrievalService {
     };
 
     // Pass 1
-    let pass = await runPass(variants, input.categoryHint ?? null);
+    let pass = await runPass(variants, input.categoryHint ?? null, false);
     let recoveryApplied = false;
     let recoveryReason: string | null = null;
 
-    // Bounded second-pass recovery: if pass 1 returned weak coverage, try relaxing categoryHint or broadening tokens once.
-    const totalPass1 =
-      pass.exactRows.length + pass.capabilityRes.hits.length + pass.lexicalRows.length + pass.semanticRows.length;
-    if (input.allowRecovery !== false && totalPass1 === 0) {
+    // Bounded second-pass recovery: trigger when pass 1 returned zero or weak unique-entity coverage.
+    const uniquePass1Entities = new Set([
+      ...pass.exactRows.map((r) => r.entity_id),
+      ...pass.capabilityRes.hits.map((h) => h.entityId),
+      ...pass.lexicalRows.map((r) => r.entity_id ?? r.chunk_id),
+      ...pass.semanticRows.map((r) => r.entity_id ?? r.chunk_id),
+    ]).size;
+    const weakCoverage = uniquePass1Entities === 0 || (k >= 8 && uniquePass1Entities < Math.min(k, 3) && Boolean(input.categoryHint));
+    if (input.allowRecovery !== false && weakCoverage) {
       const broadenedTokens = variants
         .flatMap((v) =>
           normalizeText(v)
@@ -1371,7 +1426,16 @@ export class KnowledgeRetrievalService {
           ? 'relaxed_inferred_category_and_expanded_terms'
           : 'expanded_alternate_terms';
         const extraVariants = [...new Set([...variants, ...broadenedTokens.slice(0, 4)])];
-        pass = await runPass(extraVariants, null);
+        const recovered = await runPass(extraVariants, null, true);
+        const recUnique = new Set([
+          ...recovered.exactRows.map((r) => r.entity_id),
+          ...recovered.capabilityRes.hits.map((h) => h.entityId),
+          ...recovered.lexicalRows.map((r) => r.entity_id ?? r.chunk_id),
+          ...recovered.semanticRows.map((r) => r.entity_id ?? r.chunk_id),
+        ]).size;
+        if (recUnique >= uniquePass1Entities) {
+          pass = recovered;
+        }
       }
     }
 
@@ -1738,7 +1802,7 @@ export class KnowledgeRetrievalService {
               AND (to_tsvector('simple', c.content) @@ ${tsQuerySimple}
                    OR to_tsvector('english', c.content) @@ ${tsQueryEnglish}
                    OR (length(${norm}) >= 3 AND EXISTS (SELECT 1 FROM knowledge_aliases a WHERE a.workspace_id = c.workspace_id AND a.entity_id = c.entity_id AND a.alias_norm % ${norm})))
-            ORDER BY rank DESC LIMIT ${Math.max(k * 3, LEXICAL_BUDGET)}`,
+            ORDER BY rank DESC LIMIT ${Math.max(k * 3, BASE_LEXICAL_BUDGET)}`,
       ),
     );
 
@@ -1748,23 +1812,39 @@ export class KnowledgeRetrievalService {
         const embedded = await this.ai.embedBatch(variants);
         if (embedded.model !== model) throw new Error('Query and documents must use the same embedding model');
         const vectors = embedded.vectors.map((v) => `[${v.join(',')}]`);
-        const distance =
-          vectors.length === 1
-            ? sql`(emb.embedding <=> ${vectors[0]}::vector)`
-            : sql`LEAST(${sql.join(vectors.map((v) => sql`(emb.embedding <=> ${v}::vector)`), sql`, `)})`;
-        return await this.run(ws, (tx) =>
-          q<{ chunk_id: string; entity_id: string | null; title: string | null; content: string; evidence_id: string | null; distance: number }>(
-            tx,
-            sql`SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id, ${distance}::float AS distance
-                FROM knowledge_chunks c
-                JOIN knowledge_embeddings emb ON emb.workspace_id = c.workspace_id AND emb.chunk_id = c.id AND emb.model = ${model}
-                JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
-                LEFT JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
-                WHERE c.workspace_id = ${ws} AND c.status = 'active' AND ${projectionFilter}
-                  AND s.deleted_at IS NULL AND c.generation = s.active_generation AND (c.entity_id IS NULL OR e.status = 'active')
-                ORDER BY distance LIMIT ${Math.max(k * 3, SEMANTIC_BUDGET)}`,
+        const semBudget = Math.max(k * 3, BASE_SEMANTIC_BUDGET);
+        const perVecLimit = vectors.length === 1 ? semBudget : Math.max(30, Math.ceil(semBudget / Math.min(vectors.length, 2)));
+        type SearchVecRow = { chunk_id: string; entity_id: string | null; title: string | null; content: string; evidence_id: string | null; distance: number };
+        const perVec = await Promise.all(
+          vectors.map((vecLit) =>
+            this.run(ws, async (tx) => {
+              await tx.execute(sql`SELECT
+                CASE WHEN current_setting('hnsw.ef_search', true) IS NOT NULL THEN set_config('hnsw.ef_search', '100', true) END,
+                CASE WHEN current_setting('hnsw.iterative_scan', true) IS NOT NULL THEN set_config('hnsw.iterative_scan', 'relaxed_order', true) END`);
+              return q<SearchVecRow>(
+                tx,
+                sql`SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id, (emb.embedding <=> ${vecLit}::vector)::float AS distance
+                    FROM knowledge_embeddings emb
+                    JOIN knowledge_chunks c ON c.workspace_id = emb.workspace_id AND c.id = emb.chunk_id
+                    JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
+                    LEFT JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
+                    WHERE emb.workspace_id = ${ws} AND emb.model = ${model}
+                      AND c.status = 'active' AND ${projectionFilter}
+                      AND s.deleted_at IS NULL AND c.generation = s.active_generation AND (c.entity_id IS NULL OR e.status = 'active')
+                    ORDER BY emb.embedding <=> ${vecLit}::vector ASC
+                    LIMIT ${perVecLimit}`,
+              );
+            }),
           ),
         );
+        const best = new Map<string, SearchVecRow>();
+        for (const batch of perVec) {
+          for (const row of batch) {
+            const prev = best.get(row.chunk_id);
+            if (!prev || row.distance < prev.distance) best.set(row.chunk_id, row);
+          }
+        }
+        return [...best.values()].sort((a, b) => a.distance - b.distance).slice(0, semBudget);
       } catch (err) {
         semanticError = 'Semantic search temporarily unavailable; showing keyword matches.';
         this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Hybrid search semantic branch failed; lexical fallback served');
@@ -2057,7 +2137,7 @@ export class KnowledgeRetrievalService {
     const reqQty = input.quantity ? new Decimal(input.quantity) : null;
 
     // Extract meaningful category/topic terms (strip superlative & filler words)
-    const stripped = normalizeText(input.topicQuery)
+    const stripped = normalizeText(input.topicQuery ?? '')
       .replace(
         /\b(cheapest|lowest|highest|most|expensive|costliest|priced|price|rate|cost|complete|finished|equipment|unit|units|machine|sabse|sasta|sasti|saste|mehnga|kam|zyada|find|show|give|me|the|a|an|in|our|catalog|catalogue|what|is|are|which|for|please|pls|available|listed)\b/g,
         ' ',

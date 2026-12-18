@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { NestFastifyApplication } from '@nestjs/platform-fastify';
 import { expect } from 'vitest';
 import type { OidcTestIssuer, TestIdentity } from './oidc-test-issuer.mjs';
+import { MailService } from '../../src/infrastructure/mail/mail.service.js';
 
 export const APP = 'http://localhost:3000';
 
@@ -88,16 +89,22 @@ export class Driver {
     return body;
   }
 
-  async createWorkspace(browser: Browser, name: string, businessType: 'product' | 'service' | 'hybrid') {
+  async createWorkspace(browser: Browser, name: string, businessType: 'product' | 'service' | 'hybrid' = 'product') {
     const res = await this.call(browser, 'POST', '/api/v1/workspaces', { name, idempotencyKey: key('ws'), businessType });
     expect([200, 201]).toContain(res.statusCode);
     return (res.json() as { workspace: { id: string; slug: string } }).workspace;
   }
 
   async join(owner: Browser, workspaceId: string, identity: TestIdentity, role: 'admin' | 'member') {
+    const mail = this.app.get(MailService);
+    const beforeCount = mail.getTestOutbox(identity.email).length;
     const inv = await this.call(owner, 'POST', `/api/v1/workspaces/${workspaceId}/invitations`, { email: identity.email, role });
     expect(inv.statusCode).toBe(201);
-    const token = new URL((inv.json() as { inviteUrl: string }).inviteUrl).hash.replace('#token=', '');
+    const invBody = inv.json() as { inviteUrl?: string };
+    const sent = mail.getTestOutbox(identity.email).slice(beforeCount).find((m) => m.kind === 'workspace_invitation');
+    const inviteUrl = invBody.inviteUrl ?? sent?.inviteUrl;
+    expect(inviteUrl).toBeTruthy();
+    const token = new URL(inviteUrl!).hash.replace('#token=', '');
     const browser = await this.signIn(identity);
     const accepted = await this.call(browser, 'POST', '/api/v1/invitations/accept', { token });
     expect(accepted.statusCode).toBe(200);

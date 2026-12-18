@@ -99,7 +99,7 @@ export class RfqParserService {
       });
     };
 
-    if (format === 'csv' || format === 'xlsx' || format === 'xls') {
+    if (format === 'csv' || format === 'xlsx') {
       const inv = await inventorySpreadsheet(format, buffer, { maxRows: 50_000 });
       warnings = inv.warnings;
       totalRegions = inv.regions.length;

@@ -22,7 +22,7 @@ import {
 } from "lucide-react";
 import { describeApiError } from "@/lib/api/errors";
 import { useKnowledgeContext } from "@/lib/knowledge/KnowledgeProvider";
-import { knowledgeQueryKeys, useImportRun } from "@/lib/knowledge/hooks";
+import { knowledgeQueryKeys, useImportRun, useKnowledgeMutations } from "@/lib/knowledge/hooks";
 import { useReconcileIndex } from "@/lib/knowledge/operation-hooks";
 import {
   derivePipelineState,
@@ -83,8 +83,12 @@ export function KnowledgeIngestionProgress({
   const { showToast } = useWorkspaceShell();
   const importQuery = useImportRun(importId ?? "");
   const reconcile = useReconcileIndex();
+  const { retryImport } = useKnowledgeMutations();
 
   const run = importQuery.data ?? null;
+  const statusFetchError = importQuery.isError
+    ? describeApiError(importQuery.error, "Could not reach the server to check status.")
+    : null;
   const state = derivePipelineState({
     fileName,
     categorySlug,
@@ -94,6 +98,7 @@ export function KnowledgeIngestionProgress({
     sourceId,
     directComplete,
     uploadError,
+    statusFetchError,
     run,
     autoRedirect,
   });
@@ -155,12 +160,15 @@ export function KnowledgeIngestionProgress({
   const parseSubtext = (() => {
     if (uploadError) return "Waiting for file upload";
     if (!state.uploadDone) return "Will start right after upload";
+    if (state.statusUnknown) {
+      return state.statusError || "Status check interrupted. Your file is uploaded; click Retry status check.";
+    }
     if (state.parseFailed) {
       return run?.errorMessage || "We couldn't read this file. Please try another file.";
     }
     if (state.step2Status === "done") {
       return state.rowCount > 0
-        ? `${state.rowCount.toLocaleString()} items read and organized`
+        ? `${state.rowCount.toLocaleString()} items read (${state.mappedFieldCount} standard, ${state.customFieldCount} custom details)`
         : "Your file has been read and organized";
     }
     switch (stageStr) {
@@ -187,9 +195,16 @@ export function KnowledgeIngestionProgress({
         : "Saving your items to your catalog…";
     }
     if (state.step3Status === "done") {
-      return state.publishedRows > 0
-        ? `${state.publishedRows.toLocaleString()} items saved to your catalog`
-        : "Items saved to your catalog";
+      const extras = [
+        state.duplicateRows > 0 ? `${state.duplicateRows.toLocaleString()} duplicates handled` : null,
+        state.excludedRows > 0 ? `${state.excludedRows.toLocaleString()} excluded` : null,
+        state.needsReviewRows > 0 ? `${state.needsReviewRows.toLocaleString()} held for review` : null,
+      ].filter(Boolean);
+      const base =
+        state.publishedRows > 0
+          ? `${state.publishedRows.toLocaleString()} items saved to your catalog`
+          : "Items saved to your catalog";
+      return extras.length ? `${base} (${extras.join(", ")})` : base;
     }
     if (state.step3Status === "warning") {
       return permissions.canPublishAndApprove
@@ -235,11 +250,11 @@ export function KnowledgeIngestionProgress({
         </span>
       );
     }
-    if (state.isIndexStale || state.isNeedsReview) {
+    if (state.isIndexStale || state.isNeedsReview || state.statusUnknown) {
       return (
         <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300/80 bg-amber-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:border-amber-700/70 dark:text-amber-300">
           <ShieldAlert className="h-3 w-3" />
-          {state.isIndexStale ? "Almost Ready" : "Pending"}
+          {state.statusUnknown ? "Connection Paused" : state.isIndexStale ? "Almost Ready" : "Pending"}
         </span>
       );
     }
@@ -541,8 +556,10 @@ export function KnowledgeIngestionProgress({
           <p className="text-[11px] text-muted-foreground">
             {state.isSearchReady
               ? `Taking you to ${categoryLabel}…`
-              : uploadError || state.parseFailed
-                ? "Your existing catalog was not changed."
+              : state.statusUnknown
+                ? "Your file is safely received on the server. Click Retry status check to continue tracking."
+                : uploadError || state.parseFailed
+                  ? "Your existing catalog was not changed."
                 : state.isIndexStale
                   ? "Your items are already saved and ready to view right now."
                   : state.isNeedsReview
@@ -553,6 +570,33 @@ export function KnowledgeIngestionProgress({
           </p>
 
           <div className="flex flex-wrap items-center gap-2">
+            {state.statusUnknown ? (
+              <button
+                type="button"
+                onClick={() => void importQuery.refetch()}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-amber-700"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Retry status check
+              </button>
+            ) : null}
+
+            {state.parseFailed && importId && !state.statusUnknown ? (
+              <button
+                type="button"
+                disabled={retryImport.isPending}
+                onClick={() => void retryImport.mutateAsync(importId).catch((err) => showToast(describeApiError(err)))}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-indigo-700 disabled:opacity-50"
+              >
+                {retryImport.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                Retry processing
+              </button>
+            ) : null}
+
             {(uploadError || state.parseFailed) && onRetryUpload ? (
               <button
                 type="button"

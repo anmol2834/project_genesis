@@ -5,6 +5,7 @@ import type {
   PresentationTableData,
 } from "@/lib/conversations/api";
 import type { FormattedEmailDraft, WorkspaceMessage } from "./workspace-data";
+import { humanizeFieldKey } from "@/lib/knowledge/field-schema";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SELECTABLE_KINDS = new Set([
@@ -184,10 +185,7 @@ export function persistedTurnToMessages(turn: PersistedTurn): WorkspaceMessage[]
       fieldLow !== "capability" &&
       !/mrp|list_price|price_list/i.test(fieldLow)
     ) {
-      const cleanLabel = fieldLow
-        .replace(/^attr\./, "")
-        .replace(/_/g, " ")
-        .replace(/\b\w/g, (ch) => ch.toUpperCase());
+      const cleanLabel = humanizeFieldKey(fieldLow);
       const entry = `${cleanLabel}: ${val}`;
       if (!rich.extraSpecs.includes(entry) && rich.extraSpecs.length < 3) {
         rich.extraSpecs.push(entry);

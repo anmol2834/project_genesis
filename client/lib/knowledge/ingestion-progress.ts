@@ -10,6 +10,8 @@ export interface DerivedPipelineState {
   targetListHref: string;
   uploadDone: boolean;
   parseFailed: boolean;
+  statusUnknown: boolean;
+  statusError: string | null;
   isPublishingStage: boolean;
   isPublished: boolean;
   isNeedsReview: boolean;
@@ -22,7 +24,12 @@ export interface DerivedPipelineState {
   mappedFieldCount: number;
   customFieldCount: number;
   rowCount: number;
+  acceptedRows: number;
   publishedRows: number;
+  duplicateRows: number;
+  excludedRows: number;
+  needsReviewRows: number;
+  searchableRows: number;
   expectedChunks: number;
   embeddedChunks: number;
   indexPct: number;
@@ -56,6 +63,7 @@ export function derivePipelineState(input: {
   sourceId?: string | null;
   directComplete?: boolean;
   uploadError?: string | null;
+  statusFetchError?: string | null;
   run: ImportRunDetail | null;
   autoRedirect?: boolean;
 }): DerivedPipelineState {
@@ -68,6 +76,7 @@ export function derivePipelineState(input: {
     sourceId,
     directComplete = false,
     uploadError = null,
+    statusFetchError = null,
     run,
     autoRedirect = true,
   } = input;
@@ -83,13 +92,14 @@ export function derivePipelineState(input: {
   const uploadDone =
     Boolean(importId) || directComplete || (uploadPct >= 100 && !uploadError);
   const parseFailed = run?.importState === "failed";
+  const statusUnknown = Boolean(!run && importId && statusFetchError && !uploadError && !directComplete);
   const stageStr = run?.importStage ?? "";
   const isPublishingStage =
     stageStr === "publishing" || run?.reviewState === "publishing";
-  const isPublished = directComplete || run?.importState === "published";
+  const isPublished = (directComplete && !importId) || run?.importState === "published";
   const isNeedsReview = !isPublishingStage && run?.importState === "needs_review";
   const isSearchReady =
-    directComplete || (isPublished && run?.indexState === "search_ready");
+    (directComplete && !importId) || (isPublished && run?.indexState === "search_ready");
   const isIndexStale = isPublished && run?.indexState === "stale";
   const isIndexing =
     isPublished &&
@@ -103,6 +113,7 @@ export function derivePipelineState(input: {
 
   const terminalStop =
     Boolean(uploadError) ||
+    statusUnknown ||
     parseFailed ||
     isSearchReady ||
     isIndexStale ||
@@ -124,20 +135,38 @@ export function derivePipelineState(input: {
 
   const step2Status: PipelineStepStatus = uploadError
     ? "pending"
-    : parseFailed
-      ? "error"
-      : !uploadDone
-        ? "pending"
-        : isPublished || isNeedsReview || isPublishingStage
-          ? "done"
-          : "active";
+    : statusUnknown
+      ? "warning"
+      : parseFailed
+        ? "error"
+        : !uploadDone
+          ? "pending"
+          : isPublished || isNeedsReview || isPublishingStage
+            ? "done"
+            : "active";
 
   const publishedRows =
+    run?.readinessLedger?.publishedRows ??
+    run?.rowOutcomes?.published ??
     run?.rowOutcomes?.accepted ??
-    (rowCount > 0 ? rowCount : run?.totalRowCount ?? 0);
+    0;
+  const acceptedRows =
+    run?.readinessLedger?.acceptedRows ??
+    (run?.rowOutcomes?.accepted ?? 0) +
+      (run?.rowOutcomes?.published ?? 0) +
+      (run?.rowOutcomes?.unchanged ?? 0);
+  const duplicateRows =
+    run?.readinessLedger?.duplicateRows ??
+    (run?.issues
+      .filter((i) => i.code === "duplicate_auto_resolved" || i.code === "duplicate_identity")
+      .reduce((sum, i) => sum + (i.rowCount ?? i.sampleCellRefs.length), 0) ?? 0);
+  const excludedRows = run?.readinessLedger?.excludedRows ?? (run?.rowOutcomes?.excluded ?? 0);
+  const needsReviewRows = run?.readinessLedger?.needsReviewRows ?? (run?.rowOutcomes?.needs_review ?? 0);
+  const searchableRows =
+    run?.readinessLedger?.searchableReadyRows ?? (isSearchReady ? publishedRows || acceptedRows : 0);
 
   const step3Status: PipelineStepStatus =
-    uploadError || parseFailed
+    uploadError || parseFailed || statusUnknown
       ? "pending"
       : isPublished
         ? "done"
@@ -154,7 +183,7 @@ export function derivePipelineState(input: {
   const indexPct = run?.indexingProgressPct ?? 0;
 
   const step4Status: PipelineStepStatus =
-    uploadError || parseFailed || isNeedsReview
+    uploadError || parseFailed || statusUnknown || isNeedsReview
       ? "pending"
       : isSearchReady
         ? "done"
@@ -186,23 +215,25 @@ export function derivePipelineState(input: {
 
   const headlineText = uploadError
     ? "Upload didn't finish"
-    : parseFailed
-      ? "We couldn't read this file"
-      : isSearchReady
-        ? "All set! Your items are ready"
-        : isIndexStale
-          ? "Saved · Finishing AI setup"
-          : isNeedsReview
-            ? blockingCount > 0
-              ? "Quick check needed"
-              : "Saved · Waiting for approval"
-            : isIndexing
-              ? "Getting everything ready for AI…"
-              : isPublishingStage
-                ? "Saving your items…"
-                : uploadDone
-                  ? "Reading your file…"
-                  : "Uploading your file…";
+    : statusUnknown
+      ? "Checking status paused"
+      : parseFailed
+        ? "We couldn't read this file"
+        : isSearchReady
+          ? "All set! Your items are ready"
+          : isIndexStale
+            ? "Saved · Finishing AI setup"
+            : isNeedsReview
+              ? blockingCount > 0
+                ? "Quick check needed"
+                : "Saved · Waiting for approval"
+              : isIndexing
+                ? "Getting everything ready for AI…"
+                : isPublishingStage
+                  ? "Saving your items…"
+                  : uploadDone
+                    ? "Reading your file…"
+                    : "Uploading your file…";
 
   return {
     resolvedFileName,
@@ -211,6 +242,8 @@ export function derivePipelineState(input: {
     targetListHref,
     uploadDone,
     parseFailed,
+    statusUnknown,
+    statusError: statusUnknown ? statusFetchError : null,
     isPublishingStage,
     isPublished,
     isNeedsReview,
@@ -223,7 +256,12 @@ export function derivePipelineState(input: {
     mappedFieldCount,
     customFieldCount,
     rowCount,
+    acceptedRows,
     publishedRows,
+    duplicateRows,
+    excludedRows,
+    needsReviewRows,
+    searchableRows,
     expectedChunks,
     embeddedChunks,
     indexPct,

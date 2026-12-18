@@ -12,7 +12,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { WorkspaceRole } from '../../../infrastructure/database/schema/core.schema.js';
 import { hasCapability } from '../../workspaces/capabilities.js';
-import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
+import { HttpException, HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
 import { Decimal } from 'decimal.js';
 import { sql } from 'drizzle-orm';
 import { apiError } from '../../../common/utils/api-error.js';
@@ -162,8 +162,14 @@ export class KnowledgePublicationService {
         const drafts = usePrevalidated ? input.prevalidated!.drafts : await this.staging.buildDrafts(tx, current);
         timer.mark('draftsMs');
         const excludedRows = drafts.rowResults.filter((r) => r.outcome !== 'accepted').length;
-        if (drafts.entities.length === 0 && current.publish_mode === 'full_replacement') {
-          throw apiError(HttpStatus.CONFLICT, 'nothing_to_publish', 'No valid rows to publish; replacing would archive everything.');
+        if (drafts.entities.length === 0) {
+          throw apiError(
+            HttpStatus.CONFLICT,
+            'nothing_to_publish',
+            current.publish_mode === 'full_replacement'
+              ? 'No valid rows to publish; replacing would archive everything.'
+              : 'No valid rows or passages to publish from this file.',
+          );
         }
 
         const counts = await this.publishCore(tx, {
@@ -243,20 +249,33 @@ export class KnowledgePublicationService {
           JOIN knowledge_import_regions r ON r.workspace_id = c.workspace_id AND r.id = c.region_id
           WHERE c.workspace_id = ${imp.workspace_id} AND c.import_id = ${imp.id} ORDER BY c.column_ordinal`,
     );
-    const rows: Array<Record<string, unknown>> = [];
+    const dedupedTemplates = new Map<string, { row: Record<string, unknown>; sig: string; conflicted: boolean }>();
     for (const [regionId, decided] of byRegion) {
       const layout = allCols.filter((c) => c.region_id === regionId);
       const fingerprint = layoutFingerprint(layout[0]?.category_slug ?? imp.category_slug, layout.map((c) => ({ ordinal: c.column_ordinal, letter: c.column_letter, headerPath: c.header_path, display: c.header_display })));
       for (const c of decided) {
-        rows.push({
+        const decision = { outcome: c.outcome, targetField: c.target_field, attributeKey: c.attribute_key, attributeType: c.attribute_type, ignoreReason: c.ignore_reason, unit: c.unit, currency: c.currency, basis: c.basis, transform: c.transform };
+        const row = {
           category_slug: c.category_slug,
           layout_fingerprint: fingerprint,
           header_norm: normalizeHeader(c.header_path.join(' / ')),
           column_ordinal: c.column_ordinal,
-          decision: { outcome: c.outcome, targetField: c.target_field, attributeKey: c.attribute_key, attributeType: c.attribute_type, ignoreReason: c.ignore_reason, unit: c.unit, currency: c.currency, basis: c.basis, transform: c.transform },
+          decision,
           value_profile: c.value_profile,
-        });
+        };
+        const dedupeKey = `${c.category_slug}|${fingerprint}|${c.column_ordinal}`;
+        const sig = stable(decision);
+        const existing = dedupedTemplates.get(dedupeKey);
+        if (existing) {
+          if (existing.sig !== sig) existing.conflicted = true;
+          continue;
+        }
+        dedupedTemplates.set(dedupeKey, { row, sig, conflicted: false });
       }
+    }
+    const rows: Array<Record<string, unknown>> = [];
+    for (const entry of dedupedTemplates.values()) {
+      if (!entry.conflicted) rows.push(entry.row);
     }
     for (const batch of slices(rows, 500)) {
       await tx.execute(sql`
@@ -462,6 +481,18 @@ export class KnowledgePublicationService {
       });
       return { published: true };
     } catch (error) {
+      // Distinguish expected domain/validation skips (4xx HttpException) from
+      // transient SQL / connection / infrastructure failures. Never silently
+      // swallow unexpected infrastructure failures as a normal review skip.
+      const status = error instanceof HttpException ? error.getStatus() : null;
+      const isExpectedBusinessSkip = status !== null && status >= 400 && status < 500;
+      if (!isExpectedBusinessSkip) {
+        this.logger.error(
+          { import: redact(importId), err: error instanceof Error ? error.message.slice(0, 300) : 'unknown' },
+          'Auto-publish encountered transient/infrastructure error; rethrowing for retry',
+        );
+        throw error;
+      }
       // Nothing valid to publish, or a newer version exists: leave it for review.
       await this.database.withTenant(workspaceId, (tx) =>
         tx.execute(sql`UPDATE knowledge_imports SET stage = 'review', processing_pct = 100, updated_at = now()
@@ -599,8 +630,11 @@ export class KnowledgePublicationService {
     for (const [k, e] of existingByKey) if (k.startsWith('product_family|')) familyIdByKey.set(k, e.id);
     for (const f of familyRows) familyIdByKey.set(`${f.kind}|${f.key}`, f.id);
 
+    const seenEntityKeys = new Set<string>();
     for (const d of input.drafts) {
       const k = `${d.kind}|${d.key}`;
+      if (seenEntityKeys.has(k)) continue;
+      seenEntityKeys.add(k);
       if (ownedElsewhere(k)) {
         counts.skippedOwnedElsewhere += 1;
         counts.excluded += 1;
@@ -1096,7 +1130,9 @@ export class KnowledgePublicationService {
 }
 
 export function humanize(fieldKey: string): string {
-  const last = fieldKey.replace(/^attr\./, '').replace(/^(company|clause|brand|faq|offer|service|product|details|playbook)\./, '');
+  const last = fieldKey
+    .replace(/^attr\./, '')
+    .replace(/^(company|clause|brand|faq|offer|service|product|details|playbook|order|stock|price|tax|catalog|record)\./, '');
   const text = last.replace(/[._]+/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2').trim();
   return text.charAt(0).toUpperCase() + text.slice(1);
 }

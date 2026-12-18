@@ -39,6 +39,11 @@ const looksNumeric = (text: string) => /^[\s₹$€£(+-]*[\d,.]+\s*%?\)?$/.test
 const FOOTER_RE =
   /^(grand\s*total|sub-?\s*total|total\b|notes?\b|remarks?\b|\*|†|e\.?\s*&\s*o\.?\s*e|prices?\s+(are\s+)?subject|terms\b|disclaimer)/i;
 
+const KNOWN_HEADER_TOKEN_RE =
+  /\b(sku|code|name|title|item|product|service|price|mrp|rate|cost|amount|currency|curr|unit|uom|qty|quantity|stock|available|balance|warehouse|godown|location|region|city|manager|area|hsn|sac|moq|lead\s*time|warranty|capacity|specs?|specifications?|description|category|brand|family|variant|size|grade|finish|colour|color|basis|duration|sla|discount|valid|terms|notes?|remarks?)\b/i;
+
+const IDENTIFIER_CODE_RE = /^(?:[A-Za-z]{1,6}[-_/]?\d[\w-]*|\d+[-_/][A-Za-z0-9-]+)$/;
+
 /* ----------------------------------------------------------------------------
  * CSV
  * ------------------------------------------------------------------------- */
@@ -832,11 +837,62 @@ function isRepeatOf(row: StagedRow, columns: readonly RegionColumn[]): boolean {
   return filled.length >= 2 && same >= Math.ceil(filled.length * 0.8);
 }
 
-/** A row after a blank gap continues the table above unless it reads as a new header. */
-function continuesTable(row: StagedRow, width: number): boolean {
+/**
+ * A row after a blank gap continues the table above UNLESS it genuinely looks
+ * like a brand-new header block. A text-only data row (e.g. an SKU code plus
+ * stainless steel specs) continues the table rather than becoming a header.
+ */
+function continuesTable(
+  row: StagedRow,
+  columns: readonly RegionColumn[],
+  existingRows: readonly StagedRow[],
+): boolean {
+  const width = columns.length;
   const filled = nonBlank(row);
   if (filled.length < 2 || filled.some((cell) => cell.c > width)) return false;
-  return !isHeaderLike(row) || filled.some((cell) => cell.t === 'number' || cell.t === 'date' || looksNumeric(cell.display));
+  if (filled.some((cell) => cell.t === 'number' || cell.t === 'date' || looksNumeric(cell.display))) {
+    return true;
+  }
+  if (!isHeaderLike(row)) return true;
+  // Identifier / SKU-shaped cell (e.g. B-1, DLP-99, AV-FCT-310) proves this is a data row.
+  if (filled.some((cell) => IDENTIFIER_CODE_RE.test(cell.display.trim()))) return true;
+  const existingColHasNums = new Set(
+    existingRows
+      .flatMap((r) => r.cells)
+      .filter((c) => c.t === 'number' || looksNumeric(c.display))
+      .map((c) => c.c),
+  );
+  // Different schema cue: multiple cells are known header words when no numeric-column conflict exists.
+  const headerWordHits = filled.filter((cell) => KNOWN_HEADER_TOKEN_RE.test(cell.display.trim())).length;
+  if (headerWordHits >= 2 && filled.length >= Math.max(2, width - 1)) {
+    return false;
+  }
+  // Same width and existing table also had string-dominant columns -> treat as continuation unless clearly header words.
+  if (existingColHasNums.size === 0 && headerWordHits === 0 && filled.length <= width) {
+    return true;
+  }
+  return headerWordHits === 0;
+}
+
+function detectHorizontalMatrixType(columns: readonly RegionColumn[]): 'horizontal_tier_matrix' | 'variant_matrix' | null {
+  const labels = columns.map((c) => c.display.trim());
+  const tierHits = labels.filter((l) => /\b(\d+\s*[-–to]+\s*\d+|\d+\s*\+|moq\s*\d+|qty\s*\d+|tier\s*\d+)\b/i.test(l)).length;
+  if (tierHits >= 2) return 'horizontal_tier_matrix';
+  const variantHits = labels.filter((l) => /^(size\s*)?(xs|s|m|l|xl|xxl|\d+\s*(?:mm|cm|inch|w|kw|v|l))$/i.test(l)).length;
+  if (variantHits >= 3) return 'variant_matrix';
+  return null;
+}
+
+function inferGroupBandRow(rows: readonly StagedRow[], headerIndex: number): StagedRow | null {
+  if (headerIndex <= 0) return null;
+  const candidate = rows[headerIndex - 1];
+  const filled = nonBlank(candidate);
+  const headerFilled = nonBlank(rows[headerIndex]);
+  if (filled.length === 0 || headerFilled.length < 2) return null;
+  if (filled.length < headerFilled.length && filled.every((c) => c.t === 'string' && !looksNumeric(c.display) && c.display.length <= 50)) {
+    return candidate;
+  }
+  return null;
 }
 
 /** Splits trailing footer rows and repeated headers away from the data rows. */
@@ -907,7 +963,7 @@ export function detectRegions(sheet: SheetMatrix, sheetIndex: number): Inventory
       while (block.length > 1 && nonBlank(block[0]).length === 1) labels.push(block.shift()!);
       const first = block[0];
       const sameHeader = first && isRepeatOf(first, lastTable.columns);
-      if (first && (sameHeader || continuesTable(first, lastTable.columns.length))) {
+      if (first && (sameHeader || continuesTable(first, lastTable.columns, lastTable.region.rows))) {
         if (labels.length) {
           regions.push(next('title', { rows: labels, ...bounds(labels), outcome: 'excluded', reason: 'Section label inside the table (kept as context, not rows)' }));
         }
@@ -937,11 +993,14 @@ export function detectRegions(sheet: SheetMatrix, sheetIndex: number): Inventory
     }
     const headerIndex = block.findIndex(isHeaderLike);
     const preamble = headerIndex > 0 ? block.slice(0, headerIndex) : headerIndex < 0 ? [] : [];
-    // Merged band directly above the header row gives each column a parent heading.
+    // Merged or group band directly above the header row gives each column a parent heading.
     let band: StagedRow | null = null;
     if (headerIndex > 0) {
       const candidate = block[headerIndex - 1];
-      if (sheet.merges.some((m) => m.row === candidate.sourceRow && m.toCol > m.fromCol)) {
+      if (
+        sheet.merges.some((m) => m.row === candidate.sourceRow && m.toCol > m.fromCol) ||
+        inferGroupBandRow(block, headerIndex) === candidate
+      ) {
         band = candidate;
         preamble.pop();
       }
@@ -957,10 +1016,36 @@ export function detectRegions(sheet: SheetMatrix, sheetIndex: number): Inventory
       );
     }
     if (headerIndex < 0) {
-      // No header: a lone note line, or a table that needs headers assigned.
       const wide = block.some((row) => nonBlank(row).length >= 2);
-      if (!wide) {
-        regions.push(next('notes', { rows: block, ...bounds(block), outcome: 'excluded', reason: 'Free text outside a table' }));
+      const isSingleColumnCatalog = !wide && block.length >= 2;
+      if (!wide && !isSingleColumnCatalog) {
+        regions.push(next('notes', { rows: block, ...bounds(block), outcome: 'excluded', reason: 'Single-line note outside a table' }));
+        continue;
+      }
+      if (isSingleColumnCatalog) {
+        const firstCell = nonBlank(block[0])[0]?.display.trim() ?? '';
+        const hasHeader = KNOWN_HEADER_TOKEN_RE.test(firstCell) && block.length >= 2;
+        const dataRows = hasHeader ? block.slice(1) : block;
+        const colLabel = hasHeader ? firstCell : 'Column A';
+        const columns: RegionColumn[] = [
+          { ordinal: 1, letter: 'A', headerPath: [colLabel], display: colLabel },
+        ];
+        for (const row of dataRows) {
+          for (const cell of row.cells) cell.h = [colLabel];
+        }
+        const singleColRegion = next('table', {
+          rows: dataRows,
+          headerRows: hasHeader ? [block[0].sourceRow] : [],
+          columns,
+          ...bounds(dataRows),
+          outcome: 'awaiting_review',
+          reason: hasHeader
+            ? null
+            : 'Single-column catalogue without headers: confirm what this column represents',
+          meta: { singleColumn: true, headerless: !hasHeader },
+        });
+        regions.push(singleColRegion);
+        lastTable = { region: singleColRegion, columns };
         continue;
       }
       const width = Math.max(...block.map((row) => row.cells.length));
@@ -976,6 +1061,7 @@ export function detectRegions(sheet: SheetMatrix, sheetIndex: number): Inventory
         ...bounds(block),
         outcome: 'awaiting_review',
         reason: 'No header row found: name each column before publishing',
+        meta: { headerless: true },
       });
       regions.push(headerless);
       lastTable = { region: headerless, columns };
@@ -984,6 +1070,8 @@ export function detectRegions(sheet: SheetMatrix, sheetIndex: number): Inventory
 
     const header = block[headerIndex];
     const width = Math.max(header.cells.length, ...block.slice(headerIndex + 1).map((row) => row.cells.length));
+    // Propagate non-empty group headers across blank cells under them (group band carry-forward).
+    let activeBandLabel = '';
     const columns: RegionColumn[] = [];
     for (let c = 1; c <= width; c += 1) {
       const headerCell = header.cells.find((cell) => cell.c === c);
@@ -992,7 +1080,10 @@ export function detectRegions(sheet: SheetMatrix, sheetIndex: number): Inventory
         text = header.cells.find((cell) => cell.a === headerCell.mergedFrom)?.display.trim() ?? '';
       }
       const bandMerge = band ? sheet.merges.find((m) => m.row === band!.sourceRow && c >= m.fromCol && c <= m.toCol) : undefined;
-      const bandText = bandMerge?.text.trim() || band?.cells.find((cell) => cell.c === c)?.display.trim() || '';
+      const directBand = band?.cells.find((cell) => cell.c === c)?.display.trim() || '';
+      if (bandMerge?.text.trim()) activeBandLabel = bandMerge.text.trim();
+      else if (directBand) activeBandLabel = directBand;
+      const bandText = bandMerge?.text.trim() || directBand || (band && !sheet.merges.some((m) => m.row === band!.sourceRow) ? activeBandLabel : '');
       const label = text || `(blank header ${columnLetter(c)})`;
       columns.push({
         ordinal: c,
@@ -1009,6 +1100,7 @@ export function detectRegions(sheet: SheetMatrix, sheetIndex: number): Inventory
     if (band) {
       regions.push(next('header_band', { rows: [band], ...bounds([band]), outcome: 'processed', reason: 'Group headings applied to the columns below' }));
     }
+    const matrixType = detectHorizontalMatrixType(columns);
     const tableRegion = next('table', {
         rows: data,
         columns,
@@ -1020,6 +1112,10 @@ export function detectRegions(sheet: SheetMatrix, sheetIndex: number): Inventory
           hiddenColumns: columns.filter((col) => sheet.hiddenColumns.has(col.ordinal)).map((col) => col.letter),
           hiddenRows: data.filter((row) => row.hidden).map((row) => row.sourceRow),
           formulaCells: data.flatMap((row) => row.cells.filter((cell) => cell.formula).map((cell) => cell.a)).slice(0, 50),
+          missingFormulaCells: data
+            .flatMap((row) => row.cells.filter((cell) => cell.formula && cell.display.trim() === '').map((cell) => cell.a))
+            .slice(0, 50),
+          ...(matrixType ? { matrixType } : {}),
         },
       });
     regions.push(tableRegion);

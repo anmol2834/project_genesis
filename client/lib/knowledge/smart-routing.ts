@@ -35,7 +35,7 @@ export const SMART_UPLOAD_ACCEPT = Array.from(
 
 const SERVICE_CATALOG_RE = /(rate[\s_-]?card|service|scope|amc|retainer|visit|maintenance|installation|labou?r|man[\s_-]?hour)/;
 const PRODUCT_CATALOG_RE = /(price[\s_-]?list|catalog|catalogue|sku|inventory|stock|item|product|bom|spec)/;
-const TABULAR = new Set([".csv", ".xlsx", ".xls"]);
+const TABULAR = new Set([".csv", ".xlsx"]);
 
 export interface FileRoute {
   /** null when the user has to pick a category before the file can be added. */

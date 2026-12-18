@@ -8,7 +8,23 @@ import type { BusinessType } from '../../../infrastructure/database/schema/core.
 import type { KnowledgeCategorySlug } from './categories.js';
 import { devanagariToLatin } from './transliterate.js';
 
-export const FIELD_SCHEMA_VERSION = 4;
+export const FIELD_SCHEMA_VERSION = 5;
+export const SEMANTIC_DICTIONARY_VERSION = 5;
+
+export type FieldPolicyGroup =
+  | 'identity'
+  | 'commercial'
+  | 'spec'
+  | 'descriptive'
+  | 'sensitive'
+  | 'custom';
+
+export type InventoryClassification =
+  | 'finished_goods'
+  | 'spare_parts'
+  | 'raw_material'
+  | 'consumable'
+  | 'service_contract';
 
 export type FieldType =
   | 'identifier' // exact string, leading zeros kept, never numeric
@@ -61,59 +77,59 @@ export const TAX_RATE_HEADERS = ['gst', 'gst %', 'gst pct', 'gst rate', 'tax', '
 export const TAX_RATE_IGNORE_REASON = 'Tax rates are managed in Tax & GST, not uploaded as knowledge';
 
 const PRODUCT_FIELDS: readonly TargetField[] = [
-  f('product.sku', 'SKU / Item code', 'Identity', 'identifier', ['sku', 'sku code', 'item code', 'item_code', 'part no', 'part number', 'part_no', 'code', 'product code', 'product_code', 'model', 'model no', 'model number', 'model code', 'item no', 'article code', 'material code', 'catalog no', 'catalogue no', 'kod']),
-  f('product.name', 'Product name', 'Identity', 'text', ['product name', 'product_name', 'item name', 'item_name', 'name', 'product', 'item', 'title', 'description of goods', 'naam', 'saman', 'saman ka naam', 'maal ka naam', 'vastu', 'utpad', 'product ka naam']),
+  f('product.sku', 'SKU / Item code', 'Identity', 'identifier', ['sku', 'sku code', 'item code', 'item id', 'item_code', 'part no', 'part number', 'part_no', 'code', 'product code', 'product_code', 'model', 'model no', 'model number', 'model code', 'item no', 'article code', 'material code', 'product ref', 'catalog no', 'catalogue no', 'kod'], { ambiguous: ['model'] }),
+  f('product.name', 'Product name', 'Identity', 'text', ['product name', 'product_name', 'item name', 'item_name', 'name', 'product', 'item', 'title', 'particulars', 'description of goods', 'naam', 'saman', 'saman ka naam', 'maal ka naam', 'vastu', 'utpad', 'product ka naam']),
   f('product.family', 'Product family / series', 'Identity', 'text', ['family', 'series', 'product family', 'product line', 'range']),
   f('product.variant', 'Variant / Size / Grade', 'Identity', 'text', ['variant', 'size', 'grade', 'colour', 'color', 'material', 'variant name', 'rang', 'naap', 'saiz', 'shade', 'finish']),
   f('product.category', 'Product category', 'Identity', 'text', ['category', 'product category', 'product type', 'product_type', 'item type', 'sub category', 'subcategory', 'segment', 'department', 'group', 'shreni', 'varg']),
   f('product.aliases', 'Aliases / other names', 'Identity', 'list', ['aliases', 'alias', 'also known as', 'aka', 'other names', 'keywords']),
   f('product.unit', 'Unit of measure', 'Pricing', 'text', ['unit', 'uom', 'unit of measure', 'ikai', 'unit type']),
   f('product.pack_size', 'Pack size', 'Pricing', 'quantity', ['pack', 'pack size', 'pack_size', 'pack qty', 'carton qty']),
-  f('price.dealer_net', 'Net / dealer price (quote base)', 'Pricing', 'money', ['unit price', 'unit_price', 'unit_price_inr', 'net price', 'net_price', 'dealer price', 'dealer_price', 'dealer net', 'price', 'rate', 'selling price', 'sale price', 'daam', 'dam', 'keemat', 'kimat', 'mulya'], { ambiguous: ['price', 'rate', 'daam', 'dam', 'keemat', 'kimat', 'mulya'], critical: true }),
-  f('price.list_mrp', 'List price / MRP', 'Pricing', 'money', ['mrp', 'mrp inr', 'mrp rs', 'maximum retail price', 'list price', 'list_price', 'list rate', 'retail price', 'msrp'], { critical: true }),
+  f('price.dealer_net', 'Net / dealer price (quote base)', 'Pricing', 'money', ['unit price', 'unit_price', 'unit_price_inr', 'net price', 'net_price', 'dealer price', 'dealer_price', 'dealer net', 'wholesale rate', 'wholesale price', 'distributor price', 'distributor rate', 'price', 'rate', 'selling price', 'sale price', 'daam', 'dam', 'keemat', 'kimat', 'mulya', 'bhav'], { ambiguous: ['price', 'rate', 'amount', 'value', 'cost', 'daam', 'dam', 'keemat', 'kimat', 'mulya', 'bhav'], critical: true }),
+  f('price.list_mrp', 'List price / MRP', 'Pricing', 'money', ['mrp', 'mrp inr', 'mrp rs', 'maximum retail price', 'list price', 'list_price', 'list rate', 'retail price', 'msrp', 'catalogue price', 'catalog price'], { critical: true }),
   CURRENCY,
   f('price.tier_discount_pct', 'Tier / volume discount %', 'Pricing', 'percent', ['tier discount', 'tier_discount_pct', 'discount %', 'discount_pct', 'volume discount'], { critical: true }),
   f('price.valid_until', 'Price valid until', 'Pricing', 'date', ['valid until', 'valid_until', 'price validity', 'valid till']),
-  f('order.moq', 'Minimum order qty (MOQ)', 'Ordering', 'quantity', ['moq', 'min order', 'minimum order', 'min qty', 'min_order_qty']),
-  f('order.lead_time_days', 'Lead time (days)', 'Ordering', 'integer', ['lead time', 'lead_time', 'lead_time_days', 'delivery days', 'dispatch days', 'lead days', 'delivery time']),
-  f('stock.available', 'Sellable / available stock', 'Inventory', 'quantity', ['available', 'available qty', 'qty available', 'sellable', 'free stock'], { critical: true }),
-  f('stock.on_hand', 'On-hand (physical) stock', 'Inventory', 'quantity', ['on hand', 'on_hand', 'onhand', 'closing stock', 'closing qty', 'physical stock', 'stock', 'stock_qty', 'in stock', 'inventory', 'maal stock', 'stock maal', 'bacha maal', 'qty in hand', 'quantity in hand', 'balance qty'], { ambiguous: ['stock', 'stock_qty', 'closing qty', 'closing stock', 'inventory'], critical: true }),
+  f('order.moq', 'Minimum order qty (MOQ)', 'Ordering', 'quantity', ['moq', 'min order', 'minimum order', 'minimum order quantity', 'minimum order qty', 'min qty', 'min_order_qty']),
+  f('order.lead_time_days', 'Lead time (days)', 'Ordering', 'integer', ['lead time', 'lead_time', 'lead_time_days', 'lead time days', 'delivery days', 'dispatch days', 'lead days', 'delivery time']),
+  f('stock.available', 'Sellable / available stock', 'Inventory', 'quantity', ['available', 'available qty', 'available quantity', 'qty available', 'sellable', 'free stock', 'sellable stock'], { ambiguous: ['available'], critical: true }),
+  f('stock.on_hand', 'On-hand (physical) stock', 'Inventory', 'quantity', ['on hand', 'on_hand', 'onhand', 'closing stock', 'closing qty', 'closing balance', 'physical stock', 'stock', 'stock_qty', 'in stock', 'inventory', 'godown stock', 'maal stock', 'stock maal', 'bacha maal', 'qty in hand', 'quantity in hand', 'balance qty'], { ambiguous: ['stock', 'stock_qty', 'closing qty', 'closing stock', 'closing balance', 'inventory'], critical: true }),
   f('stock.reserved', 'Reserved stock', 'Inventory', 'quantity', ['reserved', 'reserved qty', 'allocated', 'committed'], { critical: true }),
-  f('stock.location', 'Stock location / warehouse', 'Inventory', 'text', ['warehouse', 'location', 'godown', 'store']),
+  f('stock.location', 'Stock location / warehouse', 'Inventory', 'text', ['warehouse', 'location', 'godown', 'store', 'depot']),
   f('tax.hsn', 'HSN code (classification id)', 'Tax', 'identifier', ['hsn', 'hsn code', 'hsn_code', 'hsn/sac', 'hsn sac']),
   f('details.specs', 'Specifications / notes', 'Details', 'longtext', ['specs', 'specifications', 'description', 'details', 'notes', 'remarks', 'features', 'vivran', 'vivaran', 'jankari', 'specification']),
   f('details.conditions', 'Operating conditions', 'Details', 'longtext', ['conditions', 'operating conditions', 'test conditions', 'load condition']),
 ];
 
 const SERVICE_FIELDS: readonly TargetField[] = [
-  f('service.code', 'Service code', 'Identity', 'identifier', ['service code', 'service_code', 'code', 'service id', 'service_id', 'id']),
-  f('service.name', 'Service name', 'Identity', 'text', ['service name', 'service_name', 'service', 'name', 'title', 'offering']),
+  f('service.code', 'Service code', 'Identity', 'identifier', ['service code', 'service_code', 'code', 'service id', 'service_id', 'service ref', 'job code', 'id']),
+  f('service.name', 'Service name', 'Identity', 'text', ['service name', 'service_name', 'service', 'name', 'title', 'offering', 'particulars', 'service description', 'seva', 'seva naam']),
   f('service.aliases', 'Aliases / other names', 'Identity', 'list', ['aliases', 'alias', 'also known as', 'keywords']),
   f('service.scope', "Scope / what's included", 'Identity', 'longtext', ['scope', 'scope of work', 'inclusions', 'included', 'deliverables', 'description']),
   f('service.exclusions', 'Exclusions', 'Identity', 'longtext', ['exclusions', 'excluded', 'not included']),
   f('service.billing_basis', 'Billing basis (hourly, per visit, project)', 'Pricing', 'basis', ['billing basis', 'billing_basis', 'billing', 'pricing model', 'charge type', 'basis', 'per'], { critical: true }),
-  f('service.rate', 'Rate / fee', 'Pricing', 'money', ['rate', 'fee', 'price', 'charge', 'amount', 'hourly rate', 'day rate', 'visit rate', 'cost', 'daam', 'keemat', 'kimat', 'shulk'], { ambiguous: ['rate', 'price', 'amount', 'cost', 'charge', 'daam', 'keemat', 'kimat', 'shulk'], critical: true }),
+  f('service.rate', 'Rate / fee', 'Pricing', 'money', ['rate', 'fee', 'price', 'charge', 'amount', 'service charge', 'visit fee', 'hourly rate', 'day rate', 'visit rate', 'amc charge', 'consultation fee', 'cost', 'daam', 'keemat', 'kimat', 'shulk', 'seva shulk'], { ambiguous: ['rate', 'price', 'amount', 'cost', 'charge', 'fee', 'value', 'daam', 'keemat', 'kimat', 'shulk'], critical: true }),
   CURRENCY,
   f('service.duration', 'Duration', 'Delivery', 'duration', ['duration', 'hours', 'effort', 'time', 'duration_minutes', 'duration hours'], { critical: true }),
   f('service.area', 'Service area / locations', 'Delivery', 'list', ['service area', 'service_area', 'area', 'location', 'locations', 'region', 'regions', 'city', 'cities']),
   f('service.sla_hours', 'Response SLA (hours)', 'Delivery', 'integer', ['sla', 'response time', 'response_sla_hours', 'sla hours', 'turnaround', 'tat']),
-  f('service.capacity', 'Capacity (slots / day)', 'Delivery', 'quantity', ['capacity', 'slots', 'slots per day', 'daily capacity'], { critical: true }),
+  f('service.capacity', 'Capacity (slots / day)', 'Delivery', 'quantity', ['capacity', 'slots', 'slots per day', 'daily capacity'], { ambiguous: ['capacity'], critical: true }),
   f('service.skill', 'Required skill / team', 'Delivery', 'text', ['skill', 'required skill', 'team', 'technician', 'resource']),
   f('tax.sac', 'SAC code (classification id)', 'Tax', 'identifier', ['sac', 'sac code', 'sac_code']),
   f('details.notes', 'Notes / terms', 'Details', 'longtext', ['notes', 'remarks', 'terms', 'conditions']),
 ];
 
-export const ITEM_TYPE_FIELD = f('catalog.item_type', 'Item type (product or service)', 'Identity', 'item_type', ['type', 'item type', 'item_type', 'kind', 'product/service']);
+export const ITEM_TYPE_FIELD = f('catalog.item_type', 'Item type (product or service)', 'Identity', 'item_type', ['type', 'item type', 'item_type', 'kind', 'product/service'], { ambiguous: ['type', 'kind'] });
 
 const HYBRID_FIELDS: readonly TargetField[] = [
   ITEM_TYPE_FIELD,
-  f('catalog.code', 'SKU or service code', 'Identity', 'identifier', ['code', 'sku', 'service code', 'item code', 'id']),
-  f('catalog.name', 'Product or service name', 'Identity', 'text', ['name', 'product name', 'service name', 'item', 'title']),
-  f('catalog.description', 'Description / scope', 'Identity', 'longtext', ['description', 'scope', 'specs', 'details']),
+  f('catalog.code', 'SKU or service code', 'Identity', 'identifier', ['code', 'sku', 'service code', 'item code', 'item id', 'material code', 'article number', 'part number', 'product ref', 'maal code', 'वस्तु कोड', 'id']),
+  f('catalog.name', 'Product or service name', 'Identity', 'text', ['name', 'product name', 'service name', 'item name', 'particulars', 'description of goods', 'naam', 'vastu', 'वस्तु का नाम', 'item', 'title']),
+  f('catalog.description', 'Description / scope', 'Identity', 'longtext', ['description', 'scope', 'specs', 'specifications', 'details', 'विवरण']),
   f('catalog.unit_or_basis', 'Unit or billing basis', 'Pricing', 'text', ['unit', 'uom', 'billing basis', 'unit_or_billing_basis', 'basis'], { critical: true }),
-  f('catalog.price_or_rate', 'Price or rate', 'Pricing', 'money', ['price', 'rate', 'price_or_rate', 'unit price', 'fee', 'amount'], { critical: true }),
+  f('catalog.price_or_rate', 'Price or rate', 'Pricing', 'money', ['price', 'rate', 'price_or_rate', 'unit price', 'selling price', 'sale price', 'mrp', 'list price', 'dealer net', 'wholesale rate', 'distributor price', 'service charge', 'visit fee', 'hourly rate', 'bechne ka rate', 'बिक्री मूल्य', 'fee', 'amount', 'cost', 'value'], { ambiguous: ['price', 'rate', 'fee', 'amount', 'cost', 'value'], critical: true }),
   CURRENCY,
-  f('catalog.stock_or_area', 'Stock or service area', 'Delivery', 'text', ['stock', 'stock_or_service_area', 'service area', 'area', 'qty']),
+  f('catalog.stock_or_area', 'Stock or service area', 'Delivery', 'text', ['stock', 'stock_or_service_area', 'service area', 'area', 'qty', 'available', 'available quantity', 'sellable stock', 'closing balance', 'godown', 'godown qty', 'उपलब्ध स्टॉक', 'balance', 'quantity'], { ambiguous: ['stock', 'qty', 'available', 'balance', 'quantity'] }),
   f('tax.hsn_sac', 'HSN / SAC code (classification id)', 'Tax', 'identifier', ['hsn', 'sac', 'hsn/sac', 'hsn_code', 'sac_code']),
   f('details.notes', 'Notes / terms', 'Details', 'longtext', ['notes', 'remarks', 'terms']),
 ];
@@ -178,12 +194,17 @@ export function fieldByKey(fields: readonly TargetField[], key: string | null | 
 export function requiredFieldGroups(
   categorySlug: KnowledgeCategorySlug,
   businessType: BusinessType | null,
+  inferredSheetKind: CatalogKind | 'mixed' | null = null,
 ): ReadonlyArray<readonly string[]> {
   switch (categorySlug) {
     case 'products-services':
-      if (businessType === 'product') return [['product.sku', 'product.name']];
-      if (businessType === 'service') return [['service.code', 'service.name']];
-      return [['catalog.code', 'catalog.name'], ['catalog.item_type']];
+      if (businessType === 'product' || inferredSheetKind === 'product') {
+        return [['product.sku', 'product.name', 'catalog.code', 'catalog.name']];
+      }
+      if (businessType === 'service' || inferredSheetKind === 'service') {
+        return [['service.code', 'service.name', 'catalog.code', 'catalog.name']];
+      }
+      return [['catalog.code', 'catalog.name', 'product.sku', 'product.name', 'service.code', 'service.name']];
     case 'coupons-offers':
       return [['offer.code', 'offer.title']];
     case 'faqs-playbooks':
@@ -191,6 +212,35 @@ export function requiredFieldGroups(
     default:
       return [['record.title', 'record.content']];
   }
+}
+
+export function fieldPolicyGroup(field: TargetField | undefined): FieldPolicyGroup {
+  if (!field) return 'custom';
+  if (field.group === 'Identity') return 'identity';
+  if (field.group === 'Pricing' || field.group === 'Inventory' || field.group === 'Ordering' || field.critical) {
+    return 'commercial';
+  }
+  if (field.group === 'Delivery') return 'spec';
+  if (field.group === 'Details' || field.group === 'FAQ') return 'descriptive';
+  return 'custom';
+}
+
+const SENSITIVE_HEADER_RE =
+  /\b(purchase\s*(?:cost|price|rate)|buying\s*(?:cost|price|rate)|landing\s*cost|cogs|cost\s*price|margin|profit|markup|internal\s*(?:note|cost|rate|floor|price)|vendor\s*cost|supplier\s*cost|floor\s*price|commission|salary|pan|aadhaar|aadhar|bank\s*account)\b/i;
+
+export function isSensitiveHeader(header: string): boolean {
+  return SENSITIVE_HEADER_RE.test(normalizeHeader(header));
+}
+
+export function inferInventoryClassification(value: string | undefined | null): InventoryClassification | null {
+  const v = normalizeHeader(value ?? '');
+  if (!v) return null;
+  if (/\b(finished\s*goods?|fg|finish\s*goods?)\b/.test(v)) return 'finished_goods';
+  if (/\b(spare\s*parts?|spares?|component|components|accessory|accessories)\b/.test(v)) return 'spare_parts';
+  if (/\b(raw\s*materials?|rm|ingot|sheet|coil)\b/.test(v)) return 'raw_material';
+  if (/\b(consumables?|packaging)\b/.test(v)) return 'consumable';
+  if (/\b(amc|annual\s*maintenance|retainer|service\s*contract)\b/.test(v)) return 'service_contract';
+  return null;
 }
 
 /**
@@ -208,8 +258,111 @@ export function normalizeHeader(value: string): string {
 }
 
 export function rowCatalogKind(value: string | undefined | null): CatalogKind | null {
-  const v = (value ?? '').trim().toLowerCase();
-  if (/^(product|goods|item|sku|part)s?$/.test(v)) return 'product';
-  if (/^(service|services|labou?r|amc|work)$/.test(v)) return 'service';
+  const v = normalizeHeader(value ?? '');
+  if (!v) return null;
+  if (/^(product|products|goods|item|items|sku|part|parts|equipment|hardware|unit|finished goods?|spare parts?|raw materials?|consumables?)$/.test(v)) {
+    return 'product';
+  }
+  if (/^(service|services|labour|labor|amc|work|installation|commissioning|maintenance|consulting|retainer|visit|repair)$/.test(v)) {
+    return 'service';
+  }
   return null;
+}
+
+export interface SheetCatalogKindInference {
+  kind: CatalogKind | 'mixed' | null;
+  confidence: number;
+  productScore: number;
+  serviceScore: number;
+  signals: string[];
+}
+
+/**
+ * Multi-signal offering-kind detector for product-only, service-only, and
+ * mixed sheets inside hybrid or unset workspaces (§4B). Never treats inventory
+ * classifications ("Finished Goods", "Spare Parts") as services.
+ */
+export function inferCatalogKindFromSignals(input: {
+  headers: readonly string[];
+  mappedTargets: readonly (string | null | undefined)[];
+  sampleCellValues?: readonly string[];
+  sheetName?: string | null;
+  fileName?: string | null;
+  businessType?: BusinessType | null;
+}): SheetCatalogKindInference {
+  if (input.businessType === 'product') {
+    return { kind: 'product', confidence: 1, productScore: 10, serviceScore: 0, signals: ['workspace:product'] };
+  }
+  if (input.businessType === 'service') {
+    return { kind: 'service', confidence: 1, productScore: 0, serviceScore: 10, signals: ['workspace:service'] };
+  }
+
+  let productScore = 0;
+  let serviceScore = 0;
+  const signals: string[] = [];
+
+  for (const target of input.mappedTargets) {
+    if (!target) continue;
+    if (target.startsWith('product.') || target.startsWith('stock.') || target.startsWith('order.') || target === 'tax.hsn') {
+      productScore += 3;
+      signals.push(`field:${target}`);
+    } else if (target.startsWith('service.') || target === 'tax.sac') {
+      serviceScore += 3;
+      signals.push(`field:${target}`);
+    }
+  }
+
+  for (const rawHeader of input.headers) {
+    const h = normalizeHeader(rawHeader);
+    if (!h) continue;
+    if (/\b(sku|hsn|moq|mrp|warehouse|godown|brand|pack\s*size|stock|finished\s*goods?|spare\s*parts?|raw\s*material|lead\s*time|weight|dimensions?|vastu|maal|saman|bikri|stok|stak|bechne|upalabdha|uplabdh)\b/.test(h)) {
+      productScore += 2;
+      signals.push(`header_product:${h}`);
+    }
+    if (/\b(service\s*code|service\s*name|service\s*charge|billing\s*basis|service\s*area|hourly|per\s*visit|retainer|sla|turnaround|technician|sac\b|scope\s*of\s*work|amc|seva|marammat)\b/.test(h)) {
+      serviceScore += 2;
+      signals.push(`header_service:${h}`);
+    }
+  }
+
+  let explicitProductRows = 0;
+  let explicitServiceRows = 0;
+  for (const cell of input.sampleCellValues ?? []) {
+    const kind = rowCatalogKind(cell);
+    if (kind === 'product') explicitProductRows += 1;
+    else if (kind === 'service') explicitServiceRows += 1;
+    else if (/\b(hourly|per\s*visit|per\s*day|retainer|fixed[\s_-]?project|annual\s*maintenance)\b/i.test(cell)) {
+      explicitServiceRows += 1;
+    }
+  }
+  if (explicitProductRows > 0) {
+    productScore += Math.min(6, explicitProductRows * 2);
+    signals.push(`rows_product:${explicitProductRows}`);
+  }
+  if (explicitServiceRows > 0) {
+    serviceScore += Math.min(6, explicitServiceRows * 2);
+    signals.push(`rows_service:${explicitServiceRows}`);
+  }
+
+  const contextText = normalizeHeader(`${input.sheetName ?? ''} ${input.fileName ?? ''}`);
+  if (/\b(product|catalog|catalogue|sku|inventory|price\s*list|goods|hardware)\b/.test(contextText)) {
+    productScore += 1;
+  }
+  if (/\b(service|services|rate\s*card|amc|maintenance|scope|consulting)\b/.test(contextText)) {
+    serviceScore += 1;
+  }
+
+  if (explicitProductRows > 0 && explicitServiceRows > 0) {
+    return { kind: 'mixed', confidence: 0.9, productScore, serviceScore, signals };
+  }
+  if (productScore >= 2 && serviceScore >= 2 && Math.abs(productScore - serviceScore) <= 1) {
+    return { kind: 'mixed', confidence: 0.75, productScore, serviceScore, signals };
+  }
+  if (productScore >= 2 && productScore > serviceScore * 1.5) {
+    return { kind: 'product', confidence: Math.min(0.98, 0.65 + (productScore - serviceScore) * 0.05), productScore, serviceScore, signals };
+  }
+  if (serviceScore >= 2 && serviceScore > productScore * 1.5) {
+    return { kind: 'service', confidence: Math.min(0.98, 0.65 + (serviceScore - productScore) * 0.05), productScore, serviceScore, signals };
+  }
+  return { kind: null, confidence: 0, productScore, serviceScore, signals };
 }

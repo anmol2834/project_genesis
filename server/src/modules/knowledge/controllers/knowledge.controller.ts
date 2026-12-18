@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { RequireWorkspace } from '../../../common/decorators/auth-policy.decorator.js';
 import { CurrentUser, CurrentWorkspace } from '../../../common/decorators/current.decorator.js';
 import { apiError } from '../../../common/utils/api-error.js';
+import { parseUploadChunkHeaders } from '../../../infrastructure/storage/chunked-upload.js';
 import type { AuthContext } from '../../identity/auth.types.js';
 import type { WorkspaceAccess } from '../../workspaces/workspace.types.js';
 import { KNOWLEDGE_CATEGORIES, VISIBILITIES } from '../domain/categories.js';
@@ -14,6 +15,7 @@ import { KnowledgeIndexService } from '../services/knowledge-index.service.js';
 import { KnowledgeJobsService } from '../services/knowledge-jobs.service.js';
 import { KnowledgePublicationService } from '../services/knowledge-publication.service.js';
 import { KnowledgeReadService } from '../services/knowledge-read.service.js';
+import { KnowledgeRemediationService } from '../services/knowledge-remediation.service.js';
 import { KnowledgeRetrievalService } from '../services/knowledge-retrieval.service.js';
 import { KnowledgeStagingService } from '../services/knowledge-staging.service.js';
 import { KnowledgeUploadService } from '../services/knowledge-upload.service.js';
@@ -132,6 +134,7 @@ export class KnowledgeController {
     @Inject(KnowledgeReadService) private readonly read: KnowledgeReadService,
     @Inject(KnowledgeIndexService) private readonly index: KnowledgeIndexService,
     @Inject(KnowledgeCapabilityService) private readonly capabilities: KnowledgeCapabilityService,
+    @Inject(KnowledgeRemediationService) private readonly remediation: KnowledgeRemediationService,
     @Inject(KnowledgeRetrievalService) private readonly retrieval: KnowledgeRetrievalService,
     @Inject(KnowledgeJobsService) private readonly jobs: KnowledgeJobsService,
     @Inject(DatabaseService) private readonly database: DatabaseService,
@@ -196,12 +199,19 @@ export class KnowledgeController {
     return this.uploads.grant(access.workspaceId, user.userId, body, requestIdOf(req));
   }
 
-  /** Raw bytes (application/octet-stream), limited by the upload grant. */
+  /** Raw bytes (application/octet-stream), limited by the upload grant (single-shot or chunked). */
   @RequireWorkspace('knowledge.import')
-  @Throttle({ default: { limit: 60, ttl: 60_000 } })
+  @Throttle({ default: { limit: 120, ttl: 60_000 } })
   @Put('uploads/:uploadId/content')
-  receive(@CurrentUser() user: AuthContext, @CurrentWorkspace() access: WorkspaceAccess, @Param('uploadId', { schema: uuid }) uploadId: string, @Body() body: unknown) {
-    return this.uploads.receive(access.workspaceId, user.userId, uploadId, body);
+  receive(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('uploadId', { schema: uuid }) uploadId: string,
+    @Body() body: unknown,
+    @Req() req: FastifyRequest,
+  ) {
+    const chunkMeta = parseUploadChunkHeaders(req.headers);
+    return this.uploads.receive(access.workspaceId, user.userId, uploadId, body, chunkMeta);
   }
 
   @RequireWorkspace('knowledge.import')
@@ -259,6 +269,32 @@ export class KnowledgeController {
     @Body({ schema: z.object({ expectedRevision: revision, categorySlug: category }) }) body: { expectedRevision: number; categorySlug: z.infer<typeof category> },
   ) {
     return this.staging.setRegionCategory(access.workspaceId, user.userId, importId, sheetId, body.expectedRevision, body.categorySlug);
+  }
+
+  @RequireWorkspace('knowledge.import')
+  @Patch('imports/:importId/sheets/:sheetId/catalog-kind')
+  sheetCatalogKind(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('importId', { schema: uuid }) importId: string,
+    @Param('sheetId', { schema: uuid }) sheetId: string,
+    @Body({ schema: z.object({ expectedRevision: revision, catalogKind: z.enum(['product', 'service', 'mixed']) }) })
+    body: { expectedRevision: number; catalogKind: 'product' | 'service' | 'mixed' },
+  ) {
+    return this.staging.setSheetCatalogKind(access.workspaceId, user.userId, importId, sheetId, body.expectedRevision, body.catalogKind);
+  }
+
+  @RequireWorkspace('knowledge.import')
+  @Patch('imports/:importId/regions/:regionId')
+  regionOutcome(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('importId', { schema: uuid }) importId: string,
+    @Param('regionId', { schema: uuid }) regionId: string,
+    @Body({ schema: z.object({ expectedRevision: revision, outcome: z.enum(['awaiting_review', 'excluded']), reason: z.string().trim().max(300).optional() }) })
+    body: { expectedRevision: number; outcome: 'awaiting_review' | 'excluded'; reason?: string },
+  ) {
+    return this.staging.setRegionOutcome(access.workspaceId, user.userId, importId, regionId, body.expectedRevision, body.outcome, body.reason);
   }
 
   @RequireWorkspace('knowledge.import')
@@ -348,6 +384,55 @@ export class KnowledgeController {
   async replay(@CurrentUser() user: AuthContext, @CurrentWorkspace() access: WorkspaceAccess, @Param('jobId', { schema: uuid }) jobId: string) {
     const ok = await this.database.withTenant(access.workspaceId, (tx) => this.jobs.replay(tx, access.workspaceId, jobId), { userId: user.userId });
     return { replayed: ok };
+  }
+
+  /** Read-only quality & index integrity audit for existing sources (§22). */
+  @RequireWorkspace('knowledge.publish')
+  @Get('admin/audit')
+  auditSources(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Query({ schema: z.object({ sourceId: uuid.optional() }) }) query: { sourceId?: string },
+  ) {
+    return this.remediation.auditWorkspace(access.workspaceId, user.userId, query);
+  }
+
+  /** Read-only dry-run remapping inspection for an existing source (§22). */
+  @RequireWorkspace('knowledge.publish')
+  @Get('admin/sources/:sourceId/dry-run')
+  dryRunSource(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('sourceId', { schema: uuid }) sourceId: string,
+  ) {
+    return this.remediation.dryRunRemap(access.workspaceId, user.userId, sourceId);
+  }
+
+  /** Schedules a shadow index generation without interrupting the active serving generation (§22). */
+  @RequireWorkspace('knowledge.publish')
+  @Post('admin/sources/:sourceId/shadow-reindex')
+  @HttpCode(200)
+  shadowReindexSource(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('sourceId', { schema: uuid }) sourceId: string,
+    @Req() req: FastifyRequest,
+  ) {
+    return this.remediation.shadowReindexSource(access.workspaceId, user.userId, sourceId, requestIdOf(req));
+  }
+
+  /** Rolls back a source's active generation to the last verified retained generation (§22). */
+  @RequireWorkspace('knowledge.publish')
+  @Post('admin/sources/:sourceId/rollback')
+  @HttpCode(200)
+  rollbackSourceGeneration(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('sourceId', { schema: uuid }) sourceId: string,
+    @Body({ schema: z.object({ targetGeneration: z.number().int().min(1).optional() }).default({}) }) body: { targetGeneration?: number },
+    @Req() req: FastifyRequest,
+  ) {
+    return this.remediation.rollbackGeneration(access.workspaceId, user.userId, sourceId, body.targetGeneration, requestIdOf(req));
   }
 
   /* --------------------------------- retrieval readiness (verification) -- */

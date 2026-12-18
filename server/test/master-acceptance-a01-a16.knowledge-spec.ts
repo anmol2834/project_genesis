@@ -586,7 +586,7 @@ describe('ProxiPilot Master Acceptance Gates A01–A16 (Real PG + pgvector + For
         gaps: Array<{ kind: string; message: string }>;
       };
     };
-    expect(body.result.supportedClaims.some((c) => c.field === 'price' && c.typedValue.includes('4500'))).toBe(true);
+    expect(body.result.supportedClaims.some((c) => c.field === 'price' && c.typedValue.replace(/,/g, '').includes('4500'))).toBe(true);
     expect(body.result.gaps.length).toBeGreaterThanOrEqual(1);
     expect(body.answerText).toMatch(/4,?500/);
   });
@@ -1206,7 +1206,15 @@ describe('ProxiPilot Master Acceptance Gates A01–A16 (Real PG + pgvector + For
     await admin.query(`UPDATE knowledge_entities SET status = 'archived' WHERE id = $1`, [tempEnt.entityId]);
     expect((await retrieval.priceOf(wsA, 'TEMP-REVOKE-1', 'buyer')).status).toBe('not_found');
 
-    // 3) Migration 0007 Rollback Rehearsal (DOWN -> verify clean drop -> UP -> verify forced RLS restored on all 13 tables!)
+    // 3) Migration 0007 (+ dependent 0008 columns) Rollback Rehearsal -> DOWN -> UP -> verify forced RLS!
+    const downSql0008 = readFileSync(
+      resolve(import.meta.dirname, '..', 'src', 'infrastructure', 'database', 'migrations', 'rollback', '0008_quotation_workflow_and_templates.down.sql'),
+      'utf8',
+    );
+    const upSql0008 = readFileSync(
+      resolve(import.meta.dirname, '..', 'src', 'infrastructure', 'database', 'migrations', '0008_quotation_workflow_and_templates.sql'),
+      'utf8',
+    );
     const downSql = readFileSync(
       resolve(import.meta.dirname, '..', 'src', 'infrastructure', 'database', 'migrations', 'rollback', '0007_sales_quote_workflow.down.sql'),
       'utf8',
@@ -1216,6 +1224,7 @@ describe('ProxiPilot Master Acceptance Gates A01–A16 (Real PG + pgvector + For
       'utf8',
     );
 
+    await admin.query(downSql0008);
     await admin.query(downSql);
     const afterDown = await rawSql<{ n: number }>(
       `SELECT count(*)::int AS n FROM pg_class WHERE relname = ANY($1::text[]) AND relkind = 'r'`,
@@ -1223,8 +1232,11 @@ describe('ProxiPilot Master Acceptance Gates A01–A16 (Real PG + pgvector + For
     );
     expect(afterDown[0].n).toBe(0);
 
-    // Re-apply 0007 UP cleanly
+    // Re-apply 0007 UP then 0008 UP cleanly
     for (const stmt of upSql.split('--> statement-breakpoint').map((s) => s.trim()).filter(Boolean)) {
+      await admin.query(stmt);
+    }
+    for (const stmt of upSql0008.split('--> statement-breakpoint').map((s) => s.trim()).filter(Boolean)) {
       await admin.query(stmt);
     }
     const tables0007 = [

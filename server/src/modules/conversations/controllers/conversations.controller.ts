@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { RequireWorkspace } from '../../../common/decorators/auth-policy.decorator.js';
 import { CurrentUser, CurrentWorkspace } from '../../../common/decorators/current.decorator.js';
 import { apiError } from '../../../common/utils/api-error.js';
+import { parseUploadChunkHeaders } from '../../../infrastructure/storage/chunked-upload.js';
 import type { AuthContext } from '../../identity/auth.types.js';
 import type { WorkspaceAccess } from '../../workspaces/workspace.types.js';
 import { type Audience, turnInputSchema, type TurnInput } from '../dto/conversation.contracts.js';
@@ -132,6 +133,7 @@ export class ConversationsController {
   }
 
   @RequireWorkspace('knowledge.read')
+  @Throttle({ default: { limit: 120, ttl: 60_000 } })
   @Put('attachments/:attachmentId/content')
   uploadAttachmentBytes(
     @CurrentUser() user: AuthContext,
@@ -141,7 +143,8 @@ export class ConversationsController {
   ) {
     const raw = req.body;
     const buffer = Buffer.isBuffer(raw) ? raw : typeof raw === 'string' ? Buffer.from(raw, 'utf8') : Buffer.alloc(0);
-    return this.attachments.uploadBytes(access.workspaceId, user.userId, attachmentId, buffer);
+    const chunkMeta = parseUploadChunkHeaders(req.headers);
+    return this.attachments.uploadBytes(access.workspaceId, user.userId, attachmentId, buffer, chunkMeta);
   }
 
   @RequireWorkspace('knowledge.read')

@@ -8,7 +8,15 @@ import { createHash } from 'node:crypto';
 import type { BusinessType } from '../../../infrastructure/database/schema/core.schema.js';
 import type { StagedCell, StagedPassage } from '../parsing/types.js';
 import type { KnowledgeCategorySlug } from './categories.js';
-import { type CatalogKind, type FieldType, type TargetField, fieldByKey, rowCatalogKind } from './field-schema.js';
+import {
+  type CatalogKind,
+  type FieldType,
+  type TargetField,
+  fieldByKey,
+  inferInventoryClassification,
+  isSensitiveHeader,
+  rowCatalogKind,
+} from './field-schema.js';
 import {
   type BillingBasis,
   type Currency,
@@ -126,6 +134,7 @@ export interface ColumnDecision {
   currency: Currency | null;
   basis: BillingBasis | null;
   transform: Record<string, unknown> | null;
+  visibility?: 'public' | 'buyer_facing' | 'internal_only' | null;
 }
 
 export interface StagedRowUnit {
@@ -140,6 +149,7 @@ export interface StagedRowUnit {
 export interface BuildContext {
   categorySlug: KnowledgeCategorySlug;
   businessType: BusinessType | null;
+  inferredSheetKind?: CatalogKind | 'mixed' | null;
   fields: readonly TargetField[];
   columns: readonly ColumnDecision[];
   importCurrency: Currency | null;
@@ -296,10 +306,12 @@ export function buildRow(unit: StagedRowUnit, ctx: BuildContext): RowResult {
       const type = col.attributeType ?? 'text';
       const value = parseByType(type, raw, col);
       if (value.state === 'blank') continue;
+      const sensitive = isSensitiveHeader(col.headerPath.join(' ')) || col.visibility === 'internal_only';
       attributes.push({
         fieldKey: col.attributeKey,
         type,
         value,
+        ...(sensitive ? { visibility: 'internal_only' as const } : {}),
         evidence: cellEvidence(unit, cell, col, normalizedDisplay(value), `Kept as workspace attribute "${col.headerPath.join(' / ')}"`),
       });
     }
@@ -317,11 +329,39 @@ export function buildRow(unit: StagedRowUnit, ctx: BuildContext): RowResult {
 
   switch (ctx.categorySlug) {
     case 'products-services': {
-      if (ctx.businessType === 'product') catalogKind = 'product';
-      else if (ctx.businessType === 'service') catalogKind = 'service';
-      else {
-        catalogKind = rowCatalogKind(values.get('catalog.item_type')?.value.text ?? '');
-        if (!catalogKind) {
+      const explicitRowKind = rowCatalogKind(values.get('catalog.item_type')?.value.text ?? '');
+      const classification =
+        inferInventoryClassification(values.get('catalog.item_type')?.value.text) ??
+        inferInventoryClassification(values.get('product.category')?.value.text);
+      if (ctx.businessType === 'product') {
+        catalogKind = 'product';
+      } else if (ctx.businessType === 'service') {
+        catalogKind = 'service';
+      } else if (explicitRowKind) {
+        catalogKind = explicitRowKind;
+      } else if (ctx.inferredSheetKind === 'product' || ctx.inferredSheetKind === 'service') {
+        catalogKind = ctx.inferredSheetKind;
+      } else {
+        // Row-level inference fallback for mixed sheets without an explicit item_type column
+        const hasProductSignal = Boolean(
+          text('product.sku') ||
+            values.get('stock.available')?.value.state === 'value' ||
+            values.get('stock.on_hand')?.value.state === 'value' ||
+            text('tax.hsn') ||
+            classification === 'finished_goods' ||
+            classification === 'spare_parts' ||
+            classification === 'raw_material',
+        );
+        const hasServiceSignal = Boolean(
+          text('service.code') ||
+            values.get('service.billing_basis')?.value.basis ||
+            parseBasis(values.get('catalog.unit_or_basis')?.value.text ?? '') ||
+            text('tax.sac') ||
+            classification === 'service_contract',
+        );
+        if (hasProductSignal && !hasServiceSignal) catalogKind = 'product';
+        else if (hasServiceSignal && !hasProductSignal) catalogKind = 'service';
+        else {
           return {
             unitId: unit.id,
             sourceRow: unit.sourceRow,
@@ -448,6 +488,59 @@ export function buildRow(unit: StagedRowUnit, ctx: BuildContext): RowResult {
       }
     }
     const fieldLabel = fieldByKey(ctx.fields, fieldKey)?.label ?? fieldKey;
+    if (fieldKey === 'catalog.stock_or_area' && catalogKind === 'product' && value.state !== 'blank') {
+      const qVal = parseQuantity(cell?.display ?? '');
+      const colUnit = col.unit ?? values.get('product.unit')?.value.text ?? values.get('catalog.unit_or_basis')?.value.text ?? null;
+      const qtyNorm: NormalizedValue = qVal.unit === null && colUnit ? { ...qVal, unit: colUnit } : qVal;
+      if (qtyNorm.state !== 'invalid') {
+        value = qtyNorm;
+        const headerText = col.headerPath.join(' ');
+        const reservationsDeducted =
+          col.transform && typeof col.transform.reservationsDeducted === 'boolean'
+            ? col.transform.reservationsDeducted
+            : /\b(available|sellable|free[\s_]?stock)\b/i.test(headerText)
+              ? true
+              : null;
+        const obsKind: ObservationKind = reservationsDeducted ? 'stock_sellable' : 'stock_physical';
+        const stockState: ObservationDraft['state'] =
+          qtyNorm.state === 'value' ? 'value' : qtyNorm.state === 'zero' ? 'zero' : 'unknown';
+        observations.push({
+          kind: obsKind,
+          state: stockState,
+          amount: null,
+          currency: null,
+          quantity: qtyNorm.numeric,
+          unit: qtyNorm.unit,
+          basis: null,
+          priceListScope: null,
+          location: values.get('stock.location')?.value.text ?? null,
+          reservationsDeducted,
+          validTo: null,
+          evidence: cellEvidence(unit, cell, col, normalizedDisplay(value), `Mapped to ${fieldLabel}`),
+        });
+      }
+    } else if (fieldKey === 'catalog.stock_or_area' && catalogKind === 'service' && value.state !== 'blank') {
+      const headerText = col.headerPath.join(' ');
+      if (/\b(capacity|slots?)\b/i.test(headerText)) {
+        const capVal = parseQuantity(cell?.display ?? '');
+        if (capVal.state === 'value' || capVal.state === 'zero') {
+          observations.push({
+            kind: 'service_capacity',
+            state: capVal.state === 'zero' ? 'zero' : 'value',
+            amount: null,
+            currency: null,
+            quantity: capVal.numeric,
+            unit: capVal.unit ?? col.unit ?? 'slots',
+            basis: null,
+            priceListScope: null,
+            location: null,
+            reservationsDeducted: null,
+            validTo: null,
+            evidence: cellEvidence(unit, cell, col, normalizedDisplay(capVal), `Mapped to ${fieldLabel}`),
+          });
+        }
+      }
+    }
     const evidence = cellEvidence(unit, cell, col, normalizedDisplay(value), `Mapped to ${fieldLabel}`);
     facts.push({ fieldKey, type, value, evidence });
 
@@ -498,6 +591,9 @@ export function buildRow(unit: StagedRowUnit, ctx: BuildContext): RowResult {
     : cellEvidence(unit, undefined, ctx.columns[0], title, 'Row identity');
   const language = detectLanguage(`${title} ${summaryField}`);
 
+  const classificationMeta =
+    inferInventoryClassification(values.get('catalog.item_type')?.value.text) ??
+    inferInventoryClassification(values.get('product.category')?.value.text);
   const entity: EntityDraft = {
     kind,
     key,
@@ -507,7 +603,11 @@ export function buildRow(unit: StagedRowUnit, ctx: BuildContext): RowResult {
     catalogKind,
     language: text('faq.language') ? text('faq.language').slice(0, 10).toLowerCase() : language,
     audience: text('faq.audience') || 'all',
-    attributes: { sourceRow: unit.sourceRow, sheet: unit.sheetName },
+    attributes: {
+      sourceRow: unit.sourceRow,
+      sheet: unit.sheetName,
+      ...(classificationMeta ? { inventoryClassification: classificationMeta } : {}),
+    },
     facts,
     observations,
     aliases,
@@ -532,35 +632,50 @@ export function crossRowIssues(
     byKey.set(k, [...(byKey.get(k) ?? []), r]);
   }
   const signature = (e: EntityDraft) =>
-    JSON.stringify(e.facts.map((f) => [f.fieldKey, f.value.state, f.value.numeric, f.value.text, f.value.currency, f.value.basis]).sort());
+    JSON.stringify({
+      title: e.title,
+      summary: e.summary,
+      catalogKind: e.catalogKind ?? null,
+      facts: (e.facts ?? [])
+        .map((f) => [
+          f.fieldKey,
+          f.value.state,
+          f.value.numeric,
+          f.value.rangeMin,
+          f.value.rangeMax,
+          f.value.text,
+          f.value.unit,
+          f.value.currency,
+          f.value.basis,
+          f.value.qualifier,
+          f.conditions ?? {},
+        ])
+        .sort(),
+      observations: (e.observations ?? [])
+        .map((o) => [
+          o.kind,
+          o.state,
+          o.amount,
+          o.currency,
+          o.quantity,
+          o.unit,
+          o.basis,
+          o.priceListScope,
+          o.location,
+          o.reservationsDeducted,
+          o.validTo,
+        ])
+        .sort(),
+    });
   for (const [k, group] of byKey) {
     if (group.length < 2) continue;
     const distinct = new Set(group.map((r) => signature(r.entity!)));
-    if (distinct.size > 1 && options.resolveDuplicates) {
-      // Automatic rule: the LAST row in the file wins (usually the newest entry);
-      // the others are excluded with the reason, and the decision is reported.
-      const ordered = [...group].sort((a, b) => a.sourceRow - b.sourceRow);
-      const kept = ordered.at(-1)!;
-      for (const r of ordered.slice(0, -1)) {
-        r.outcome = 'excluded';
-        r.reason = `Duplicate of "${kept.entity!.title}": row ${kept.sourceRow} was kept (last in the file)`;
-        r.entity = null;
-      }
-      out.push({
-        key: `dupauto:${k}`,
-        severity: 'warning',
-        code: 'duplicate_auto_resolved',
-        message: `"${kept.entity!.title}" appears on rows ${ordered.map((r) => r.sourceRow).join(', ')} with different values; row ${kept.sourceRow} (last) was kept.`,
-        rows: ordered.map((r) => r.sourceRow),
-      });
-      continue;
-    }
     if (distinct.size > 1) {
       out.push({
         key: `dup:${k}`,
         severity: 'blocking_error',
         code: ctx.categorySlug === 'coupons-offers' ? 'offer_conflict' : 'duplicate_identity',
-        message: `"${group[0].entity!.title}" appears on rows ${group.map((r) => r.sourceRow).join(', ')} with different values. Keep one row or give each its own code.`,
+        message: `"${group[0].entity!.title}" appears on rows ${group.map((r) => r.sourceRow).join(', ')} with conflicting values. Keep one row or give each its own code.`,
         rows: group.map((r) => r.sourceRow),
       });
       for (const r of group) {
@@ -568,11 +683,23 @@ export function crossRowIssues(
         r.reason = 'Conflicting duplicate of another row';
       }
     } else {
-      // Exact duplicates: the first row wins, the rest are excluded with a reason.
-      for (const r of group.slice(1)) {
+      // Exact identical duplicates: keep one cleanly; record informational auto-resolution when configured.
+      const ordered = [...group].sort((a, b) => a.sourceRow - b.sourceRow);
+      for (const r of ordered.slice(0, -1)) {
         r.outcome = 'excluded';
-        r.reason = `Exact duplicate of row ${group[0].sourceRow}`;
+        r.reason = options.resolveDuplicates
+          ? `Exact duplicate of "${ordered.at(-1)!.entity!.title}": identical row ${ordered.at(-1)!.sourceRow} was kept`
+          : `Exact duplicate of row ${ordered.at(-1)!.sourceRow}`;
         r.entity = null;
+      }
+      if (options.resolveDuplicates) {
+        out.push({
+          key: `dupauto:${k}`,
+          severity: 'warning',
+          code: 'duplicate_auto_resolved',
+          message: `"${ordered.at(-1)!.entity!.title}" appeared identically on rows ${ordered.map((r) => r.sourceRow).join(', ')}; kept single copy (row ${ordered.at(-1)!.sourceRow}).`,
+          rows: ordered.map((r) => r.sourceRow),
+        });
       }
     }
   }

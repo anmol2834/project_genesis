@@ -123,6 +123,33 @@ export class AiService implements AiProviderContract, OnModuleInit {
     return this.configService.get<'mock' | 'openai'>('ai.provider', 'mock');
   }
 
+  get isProduction(): boolean {
+    const env = this.configService.get<string>('app.nodeEnv') ?? process.env.NODE_ENV ?? 'development';
+    return env === 'production';
+  }
+
+  get isMockEmbedding(): boolean {
+    return this.provider === 'mock' || this.embeddingModel === MOCK_EMBEDDING_MODEL;
+  }
+
+  private validateVector(vector: unknown, dimensions: number, index: number): number[] {
+    if (!Array.isArray(vector) || vector.length !== dimensions) {
+      throw new EmbeddingValidationError(`Embedding ${index} has ${(vector as unknown[] | undefined)?.length} dimensions, expected ${dimensions}`);
+    }
+    let normSq = 0;
+    for (const value of vector) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        throw new EmbeddingValidationError(`Embedding ${index} contains non-finite values`);
+      }
+      normSq += value * value;
+    }
+    const norm = Math.sqrt(normSq);
+    if (norm < 1e-6) {
+      throw new EmbeddingValidationError(`Embedding ${index} has invalid zero/near-zero magnitude (${norm})`);
+    }
+    return vector as number[];
+  }
+
   get embeddingDimensions(): number {
     return this.configService.get<number>(
       'ai.embeddingDimensions',
@@ -171,13 +198,19 @@ export class AiService implements AiProviderContract, OnModuleInit {
       model,
       input,
       dimensions,
+      encoding_format: 'float',
     });
+
+    if (!response.model.startsWith(model)) {
+      throw new EmbeddingValidationError(`Provider returned model ${response.model}, expected ${model}`);
+    }
+    const vector = this.validateVector(response.data[0]?.embedding, dimensions, 0);
 
     return {
       provider: 'openai',
-      model: response.model,
-      dimensions: response.data[0]?.embedding.length ?? dimensions,
-      vector: response.data[0]?.embedding ?? [],
+      model,
+      dimensions,
+      vector,
     };
   }
 
@@ -225,14 +258,7 @@ export class AiService implements AiProviderContract, OnModuleInit {
       if (!Number.isInteger(item.index) || item.index < 0 || item.index >= inputs.length || vectors[item.index]) {
         throw new EmbeddingValidationError(`Invalid or duplicate embedding position ${item.index}`);
       }
-      const vector = item.embedding as unknown as number[];
-      if (!Array.isArray(vector) || vector.length !== dimensions) {
-        throw new EmbeddingValidationError(`Embedding ${item.index} has ${vector?.length} dimensions, expected ${dimensions}`);
-      }
-      if (!vector.every((value) => typeof value === 'number' && Number.isFinite(value))) {
-        throw new EmbeddingValidationError(`Embedding ${item.index} contains non-finite values`);
-      }
-      vectors[item.index] = vector;
+      vectors[item.index] = this.validateVector(item.embedding, dimensions, item.index);
     }
     return {
       provider: 'openai',

@@ -467,7 +467,7 @@ export class RfqService {
 
   /* ------------------------------------ Durable Worker Job Execution ---- */
 
-  async runProcessRfqJob(job: KnowledgeJob, extendLease: () => Promise<void>): Promise<Record<string, unknown>> {
+  async runProcessRfqJob(job: KnowledgeJob, extendLease: () => Promise<unknown>): Promise<Record<string, unknown>> {
     const ws = job.workspace_id;
     const rawRfqId = job.payload.rfqJobId ?? job.ref_id ?? '';
     const rfqJobId = typeof rawRfqId === 'string' ? rawRfqId : '';
@@ -756,26 +756,47 @@ export class RfqService {
             const rep = groupLines[0];
             const query = rep.extracted_description || rep.extracted_code || '';
             let discovered: Awaited<ReturnType<KnowledgeRetrievalService['discover']>> | null = null;
+            let retrievalFailed = false;
             try {
               discovered = await this.retrieval.discover(ws, {
                 query,
                 projection: rfq.effective_audience,
-                k: 3,
+                k: 5,
                 allowRecovery: false,
                 disableSemantic: !hasWorkspaceEmbeddings,
               });
             } catch (err) {
+              retrievalFailed = true;
               this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'RFQ group discovery failed');
             }
-            return { groupLines, shouldRunDiscovery: true, discovered };
+            return { groupLines, shouldRunDiscovery: true, discovered, retrievalFailed };
           }),
         );
         groupsProcessed += groupWave.length;
 
-        for (const { groupLines, shouldRunDiscovery, discovered } of waveResults) {
+        for (const { groupLines, shouldRunDiscovery, discovered, retrievalFailed } of waveResults) {
           const top = discovered?.candidates[0] ?? null;
+          const runnerUp = discovered?.candidates[1] ?? null;
+          const isAmbiguousTop = Boolean(top && runnerUp && top.score > 0 && runnerUp.score >= top.score * 0.92);
           for (const line of groupLines) {
-            if (top && top.entityId && top.code && top.title && (top.capabilities.some((c) => c.polarity === 'supports') || top.routes.lexical)) {
+            if (retrievalFailed || (discovered?.degraded && !top)) {
+              updates.push({
+                rfq_line_id: line.line_id,
+                status: 'failed',
+                route_used: 'discovery_error',
+                candidate_entity_id: null,
+                candidate_code: null,
+                candidate_title: null,
+                candidates: [],
+                commercial_summary: { quantity: line.quantity },
+                verdict: 'retrieval_failed',
+                missing_data: ['retrieval_unavailable'],
+                next_action: 'Retry RFQ processing once retrieval service recovers',
+                evidence_refs: [],
+              });
+              continue;
+            }
+            if (top && top.entityId && top.code && top.title && (top.capabilities.some((c) => c.polarity === 'supports') || top.routes.lexical || top.routes.semantic)) {
               const pOutcome = selectEligiblePriceObservations(
                 top.observations
                   .filter((o) => o.kind === 'price')
@@ -803,11 +824,21 @@ export class RfqService {
                 chosenAmount !== null && line.quantity
                   ? new Decimal(chosenAmount).times(new Decimal(line.quantity)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2)
                   : null;
-              const isCapVerified = top.capabilities.some((c) => c.polarity === 'supports') && Boolean(chosenPrice);
+              const isCapVerified = !isAmbiguousTop && top.capabilities.some((c) => c.polarity === 'supports') && Boolean(chosenPrice);
+              const isExcludedUnsupported = top.capabilities.some((c) => c.polarity === 'excludes');
+              const verdict = isExcludedUnsupported
+                ? 'unsupported'
+                : isAmbiguousTop
+                  ? 'ambiguous'
+                  : isCapVerified
+                    ? 'verified'
+                    : chosenPrice
+                      ? 'conditional'
+                      : 'awaiting_clarification';
               updates.push({
                 rfq_line_id: line.line_id,
-                status: isCapVerified ? 'verified' : 'clarification_needed',
-                route_used: top.capabilities.length ? 'capability_discovery' : 'lexical_semantic',
+                status: isCapVerified && !isExcludedUnsupported ? 'verified' : 'clarification_needed',
+                route_used: top.capabilities.length ? 'capability_discovery' : top.routes.lexical ? 'lexical_semantic' : 'semantic_only',
                 candidate_entity_id: top.entityId,
                 candidate_code: top.code,
                 candidate_title: top.title,
@@ -819,9 +850,9 @@ export class RfqService {
                   quantity: line.quantity,
                   lineTotal,
                 },
-                verdict: isCapVerified ? 'capability_verified' : 'suggested_candidate_confirm',
+                verdict,
                 missing_data: chosenPrice ? [] : [pOutcome.status === 'ineligible' ? `price_${pOutcome.reasonCode}` : 'price_missing'],
-                next_action: isCapVerified ? null : 'Confirm suggested offering fit & pricing',
+                next_action: isCapVerified && !isExcludedUnsupported ? null : isAmbiguousTop ? 'Disambiguate between matching candidates' : 'Confirm suggested offering fit & pricing',
                 evidence_refs: top.evidenceIds.slice(0, 3).map((eid) => ({ evidenceId: eid })),
               });
             } else {
@@ -834,7 +865,7 @@ export class RfqService {
                 candidate_title: null,
                 candidates: [],
                 commercial_summary: { quantity: line.quantity },
-                verdict: 'no_verified_match',
+                verdict: 'missing',
                 missing_data: ['catalog_match'],
                 next_action: 'Source manually or confirm SKU with buyer',
                 evidence_refs: [],

@@ -75,7 +75,11 @@ export interface KnowledgeDataProvider {
   stageFile(
     scope: KnowledgeScope,
     input: LocalFileStageInput
-  ): Promise<{ source: KnowledgeSourceSummary; importRun: ImportRunDetail | null }>;
+  ): Promise<{
+    source: KnowledgeSourceSummary;
+    importRun: ImportRunDetail | null;
+    importId?: string | null;
+  }>;
   submitServiceOrProduct(
     scope: KnowledgeScope,
     submission: ServiceOfferingSubmission | ProductVariantSubmission

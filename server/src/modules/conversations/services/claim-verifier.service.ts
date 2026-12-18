@@ -1583,6 +1583,18 @@ export class ClaimVerifierService {
 
     const wantsSpareOrAccessory = /\b(spare|replacement\s*part|refill|cartridge|gasket|o-?ring|seal\s*kit|accessory|accessories|bracket|component)\b/i.test(req.rawText);
 
+    const constraintSelectivity: 'low' | 'medium' | 'high' =
+      req.hardPredicates.length >= 2 || req.exclusions.length >= 2
+        ? 'high'
+        : req.hardPredicates.length === 1 || req.exclusions.length === 1
+          ? 'medium'
+          : 'low';
+    const countMatch = req.rawText.match(/\b(?:top|show|list|give|want|need|find)\s+(\d{1,2})\s+(?:types?|models?|options?|items?|products?|services?)\b/i);
+    const parsedRequestedCount = countMatch ? Math.min(50, Math.max(6, Number(countMatch[1]))) : null;
+    const requestedDepth = Math.max(6, parsedRequestedCount ?? 6);
+    const pass1Budget = Math.min(180, Math.max(50, requestedDepth * 5 + req.hardPredicates.length * 25));
+    const pass2Budget = Math.min(250, Math.max(120, pass1Budget * 2));
+
     const runDiscoveryAndFilter = async (kBudget: number, categoryHint: string | null) => {
       const entityKinds =
         req.intent === 'company_info'
@@ -1598,6 +1610,7 @@ export class ClaimVerifierService {
         projection: scope.effectiveAudience,
         categoryHint,
         entityKinds,
+        constraintSelectivity,
         k: kBudget,
         disableSemantic: options?.disableSemantic,
         disableCapability: options?.disableCapability,
@@ -1664,13 +1677,17 @@ export class ClaimVerifierService {
       return { discovery, evaluatedAll };
     };
 
-    let { discovery, evaluatedAll } = await runDiscoveryAndFilter(50, req.categoryHint ?? null);
+    let { discovery, evaluatedAll } = await runDiscoveryAndFilter(pass1Budget, req.categoryHint ?? null);
     let recoveryReason = discovery.recoveryReason;
 
-    // Widened recovery pass: if pass 1 returned raw hits that all failed hard filters (e.g. price ceiling or spare exclusion), widen budget & relax category!
-    if (evaluatedAll.filter((e) => e.verified).length === 0 && (discovery.candidates.length > 0 || req.categoryHint)) {
-      const widened = await runDiscoveryAndFilter(80, null);
-      if (widened.evaluatedAll.length > evaluatedAll.length || widened.evaluatedAll.some((e) => e.verified)) {
+    // Widened recovery pass: if pass 1 returned weak verified coverage (e.g. hard filters eliminated candidates or fewer than requestedCount), widen candidate depth & relax inferred category without ever relaxing hard constraints!
+    const verifiedCount1 = evaluatedAll.filter((e) => e.verified).length;
+    if (
+      (verifiedCount1 === 0 || (parsedRequestedCount && verifiedCount1 < parsedRequestedCount)) &&
+      (discovery.candidates.length > 0 || req.categoryHint)
+    ) {
+      const widened = await runDiscoveryAndFilter(pass2Budget, null);
+      if (widened.evaluatedAll.length > evaluatedAll.length || widened.evaluatedAll.filter((e) => e.verified).length > verifiedCount1) {
         discovery = widened.discovery;
         evaluatedAll = widened.evaluatedAll;
         recoveryReason = 'widened_after_constraint_filtering';

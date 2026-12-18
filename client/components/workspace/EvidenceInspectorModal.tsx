@@ -4,6 +4,7 @@ import * as React from "react";
 import { FileText, ShieldCheck, X } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { type Audience, getAuthorizedEvidence } from "@/lib/conversations/api";
+import { humanizeFieldKey } from "@/lib/knowledge/field-schema";
 import { describeApiError } from "@/lib/api/errors";
 
 interface EvidenceInspectorModalProps {
@@ -133,7 +134,7 @@ export function EvidenceInspectorModal({
 
             <div style={{ color: "var(--text-secondary)" }}>
               <strong>Location:</strong> {locator}
-              {detail.field_key ? ` · Field: ${detail.field_key}` : ""}
+              {detail.field_key ? ` · Field: ${humanizeFieldKey(detail.field_key)}` : ""}
             </div>
 
             {detail.header_path?.length > 0 ? (

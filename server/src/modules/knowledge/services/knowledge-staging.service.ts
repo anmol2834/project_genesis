@@ -11,17 +11,27 @@
  * and the reviewed decisions, inside its own transaction.
  */
 import { createHash } from 'node:crypto';
-import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
+import { HttpStatus, Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { sql } from 'drizzle-orm';
 import { apiError } from '../../../common/utils/api-error.js';
+import { AiService } from '../../../infrastructure/ai/ai.service.js';
 import { DatabaseService } from '../../../infrastructure/database/database.service.js';
 import type { BusinessType } from '../../../infrastructure/database/schema/core.schema.js';
 import { StorageService } from '../../../infrastructure/storage/storage.service.js';
 import { type KnowledgeCategorySlug, TABULAR_FORMATS, type SourceFormat, isCategory } from '../domain/categories.js';
-import { type FieldType, type TargetField, fieldByKey, normalizeHeader, requiredFieldGroups, targetFieldsFor } from '../domain/field-schema.js';
+import {
+  type CatalogKind,
+  type FieldType,
+  type TargetField,
+  fieldByKey,
+  inferCatalogKindFromSignals,
+  normalizeHeader,
+  requiredFieldGroups,
+  targetFieldsFor,
+} from '../domain/field-schema.js';
 import { type TemplateDecision, type ValueProfile, layoutFingerprint, proposeColumns, sourceFamily } from '../domain/mapping.js';
-import { type TextEmbedder, autoMapColumns } from '../domain/column-intelligence.js';
+import { type TextEmbedder, autoMapColumns, disambiguateColumnsWithLlm } from '../domain/column-intelligence.js';
 import { ColumnModelService } from './column-model.service.js';
 import {
   type ColumnDecision,
@@ -200,6 +210,7 @@ export class KnowledgeStagingService {
     @Inject(StorageService) private readonly storage: StorageService,
     @Inject(ConfigService) private readonly config: ConfigService,
     @Inject(ColumnModelService) private readonly columnModel: ColumnModelService,
+    @Optional() @Inject(AiService) private readonly ai?: AiService,
   ) {}
 
   /** Columns are mapped automatically (model + rules): no manual mapping step. */
@@ -213,15 +224,43 @@ export class KnowledgeStagingService {
     proposals: ReturnType<typeof proposeColumns>,
     fields: ReturnType<typeof targetFieldsFor>,
     embedder: TextEmbedder | null,
+    categorySlug?: string,
   ) {
     if (!this.autoMap) return proposals;
+    let mapped = proposals;
     try {
       const fieldVectors = embedder ? await this.columnModel.fieldVectors(fields) : undefined;
-      return (await autoMapColumns(columns, rows, proposals, fields, embedder, fieldVectors)).proposals;
+      mapped = (await autoMapColumns(columns, rows, proposals, fields, embedder, fieldVectors, { categorySlug })).proposals;
     } catch (error) {
       this.logger.warn({ err: error instanceof Error ? error.message : 'unknown' }, 'Model mapping failed; using rules');
-      return (await autoMapColumns(columns, rows, proposals, fields, null)).proposals;
+      mapped = (await autoMapColumns(columns, rows, proposals, fields, null, undefined, { categorySlug })).proposals;
     }
+    const uncertain = mapped
+      .map((p, i) => ({ p, col: columns[i], idx: i }))
+      .filter(({ p }) => !p.confident && p.outcome !== 'ignored' && !p.sensitive);
+    if (uncertain.length > 0 && this.ai && this.ai.provider !== 'mock') {
+      const llmDecisions = await disambiguateColumnsWithLlm(
+        this.ai,
+        uncertain.map(({ p, col }) => ({
+          columnId: `col-${col.ordinal}`,
+          header: col.headerPath.join(' / '),
+          profile: p.profile,
+          currentCandidate: p.targetField ?? p.attributeKey ?? null,
+        })),
+        fields,
+      );
+      for (const d of llmDecisions) {
+        const entry = uncertain.find(({ col }) => `col-${col.ordinal}` === d.columnId);
+        if (!entry) continue;
+        const p = mapped[entry.idx];
+        mapped[entry.idx] = {
+          ...p,
+          alternatives: d.alternatives.length ? d.alternatives : p.alternatives,
+          question: d.suggestedQuestion || p.question,
+        };
+      }
+    }
+    return mapped;
   }
 
   /* ---------------------------------------------------------- loading -- */
@@ -463,6 +502,7 @@ export class KnowledgeStagingService {
         }),
         fields,
         embedder,
+        imp.category_slug,
       );
       // Only collect currency evidence from money/currency columns (never from
       // product names or descriptions where words like "Euro style" can appear).
@@ -492,7 +532,7 @@ export class KnowledgeStagingService {
           header_display: col.display,
           outcome: p.outcome,
           target_field: p.targetField,
-          transform: null,
+          transform: p.visibilityOverride ? { visibility: p.visibilityOverride } : null,
           attribute_key: p.attributeKey,
           attribute_type: p.attributeType,
           ignore_reason: p.ignoreReason,
@@ -615,8 +655,26 @@ export class KnowledgeStagingService {
         currency: c.currency,
         basis: c.basis,
         transform: c.transform,
+        visibility: (c.transform as { visibility?: 'public' | 'buyer_facing' | 'internal_only' } | null)?.visibility ?? null,
       }));
       const fields = targetFieldsFor(category, imp.business_type);
+      const regionKindOverride =
+        typeof region.meta?.catalogKindOverride === 'string' &&
+        (region.meta.catalogKindOverride === 'product' || region.meta.catalogKindOverride === 'service' || region.meta.catalogKindOverride === 'mixed')
+          ? (region.meta.catalogKindOverride as CatalogKind | 'mixed')
+          : null;
+      const inferredKind =
+        category === 'products-services'
+          ? (regionKindOverride ??
+              inferCatalogKindFromSignals({
+                headers: regionColumns.map((c) => c.header_path.join(' ')),
+                mappedTargets: regionColumns.map((c) => c.target_field),
+                sampleCellValues: regionColumns.flatMap((c) => c.value_profile?.samples ?? []),
+                sheetName: region.sheet_name,
+                fileName: imp.original_file_name ?? imp.display_name,
+                businessType: imp.business_type,
+              }).kind)
+          : null;
 
       // Column-level questions first: the smallest set of answers unblocks the most rows.
       for (const c of regionColumns) {
@@ -647,16 +705,19 @@ export class KnowledgeStagingService {
           addIssue(`automap:${region.id}`, 'warning', 'columns_auto_mapped',
             auto.map((c) => `"${c.header_display}" → ${fieldByKey(fields, c.target_field)?.label ?? c.target_field}`).join('; '), null);
         }
-        const moneyFields = regionColumns.filter((c) => {
-          const type = c.outcome === 'mapped' ? fieldByKey(fields, c.target_field)?.type : c.outcome === 'attribute' ? c.attribute_type : null;
-          return type === 'money' && !c.currency && !(c.value_profile?.currencies?.length);
-        });
+        const hasCurrencyColumn = regionColumns.some((c) => c.outcome === 'mapped' && c.target_field === 'price.currency');
+        const moneyFields = hasCurrencyColumn
+          ? []
+          : regionColumns.filter((c) => {
+              const type = c.outcome === 'mapped' ? fieldByKey(fields, c.target_field)?.type : c.outcome === 'attribute' ? c.attribute_type : null;
+              return type === 'money' && !c.currency && !(c.value_profile?.currencies?.length);
+            });
         if (moneyFields.length && imp.source_currency) {
           addIssue('currency_assumed', 'warning', 'currency_assumed',
             `No amount in ${moneyFields.map((c) => `"${c.header_display}"`).join(', ')} states a currency, so ${imp.source_currency} was applied.`, null);
         }
       }
-      for (const group of requiredFieldGroups(category, imp.business_type)) {
+      for (const group of requiredFieldGroups(category, imp.business_type, inferredKind)) {
         if (!group.some((key) => regionColumns.some((c) => c.target_field === key && c.outcome === 'mapped'))) {
           const labels = group.map((key) => fieldByKey(fields, key)?.label ?? key).join(' or ');
           addIssue(`required:${region.id}:${group.join('|')}`, 'blocking_error', 'required_field_missing', `Map a column to ${labels}${region.sheet_name ? ` on sheet "${region.sheet_name}"` : ''}.`, null);
@@ -671,6 +732,7 @@ export class KnowledgeStagingService {
       const ctx = {
         categorySlug: category,
         businessType: imp.business_type,
+        inferredSheetKind: inferredKind,
         fields,
         columns: decisions,
         importCurrency: imp.source_currency,
@@ -712,6 +774,79 @@ export class KnowledgeStagingService {
         if (r.entity && r.outcome === 'accepted') out.entities.push(r.entity);
       }
       out.rowResults.push(...results);
+    }
+
+    // Prevent multi-sheet duplicate (kind, key) entities from hitting ON CONFLICT twice
+    // or silently overwriting conflicting values across sheets in the same workbook.
+    if (out.entities.length > 1) {
+      const entitySig = (e: EntityDraft) =>
+        JSON.stringify({
+          title: e.title,
+          summary: e.summary,
+          catalogKind: e.catalogKind,
+          facts: e.facts
+            .map((f) => [f.fieldKey, f.value.state, f.value.numeric, f.value.rangeMin, f.value.rangeMax, f.value.text, f.value.unit, f.value.currency, f.value.basis, f.value.qualifier])
+            .sort(),
+          observations: e.observations
+            .map((o) => [o.kind, o.state, o.amount, o.currency, o.quantity, o.unit, o.basis, o.priceListScope, o.location])
+            .sort(),
+        });
+      const byEntityKey = new Map<string, EntityDraft[]>();
+      for (const e of out.entities) {
+        const k = `${e.kind}|${e.key}`;
+        byEntityKey.set(k, [...(byEntityKey.get(k) ?? []), e]);
+      }
+      const dedupedEntities: EntityDraft[] = [];
+      for (const [k, group] of byEntityKey) {
+        if (group.length === 1) {
+          dedupedEntities.push(group[0]);
+          continue;
+        }
+        const sigs = new Set(group.map(entitySig));
+        const unitSet = new Set(group.flatMap((g) => g.unitIds));
+        if (sigs.size > 1) {
+          issueMap.set(`cross_sheet_dup:${k}`, {
+            key: `cross_sheet_dup:${k}`,
+            severity: 'blocking_error',
+            code: imp.category_slug === 'coupons-offers' ? 'offer_conflict' : 'duplicate_identity',
+            title: ISSUE_TITLES.duplicate_identity,
+            description: `"${group[0].title}" appears across multiple sheets or sections with conflicting values.`,
+            columnId: null,
+            rowCount: group.length,
+            locators: group.slice(0, 12).map((g) => `${g.primaryEvidence.sheetName ?? 'Sheet'}!row ${g.primaryEvidence.rowOrdinal ?? '?'}`),
+          });
+          out.excludedKeys.add(k);
+          for (const rr of out.rowResults) {
+            if (unitSet.has(rr.unitId)) {
+              rr.outcome = 'needs_review';
+              rr.reason = 'Conflicting duplicate across sheets or regions';
+            }
+          }
+        } else {
+          dedupedEntities.push(group[0]);
+          const dropUnitIds = new Set(group.slice(1).flatMap((g) => g.unitIds));
+          for (const rr of out.rowResults) {
+            if (dropUnitIds.has(rr.unitId)) {
+              rr.outcome = 'excluded';
+              rr.reason = `Exact duplicate across sheets (kept ${group[0].primaryEvidence.sheetName ?? 'primary'})`;
+              rr.entity = null;
+            }
+          }
+          if (this.autoMap) {
+            issueMap.set(`cross_sheet_dupauto:${k}`, {
+              key: `cross_sheet_dupauto:${k}`,
+              severity: 'warning',
+              code: 'duplicate_auto_resolved',
+              title: ISSUE_TITLES.duplicate_auto_resolved,
+              description: `"${group[0].title}" appeared identically across ${group.length} sheets/sections; kept single copy.`,
+              columnId: null,
+              rowCount: group.length,
+              locators: group.slice(0, 12).map((g) => g.primaryEvidence.sheetName ?? 'Sheet'),
+            });
+          }
+        }
+      }
+      out.entities = dedupedEntities;
     }
 
     // Items another source maintains are never overwritten by this one.
@@ -943,8 +1078,72 @@ export class KnowledgeStagingService {
               WHERE workspace_id = ${workspaceId} AND import_id = ${importId} AND id = ${regionId} RETURNING id`,
         );
         if (!region) throw apiError(HttpStatus.NOT_FOUND, 'sheet_not_found', 'Sheet not found.');
-        // New category = new field set: re-propose this region's columns.
+        // Re-propose this region's columns.
         await this.remapRegion(tx, workspaceId, regionId, categorySlug, imp.business_type, this.autoMap ? await this.columnModel.embedder() : null, false);
+        await this.validate(tx, workspaceId, importId);
+        return this.view(tx, workspaceId, importId);
+      },
+      { userId },
+    );
+  }
+
+  /** Sheet-level confirmation override (§4B / §10): confirm whether a sheet is product, service, or mixed. */
+  async setSheetCatalogKind(
+    workspaceId: string,
+    userId: string,
+    importId: string,
+    regionId: string,
+    expectedRevision: number,
+    catalogKind: 'product' | 'service' | 'mixed',
+  ) {
+    return this.database.withTenant(
+      workspaceId,
+      async (tx) => {
+        await this.bumpRevision(tx, workspaceId, importId, expectedRevision);
+        const updated = await one<{ id: string }>(
+          tx,
+          sql`UPDATE knowledge_import_regions
+              SET meta = COALESCE(meta, '{}'::jsonb) || ${jsonb({ catalogKindOverride: catalogKind })}
+              WHERE workspace_id = ${workspaceId} AND import_id = ${importId} AND id = ${regionId}
+              RETURNING id`,
+        );
+        if (!updated) throw apiError(HttpStatus.NOT_FOUND, 'sheet_not_found', 'Sheet not found.');
+        await this.validate(tx, workspaceId, importId);
+        await audit(tx, { workspaceId, userId, action: 'knowledge.sheet_kind.set', targetType: 'knowledge_import', targetId: importId, metadata: { regionId, catalogKind } });
+        return this.view(tx, workspaceId, importId);
+      },
+      { userId },
+    );
+  }
+
+  /** Reviewer inclusion/exclusion override on a detected region (§5 Stage 2). */
+  async setRegionOutcome(
+    workspaceId: string,
+    userId: string,
+    importId: string,
+    regionId: string,
+    expectedRevision: number,
+    outcome: 'awaiting_review' | 'excluded',
+    reason?: string,
+  ) {
+    return this.database.withTenant(
+      workspaceId,
+      async (tx) => {
+        await this.bumpRevision(tx, workspaceId, importId, expectedRevision);
+        const note = outcome === 'excluded' ? (reason?.trim() || 'Excluded by reviewer') : null;
+        const updated = await one<{ id: string }>(
+          tx,
+          sql`UPDATE knowledge_import_regions SET outcome = ${outcome}, reason = ${note}
+              WHERE workspace_id = ${workspaceId} AND import_id = ${importId} AND id = ${regionId}
+              RETURNING id`,
+        );
+        if (!updated) throw apiError(HttpStatus.NOT_FOUND, 'sheet_not_found', 'Region not found.');
+        await tx.execute(
+          sql`UPDATE knowledge_staged_units
+              SET outcome = ${outcome === 'excluded' ? 'excluded' : 'pending'},
+                  outcome_reason = ${outcome === 'excluded' ? `reviewer:${note}` : null}
+              WHERE workspace_id = ${workspaceId} AND region_id = ${regionId}`,
+        );
         await this.validate(tx, workspaceId, importId);
         return this.view(tx, workspaceId, importId);
       },
@@ -1221,6 +1420,31 @@ export class KnowledgeStagingService {
       totalRowCount: imp.total_rows,
       totalPassageCount: imp.total_passages,
       rowOutcomes: Object.fromEntries(outcomes.map((o) => [o.outcome, o.n])),
+      readinessLedger: (() => {
+        const outcomeMap = Object.fromEntries(outcomes.map((o) => [o.outcome, o.n]));
+        const total = imp.total_rows;
+        const published = outcomeMap.published ?? 0;
+        const accepted = (outcomeMap.accepted ?? 0) + published + (outcomeMap.unchanged ?? 0);
+        const excluded = outcomeMap.excluded ?? 0;
+        const invalid = outcomeMap.invalid ?? 0;
+        const needsReview = outcomeMap.needs_review ?? 0;
+        const duplicateRows = issues.filter((i) => i.code === 'duplicate_auto_resolved' || i.code === 'duplicate_identity').reduce((s, i) => s + i.row_count, 0);
+        const commercialMapped = columns.some((c) => c.outcome === 'mapped' && (c.target_field?.startsWith('price.') || c.target_field === 'service.rate' || c.target_field === 'catalog.price_or_rate'));
+        const stockMapped = columns.some((c) => c.outcome === 'mapped' && (c.target_field?.startsWith('stock.') || c.target_field === 'service.capacity' || c.target_field === 'catalog.stock_or_area'));
+        return {
+          totalRows: total,
+          acceptedRows: accepted,
+          publishedRows: published,
+          duplicateRows,
+          excludedRows: excluded,
+          needsReviewRows: needsReview,
+          invalidRows: invalid,
+          customAttributeCount: columns.filter((c) => c.outcome === 'attribute').length,
+          searchableReadyRows: imp.gen_status === 'active' ? published + (outcomeMap.unchanged ?? 0) : accepted,
+          commercialReadyRows: commercialMapped ? accepted : 0,
+          quoteReadyRows: commercialMapped && stockMapped && imp.currency_confirmed ? accepted : commercialMapped && imp.currency_confirmed ? accepted : 0,
+        };
+      })(),
       expectedVersion: imp.revision,
       serverVersion: imp.revision,
       uploadProgressPct: 100,
@@ -1251,8 +1475,8 @@ export class KnowledgeStagingService {
       })),
       regions: regions.map((r) => ({ regionId: r.id, key: r.region_key, kind: r.kind, sheetName: r.sheet_name, rowCount: r.row_count, outcome: r.outcome, reason: r.reason })),
       columns: columns.map((c) => {
-        const region = regions.find((r) => r.id === c.region_id)!;
-        const fields = fieldsFor(region.category_slug);
+        const region = regions.find((r) => r.id === c.region_id);
+        const fields = fieldsFor(region?.category_slug ?? imp.category_slug);
         const field = fieldByKey(fields, c.target_field);
         const sampleCells = samples
           .filter((s) => s.region_id === c.region_id)
@@ -1319,12 +1543,30 @@ export class KnowledgeStagingService {
     if (pre.status !== 'failed') {
       throw apiError(HttpStatus.CONFLICT, 'import_not_failed', `This upload is currently ${pre.status} and cannot be retried.`);
     }
-    if (!pre.object_key) {
-      throw apiError(HttpStatus.CONFLICT, 'reupload_required', 'The original file is no longer available to retry. Please upload the file again.');
-    }
-    const stored = await this.storage.getObjectBuffer(pre.object_key).catch(() => null);
+    const stored = pre.object_key
+      ? await this.storage.getObjectBuffer(pre.object_key).catch(() => null)
+      : null;
     if (!stored || stored.length === 0) {
-      throw apiError(HttpStatus.CONFLICT, 'reupload_required', 'The original file is no longer available to retry. Please upload the file again.');
+      // §15 Recovery from staged data if the raw object was already cleaned up
+      const stagedCount = await this.database.withTenant(
+        workspaceId,
+        async (tx) => {
+          const cnt = await one<{ n: number }>(
+            tx,
+            sql`SELECT count(*)::int AS n FROM knowledge_staged_units WHERE workspace_id = ${workspaceId} AND import_id = ${importId}`,
+          );
+          if (!cnt || cnt.n === 0) return 0;
+          await tx.execute(sql`UPDATE knowledge_imports SET status = 'processing', stage = 'validate', processing_pct = 80, error_code = NULL, error_message = NULL, updated_at = now()
+                               WHERE workspace_id = ${workspaceId} AND id = ${importId}`);
+          await this.validate(tx, workspaceId, importId);
+          return cnt.n;
+        },
+        { userId },
+      );
+      if (stagedCount === 0) {
+        throw apiError(HttpStatus.CONFLICT, 'reupload_required', 'The original file is no longer available to retry. Please upload the file again.');
+      }
+      return this.getView(workspaceId, userId, importId);
     }
 
     return this.database.withTenant(

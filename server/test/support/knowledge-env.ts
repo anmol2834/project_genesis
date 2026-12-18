@@ -46,6 +46,7 @@ Object.assign(process.env, {
   THROTTLE_LIMIT: '100000',
   AUTH_THROTTLE_LIMIT: '100000',
   INVITATION_THROTTLE_LIMIT: '100000',
+  MAIL_PROVIDER: 'console',
   OBSERVE_ENABLED: 'false',
   OTEL_SDK_DISABLED: 'true',
   SWAGGER_ENABLED: 'false',

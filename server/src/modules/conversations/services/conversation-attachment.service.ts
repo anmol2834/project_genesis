@@ -14,6 +14,10 @@ import { ConfigService } from '@nestjs/config';
 import { sql } from 'drizzle-orm';
 import { apiError } from '../../../common/utils/api-error.js';
 import { DatabaseService } from '../../../infrastructure/database/database.service.js';
+import {
+  type UploadChunkMeta,
+  receiveOrAssembleChunk,
+} from '../../../infrastructure/storage/chunked-upload.js';
 import { StorageService } from '../../../infrastructure/storage/storage.service.js';
 import { formatFromFileName, type SourceFormat } from '../../knowledge/domain/categories.js';
 import { audit, jsonb, one } from '../../knowledge/knowledge.db.js';
@@ -173,7 +177,13 @@ export class ConversationAttachmentService {
     );
   }
 
-  async uploadBytes(workspaceId: string, userId: string, attachmentId: string, buffer: Buffer) {
+  async uploadBytes(
+    workspaceId: string,
+    userId: string,
+    attachmentId: string,
+    buffer: Buffer,
+    chunkMeta: UploadChunkMeta | null = null,
+  ) {
     const row = await this.database.withTenant(workspaceId, (tx) =>
       one<{
         id: string;
@@ -199,41 +209,64 @@ export class ConversationAttachmentService {
     if (row.status !== 'granted' && row.status !== 'received') {
       throw apiError(HttpStatus.CONFLICT, 'attachment_already_finalized', `Attachment is already ${row.status}.`);
     }
-    if (buffer.byteLength <= 0 || buffer.byteLength > this.maxBytes) {
-      throw apiError(HttpStatus.PAYLOAD_TOO_LARGE, 'invalid_file_size', 'Attachment size is outside allowed bounds.');
+    const stage = await receiveOrAssembleChunk({
+      storage: this.storage,
+      objectKey: row.object_key,
+      declaredSize: Number(row.declared_size),
+      maxBytes: this.maxBytes,
+      body: buffer,
+      chunkMeta,
+    });
+    if (!stage.complete) {
+      return {
+        attachmentId,
+        status: 'chunk_received' as const,
+        chunkIndex: stage.chunkIndex,
+        chunkTotal: stage.chunkTotal,
+        receivedChunkBytes: stage.receivedChunkBytes,
+      };
     }
-    if (Number(row.declared_size) !== buffer.byteLength) {
-      throw apiError(
-        HttpStatus.UNPROCESSABLE_ENTITY,
-        'size_mismatch',
-        `Received ${buffer.byteLength} bytes, expected ${row.declared_size} bytes.`,
+
+    const fullBuffer = stage.buffer;
+    try {
+      if (fullBuffer.byteLength <= 0 || fullBuffer.byteLength > this.maxBytes) {
+        throw apiError(HttpStatus.PAYLOAD_TOO_LARGE, 'invalid_file_size', 'Attachment size is outside allowed bounds.');
+      }
+      if (Number(row.declared_size) !== fullBuffer.byteLength) {
+        throw apiError(
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          'size_mismatch',
+          `Received ${fullBuffer.byteLength} bytes, expected ${row.declared_size} bytes.`,
+        );
+      }
+      if (!signatureMatches(row.format, fullBuffer)) {
+        throw apiError(
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          'signature_mismatch',
+          `File bytes do not match declared .${row.format} format.`,
+        );
+      }
+      const digest = sha256(fullBuffer);
+      if (row.declared_sha256 && row.declared_sha256 !== digest) {
+        throw apiError(HttpStatus.UNPROCESSABLE_ENTITY, 'checksum_mismatch', 'Attachment SHA-256 does not match declared checksum.');
+      }
+
+      await this.storage.putObject(row.object_key, fullBuffer, row.content_type);
+
+      await this.database.withTenant(
+        workspaceId,
+        (tx) =>
+          tx.execute(sql`
+            UPDATE conversation_attachments
+            SET status = 'received', received_size = ${fullBuffer.byteLength}, received_sha256 = ${digest}, updated_at = now()
+            WHERE workspace_id = ${workspaceId} AND id = ${attachmentId}`),
+        { userId },
       );
-    }
-    if (!signatureMatches(row.format, buffer)) {
-      throw apiError(
-        HttpStatus.UNPROCESSABLE_ENTITY,
-        'signature_mismatch',
-        `File bytes do not match declared .${row.format} format.`,
-      );
-    }
-    const digest = sha256(buffer);
-    if (row.declared_sha256 && row.declared_sha256 !== digest) {
-      throw apiError(HttpStatus.UNPROCESSABLE_ENTITY, 'checksum_mismatch', 'Attachment SHA-256 does not match declared checksum.');
-    }
 
-    await this.storage.putObject(row.object_key, buffer, row.content_type);
-
-    await this.database.withTenant(
-      workspaceId,
-      (tx) =>
-        tx.execute(sql`
-          UPDATE conversation_attachments
-          SET status = 'received', received_size = ${buffer.byteLength}, received_sha256 = ${digest}, updated_at = now()
-          WHERE workspace_id = ${workspaceId} AND id = ${attachmentId}`),
-      { userId },
-    );
-
-    return { attachmentId, status: 'received' as const, receivedSize: buffer.byteLength, sha256: digest };
+      return { attachmentId, status: 'received' as const, receivedSize: fullBuffer.byteLength, sha256: digest };
+    } finally {
+      await stage.cleanupParts().catch(() => undefined);
+    }
   }
 
   async finalize(workspaceId: string, userId: string, attachmentId: string, requestId?: string): Promise<AttachmentRecord> {

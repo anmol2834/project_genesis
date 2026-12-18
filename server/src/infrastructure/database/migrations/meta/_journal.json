@@ -78,6 +78,13 @@
       "when": 1796543000000,
       "tag": "0010_invitation_otp_verification",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796543100000,
+      "tag": "0011_knowledge_scale_indexes",
+      "breakpoints": true
     }
   ]
 }

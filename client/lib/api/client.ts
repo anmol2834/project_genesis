@@ -277,87 +277,159 @@ export function apiRequest<T>(apiPath: string, init?: RequestInit): Promise<T> {
   return requestJson<T>(apiPath, init);
 }
 
+/** Keep each HTTP request <= 2 MiB so managed edge proxies (4.5 MB limits) never return 413. */
+const DEFAULT_UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024;
+const TRANSIENT_UPLOAD_STATUSES = new Set([0, 429, 502, 503, 504]);
+
 /**
  * Binary upload using XMLHttpRequest when available so large workbooks and
- * PDFs report true byte-level progress, with CSRF retry and cookie credentials.
+ * PDFs report true byte-level progress, with automatic 2 MiB chunking,
+ * transient retry, CSRF refresh, and cookie credentials.
  */
 export async function apiUploadBinary(
   apiPath: string,
   body: Blob,
   options: {
     contentType?: string;
+    chunkBytes?: number;
     onProgress?: (progress: { pct: number; loadedBytes: number; totalBytes: number }) => void;
   } = {},
-  retried = false,
 ): Promise<void> {
-  if (typeof XMLHttpRequest === "undefined") {
-    await requestJson(apiPath, {
-      method: "PUT",
-      body,
-      headers: { "Content-Type": options.contentType || "application/octet-stream" },
-    });
-    options.onProgress?.({ pct: 100, loadedBytes: body.size, totalBytes: body.size });
-    return;
-  }
+  const chunkBytes = Math.max(256 * 1024, options.chunkBytes ?? DEFAULT_UPLOAD_CHUNK_BYTES);
+  const contentType = options.contentType || "application/octet-stream";
 
-  const csrf = await getCsrfToken();
-  const url = buildProxyUrl(apiPath);
-
-  const runXhr = () =>
-    new Promise<{ status: number; bodyText: string; contentType: string }>((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open("PUT", url, true);
-      xhr.withCredentials = true;
-      xhr.setRequestHeader("Content-Type", options.contentType || "application/octet-stream");
-      if (csrf) xhr.setRequestHeader("x-csrf-token", csrf);
-
-      xhr.upload.onprogress = (event) => {
-        if (!event.lengthComputable || event.total <= 0) return;
-        const pct = Math.min(100, Math.max(0, Math.round((event.loaded / event.total) * 100)));
-        options.onProgress?.({ pct, loadedBytes: event.loaded, totalBytes: event.total });
-      };
-      xhr.onload = () => {
-        resolve({
-          status: xhr.status,
-          bodyText: xhr.responseText ?? "",
-          contentType: xhr.getResponseHeader("content-type") ?? "",
+  const sendSlice = async (
+    slice: Blob,
+    extraHeaders: Record<string, string>,
+    onSliceProgress: (loadedInSlice: number) => void,
+    csrfRetried = false,
+    transientAttempt = 0,
+  ): Promise<void> => {
+    if (typeof XMLHttpRequest === "undefined") {
+      try {
+        await requestJson(apiPath, {
+          method: "PUT",
+          body: slice,
+          headers: { "Content-Type": contentType, ...extraHeaders },
         });
-      };
-      xhr.onerror = () => reject(new ApiClientError(0, "Network error while uploading file."));
-      xhr.onabort = () => reject(new ApiClientError(0, "Upload was cancelled."));
-      xhr.send(body);
-    });
+        onSliceProgress(slice.size);
+        return;
+      } catch (error) {
+        if (
+          transientAttempt < 2 &&
+          ((error instanceof ApiClientError && TRANSIENT_UPLOAD_STATUSES.has(error.status)) ||
+            error instanceof TypeError)
+        ) {
+          await new Promise((r) => setTimeout(r, 750 * (transientAttempt + 1)));
+          return sendSlice(slice, extraHeaders, onSliceProgress, csrfRetried, transientAttempt + 1);
+        }
+        throw error;
+      }
+    }
 
-  const res = await runXhr();
-  if (res.status >= 200 && res.status < 300) {
+    const csrf = await getCsrfToken();
+    const url = buildProxyUrl(apiPath);
+
+    let res: { status: number; bodyText: string; contentType: string };
+    try {
+      res = await new Promise<{ status: number; bodyText: string; contentType: string }>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("PUT", url, true);
+        xhr.withCredentials = true;
+        xhr.setRequestHeader("Content-Type", contentType);
+        for (const [key, val] of Object.entries(extraHeaders)) {
+          xhr.setRequestHeader(key, val);
+        }
+        if (csrf) xhr.setRequestHeader("x-csrf-token", csrf);
+
+        xhr.upload.onprogress = (event) => {
+          if (!event.lengthComputable || event.total <= 0) return;
+          onSliceProgress(Math.min(slice.size, Math.round((event.loaded / event.total) * slice.size)));
+        };
+        xhr.onload = () => {
+          resolve({
+            status: xhr.status,
+            bodyText: xhr.responseText ?? "",
+            contentType: xhr.getResponseHeader("content-type") ?? "",
+          });
+        };
+        xhr.onerror = () => reject(new ApiClientError(0, "Network error while uploading file."));
+        xhr.onabort = () => reject(new ApiClientError(0, "Upload was cancelled."));
+        xhr.send(slice);
+      });
+    } catch (error) {
+      if (transientAttempt < 2 && error instanceof ApiClientError && error.status === 0) {
+        await new Promise((r) => setTimeout(r, 750 * (transientAttempt + 1)));
+        return sendSlice(slice, extraHeaders, onSliceProgress, csrfRetried, transientAttempt + 1);
+      }
+      throw error;
+    }
+
+    if (res.status >= 200 && res.status < 300) {
+      onSliceProgress(slice.size);
+      return;
+    }
+
+    let payload: unknown = res.bodyText;
+    if (res.contentType.includes("application/json")) {
+      try {
+        payload = JSON.parse(res.bodyText);
+      } catch {
+        /* keep raw text */
+      }
+    }
+    const message =
+      typeof payload === "object" &&
+      payload !== null &&
+      "message" in payload &&
+      typeof (payload as { message?: unknown }).message === "string"
+        ? (payload as { message: string }).message
+        : `Upload failed with status ${res.status}`;
+    const error = new ApiClientError(res.status, message, payload);
+    if (!csrfRetried && error.code === "csrf_invalid") {
+      resetCsrfToken();
+      return sendSlice(slice, extraHeaders, onSliceProgress, true, transientAttempt);
+    }
+    if (transientAttempt < 2 && TRANSIENT_UPLOAD_STATUSES.has(res.status)) {
+      await new Promise((r) => setTimeout(r, 750 * (transientAttempt + 1)));
+      return sendSlice(slice, extraHeaders, onSliceProgress, csrfRetried, transientAttempt + 1);
+    }
+    if (res.status === 401 || error.code === "workspace_not_found") {
+      for (const listener of listeners) listener(error);
+    }
+    throw error;
+  };
+
+  if (body.size <= chunkBytes) {
+    await sendSlice(body, {}, (loaded) => {
+      const total = Math.max(1, body.size);
+      const pct = Math.min(100, Math.max(0, Math.round((loaded / total) * 100)));
+      options.onProgress?.({ pct, loadedBytes: loaded, totalBytes: body.size });
+    });
     options.onProgress?.({ pct: 100, loadedBytes: body.size, totalBytes: body.size });
     return;
   }
 
-  let payload: unknown = res.bodyText;
-  if (res.contentType.includes("application/json")) {
-    try {
-      payload = JSON.parse(res.bodyText);
-    } catch {
-      /* keep raw text */
-    }
+  const totalChunks = Math.ceil(body.size / chunkBytes);
+  for (let i = 0; i < totalChunks; i += 1) {
+    const start = i * chunkBytes;
+    const end = Math.min(body.size, start + chunkBytes);
+    const chunkBlob = body.slice(start, end);
+    await sendSlice(
+      chunkBlob,
+      {
+        "X-Upload-Chunk-Index": String(i),
+        "X-Upload-Chunk-Total": String(totalChunks),
+        "X-Upload-Total-Bytes": String(body.size),
+      },
+      (loadedInSlice) => {
+        const loadedBytes = Math.min(body.size, start + loadedInSlice);
+        const pct = Math.min(100, Math.max(0, Math.round((loadedBytes / body.size) * 100)));
+        options.onProgress?.({ pct, loadedBytes, totalBytes: body.size });
+      },
+    );
   }
-  const message =
-    typeof payload === "object" &&
-    payload !== null &&
-    "message" in payload &&
-    typeof (payload as { message?: unknown }).message === "string"
-      ? (payload as { message: string }).message
-      : `Upload failed with status ${res.status}`;
-  const error = new ApiClientError(res.status, message, payload);
-  if (!retried && error.code === "csrf_invalid") {
-    resetCsrfToken();
-    return apiUploadBinary(apiPath, body, options, true);
-  }
-  if (res.status === 401 || error.code === "workspace_not_found") {
-    for (const listener of listeners) listener(error);
-  }
-  throw error;
+  options.onProgress?.({ pct: 100, loadedBytes: body.size, totalBytes: body.size });
 }
 
 export function fetchHealthStatus(): Promise<HealthLiveResponse> {

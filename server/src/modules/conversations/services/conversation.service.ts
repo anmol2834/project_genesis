@@ -361,7 +361,20 @@ export class ConversationService {
                 'This requestId belongs to another user.',
               );
             }
-            if (existingClaim.request_hash !== preThreadHash) {
+            const replayNoThreadHash = input.threadId
+              ? sha256(
+                  JSON.stringify([null, input.message, input.attachmentIds, effectiveAudience, input.parentTurnId ?? null]),
+                )
+              : null;
+            const hashMatches =
+              existingClaim.request_hash === preThreadHash ||
+              Boolean(
+                input.threadId &&
+                existingClaim.thread_id === input.threadId &&
+                replayNoThreadHash !== null &&
+                existingClaim.request_hash === replayNoThreadHash,
+              );
+            if (!hashMatches) {
               throw apiError(
                 HttpStatus.CONFLICT,
                 'idempotency_key_reused',

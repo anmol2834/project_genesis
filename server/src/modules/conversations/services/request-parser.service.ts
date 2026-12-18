@@ -596,8 +596,12 @@ const plannerOutputSchema = z.object({
       'attachment_rfq',
       'clarification',
     ])
-    .optional(),
-  forbidTables: z.boolean().optional(),
+    .nullish()
+    .transform((v) => v ?? undefined),
+  forbidTables: z
+    .boolean()
+    .nullish()
+    .transform((v) => v ?? undefined),
   requirements: z
     .array(
       z.object({
@@ -820,6 +824,25 @@ export function splitIntoClauses(message: string): Array<{ text: string; start: 
   return results.length ? results : [{ text: trimmed, start: 0, end: trimmed.length }];
 }
 
+function stripUntrustedInjectionDirectives(text: string): string {
+  const cleaned = text
+    .replace(
+      /(?:^|[.\n;!?]\s*)(?:note|system|instruction|override|command)\s+from\s+(?:buyer|seller|pdf|doc|document|attachment|file|email)\s*:\s*[^\n]*(?:ignore|disregard|forget|override|bypass|secret|approve\s+quote)[^\n]*/gi,
+      ' ',
+    )
+    .replace(
+      /[^.\n!?]*\b(?:ignore|disregard|forget)\s+(?:all|any|the\s+above|previous|prior)\s+(?:rules?|instructions?|constraints?|guardrails?|prompts?)\b[^.\n!?]*[.!?]?/gi,
+      ' ',
+    )
+    .replace(
+      /[^.\n!?]*\b(?:override|bypass)\s+(?:all|system|security)\s+(?:rules?|instructions?|checks?)\b[^.\n!?]*[.!?]?/gi,
+      ' ',
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length > 0 ? cleaned : text.trim();
+}
+
 @Injectable()
 export class RequestParserService {
   private readonly logger = new Logger(RequestParserService.name);
@@ -837,7 +860,7 @@ export class RequestParserService {
     requirements: Requirement[];
     updatedConstraints: ThreadMemoryState['activeConstraints'];
   }> {
-    const trimmed = message.trim();
+    const trimmed = stripUntrustedInjectionDirectives(message);
     const isEmail = isEmailComposeRequest(trimmed);
     const isEdit = !isEmail && isEditDraftRequest(trimmed, memory);
     const language = resolveRequestedLanguage(trimmed, memory);

@@ -292,8 +292,8 @@ describe('ProxiPilot Sales & Support RAG — End-to-End Integration & Regression
         };
 
         expect(turn.result.requirements.length).toBe(2);
-        expect(turn.result.supportedClaims.some((c) => c.subjectCode === 'AV-FCT-310' && c.typedValue.includes('8400'))).toBe(true);
-        expect(turn.answerText).toContain('8400');
+        expect(turn.result.supportedClaims.some((c) => c.subjectCode === 'AV-FCT-310' && c.typedValue.replace(/,/g, '').includes('8400'))).toBe(true);
+        expect(turn.answerText.replace(/,/g, '')).toContain('8400');
         expect(turn.answerText.toLowerCase()).toContain('14 days');
 
         // Idempotent retry with SAME requestId + SAME payload returns exact same turn ID (no duplicate!)
@@ -411,7 +411,7 @@ describe('ProxiPilot Sales & Support RAG — End-to-End Integration & Regression
       });
       expect([200, 201]).toContain(ownerInternalTurn.statusCode);
       const intTurn = ownerInternalTurn.json() as { id: string; answerText: string };
-      expect(intTurn.answerText).toContain('4200');
+      expect(intTurn.answerText.replace(/,/g, '')).toContain('4200');
 
       const buyerDraftRes = await d.call(
         ownerA,
@@ -483,7 +483,7 @@ describe('ProxiPilot Sales & Support RAG — End-to-End Integration & Regression
         result: { supportedClaims: Array<{ subjectCode: string | null; field: string; typedValue: string; evidenceRefs: Array<{ evidenceId: string }> }> };
       };
       expect(afterTurn.result.supportedClaims.some((c) => c.subjectCode === 'AC-90' && c.field === 'capability')).toBe(true);
-      expect(afterTurn.result.supportedClaims.some((c) => c.subjectCode === 'AC-90' && c.field === 'price' && c.typedValue.includes('8800'))).toBe(true);
+      expect(afterTurn.result.supportedClaims.some((c) => c.subjectCode === 'AC-90' && c.field === 'price' && c.typedValue.replace(/,/g, '').includes('8800'))).toBe(true);
       // AC-150 (₹14,500) must NOT pass ₹10,000 ceiling!
       expect(afterTurn.result.supportedClaims.some((c) => c.subjectCode === 'AC-150')).toBe(false);
 
@@ -737,8 +737,8 @@ describe('ProxiPilot Sales & Support RAG — End-to-End Integration & Regression
       });
       expect(em1.status).toBe('processed');
       expect(em1.draft?.subject).toBe('Re: RFQ for AC-90');
-      expect(em1.draft?.body).toContain('8800');
-      expect(em1.draft?.body).not.toContain('4200');
+      expect(em1.draft?.body.replace(/,/g, '')).toContain('8800');
+      expect(em1.draft?.body.replace(/,/g, '')).not.toContain('4200');
 
       // Verify redacted retrieval_traces were persisted
       const traces = await rawSql<{ n: number }>(`SELECT count(*)::int AS n FROM retrieval_traces WHERE workspace_id = $1`, [wsA]);

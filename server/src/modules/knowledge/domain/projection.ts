@@ -89,13 +89,13 @@ export function contentHash(content: string): string {
 }
 
 /** Splits one oversized sentence on whitespace (or hard, for unbroken text). */
-function hardSplit(text: string): string[] {
+function hardSplit(text: string, maxChars = MAX_CHUNK_CHARS): string[] {
   const out: string[] = [];
   let rest = text.trim();
-  while (rest.length > MAX_CHUNK_CHARS) {
-    const window = rest.slice(0, MAX_CHUNK_CHARS);
+  while (rest.length > maxChars) {
+    const window = rest.slice(0, maxChars);
     const cut = window.lastIndexOf(' ');
-    const at = cut > MAX_CHUNK_CHARS * 0.5 ? cut : MAX_CHUNK_CHARS;
+    const at = cut > maxChars * 0.5 ? cut : maxChars;
     out.push(rest.slice(0, at).trim());
     rest = rest.slice(at).trim();
   }
@@ -104,16 +104,16 @@ function hardSplit(text: string): string[] {
 }
 
 /**
- * Every piece is at most MAX_CHUNK_CHARS: split on line / sentence ends first,
+ * Every piece is at most maxChars: split on line / sentence ends first,
  * then on whitespace, so no single chunk can exceed the embedding input limit.
  */
-export function splitLong(text: string): string[] {
-  if (text.length <= MAX_CHUNK_CHARS) return [text];
+export function splitLong(text: string, maxChars = MAX_CHUNK_CHARS): string[] {
+  if (text.length <= maxChars) return [text];
   const parts: string[] = [];
   let current = '';
-  const sentences = text.split(/(?<=[.!?।])\s+|\n+/).flatMap((s) => (s.length > MAX_CHUNK_CHARS ? hardSplit(s) : [s]));
+  const sentences = text.split(/(?<=[.!?।])\s+|\n+/).flatMap((s) => (s.length > maxChars ? hardSplit(s, maxChars) : [s]));
   for (const sentence of sentences) {
-    if (current && current.length + 1 + sentence.length > MAX_CHUNK_CHARS) {
+    if (current && current.length + 1 + sentence.length > maxChars) {
       parts.push(current.trim());
       current = '';
     }
@@ -121,6 +121,98 @@ export function splitLong(text: string): string[] {
   }
   if (current.trim()) parts.push(current.trim());
   return parts;
+}
+
+export type SemanticFacet =
+  | 'specifications'
+  | 'applications'
+  | 'restrictions'
+  | 'service_scope'
+  | 'details';
+
+const FACET_ORDER: SemanticFacet[] = [
+  'service_scope',
+  'specifications',
+  'applications',
+  'restrictions',
+  'details',
+];
+
+const FACET_HEADINGS: Record<SemanticFacet, string> = {
+  service_scope: 'Service scope & delivery',
+  specifications: 'Technical specifications',
+  applications: 'Applications & compatibility',
+  restrictions: 'Restrictions & exclusions',
+  details: 'Additional details',
+};
+
+function classifyFactFacet(fact: ProjectionFact): SemanticFacet {
+  const k = fact.fieldKey.toLowerCase();
+  const l = fact.label.toLowerCase();
+  if (/exclusion|restrict|limit|warning|prohibit|not_included|not_supported|caution|caveat/.test(k) || /exclusion|restrict|not included|limitation/.test(l)) {
+    return 'restrictions';
+  }
+  if (/compatib|application|use_case|industry|suitable|environment|mounting|install/.test(k) || /compatib|application|suitable|mounting|use case/.test(l)) {
+    return 'applications';
+  }
+  if (k.startsWith('service.') || k.startsWith('order.') || /delivery|lead_time|sla|turnaround|warranty|coverage|area|location|eligibility/.test(k)) {
+    return 'service_scope';
+  }
+  if (k.startsWith('details.') || k.startsWith('attr.') || k.startsWith('product.') || /spec|power|watt|volt|capacity|dimension|size|weight|material|speed|duration|grade|noise|ip_rating/.test(k)) {
+    return 'specifications';
+  }
+  return 'details';
+}
+
+interface IndexedLineEntry {
+  text: string;
+  link: ChunkEvidenceLink | null;
+}
+
+/**
+ * Splits structured facet lines into token/char-bounded chunks while preserving
+ * exact evidence links even when a single long fact spans multiple chunks.
+ */
+function packLinesIntoChunks(
+  entries: IndexedLineEntry[],
+  maxBodyChars: number,
+): Array<{ text: string; links: ChunkEvidenceLink[] }> {
+  if (!entries.length) return [{ text: '', links: [] }];
+  const chunks: Array<{ text: string; links: ChunkEvidenceLink[] }> = [];
+  let currentLines: string[] = [];
+  let currentLen = 0;
+  let currentLinks: ChunkEvidenceLink[] = [];
+
+  const flush = () => {
+    if (!currentLines.length) return;
+    chunks.push({ text: currentLines.join('\n').trim(), links: currentLinks });
+    currentLines = [];
+    currentLen = 0;
+    currentLinks = [];
+  };
+
+  for (const entry of entries) {
+    if (entry.text.length > maxBodyChars) {
+      flush();
+      const pieces = splitLong(entry.text, maxBodyChars);
+      for (const piece of pieces) {
+        chunks.push({
+          text: piece,
+          links: entry.link ? [entry.link] : [],
+        });
+      }
+      continue;
+    }
+    const added = currentLen === 0 ? entry.text.length : entry.text.length + 1;
+    if (currentLines.length > 0 && currentLen + added > maxBodyChars) {
+      flush();
+    }
+    currentLines.push(entry.text);
+    currentLen += currentLines.length === 1 ? entry.text.length : entry.text.length + 1;
+    if (entry.link) currentLinks.push(entry.link);
+  }
+  flush();
+  return chunks.length ? chunks : [{ text: '', links: [] }];
 }
 
 export function buildChunks(entity: ProjectionEntity): ChunkDraft[] {
@@ -152,43 +244,66 @@ export function buildChunks(entity: ProjectionEntity): ChunkDraft[] {
     if (excludedCaps.length) {
       head.push(`Excludes: ${excludedCaps.slice(0, 6).map((c) => c.label).join(', ')}`);
     }
+    const derivedHints = entity.attributes.derivedSearchHints;
+    if (Array.isArray(derivedHints) && derivedHints.length) {
+      head.push(
+        `Search hints (derived, non-authoritative): ${derivedHints
+          .slice(0, 8)
+          .map((h) => String(h).slice(0, 60))
+          .join(', ')}`,
+      );
+    }
 
-    const lineEntries: Array<{ text: string; link: ChunkEvidenceLink | null }> = facts.map((fact) => {
+    const byFacet = new Map<SemanticFacet, IndexedLineEntry[]>();
+    for (const fact of facts) {
       const qualifier = fact.qualifier && fact.qualifier !== 'exact' ? ` (${fact.qualifier.replace('_', ' ')})` : '';
       const conditions = Object.entries(fact.conditions ?? {})
         .filter(([k]) => k !== 'appliesToClause' && k !== 'heading')
         .map(([k, v]) => `${k}: ${String(v)}`)
         .join('; ');
-      return {
+      const facet = classifyFactFacet(fact);
+      const bucket = byFacet.get(facet) ?? [];
+      bucket.push({
         text: `${fact.label}: ${fact.display}${qualifier}${conditions ? ` [${conditions}]` : ''}`,
         link: {
           factId: fact.factId ?? null,
           fieldKey: fact.fieldKey,
           evidenceId: fact.evidenceId,
         },
-      };
-    });
+      });
+      byFacet.set(facet, bucket);
+    }
+
+    const lineEntries: IndexedLineEntry[] = [];
+    const activeFacets = FACET_ORDER.filter((f) => (byFacet.get(f)?.length ?? 0) > 0);
+    for (const facet of activeFacets) {
+      const entries = byFacet.get(facet) ?? [];
+      if (activeFacets.length > 1) {
+        lineEntries.push({ text: `[${FACET_HEADINGS[facet]}]`, link: null });
+      }
+      lineEntries.push(...entries);
+    }
     if (entity.kind === 'brand_block' && entity.attributes.samplePriceNote) {
       lineEntries.push({ text: String(entity.attributes.samplePriceNote), link: null });
     }
-    const body = lineEntries.map((l) => l.text).join('\n');
-    const pieces = splitLong(body);
-    pieces.forEach((piece, index) => {
-      const content = `${head.join('\n')}\n${piece}`.trim();
+
+    const headText = head.join('\n').trim();
+    const maxBodyChars = Math.max(400, MAX_CHUNK_CHARS - headText.length - 1);
+    const packed = packLinesIntoChunks(lineEntries, maxBodyChars);
+
+    packed.forEach((piece, index) => {
+      const content = piece.text ? `${headText}\n${piece.text}`.trim() : headText;
       const pieceLinks: ChunkEvidenceLink[] = [];
       const seen = new Set<string>();
       if (entity.evidenceId) {
         seen.add(`entity|${entity.evidenceId}`);
         pieceLinks.push({ factId: null, fieldKey: '_entity', evidenceId: entity.evidenceId });
       }
-      for (const entry of lineEntries) {
-        if (!entry.link) continue;
-        if (pieces.length === 1 || piece.includes(entry.text.slice(0, 60))) {
-          const k = `${entry.link.fieldKey ?? ''}|${entry.link.evidenceId}`;
-          if (!seen.has(k)) {
-            seen.add(k);
-            pieceLinks.push(entry.link);
-          }
+      for (const link of piece.links) {
+        const k = `${link.fieldKey ?? ''}|${link.evidenceId}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          pieceLinks.push(link);
         }
       }
       for (const cap of entity.capabilities ?? []) {

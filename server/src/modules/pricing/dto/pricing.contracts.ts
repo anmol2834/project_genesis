@@ -74,7 +74,7 @@ export type PriceSelectionOutcome =
       reason: string;
     };
 
-const PUBLIC_PRICE_LIST_RE = /^(default|standard|public|list|mrp|retail|general|base)$/i;
+const PUBLIC_PRICE_LIST_RE = /^(default|standard|public|list|list_mrp|mrp|retail|general|base|catalog|rate_card|dealer_net)$/i;
 const RESTRICTED_SCOPE_RE = /(partner|dealer|distributor|vip|contract|enterprise|reseller|internal|wholesale|special)/i;
 
 /**

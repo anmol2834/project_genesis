@@ -215,7 +215,7 @@ export function SmartUploadPanel({ canUpload }: { canUpload: boolean }) {
             fileName: item.file.name,
             fileSizeBytes: item.file.size,
             categorySlug: item.categorySlug,
-            importId: res.importRun?.importId ?? null,
+            importId: res.importRun?.importId ?? res.importId ?? null,
             sourceId: res.source.sourceId,
           };
         }
@@ -239,7 +239,7 @@ export function SmartUploadPanel({ canUpload }: { canUpload: boolean }) {
               uploadedBytes: primaryResult.fileSizeBytes,
               importId: primaryResult.importId,
               sourceId: primaryResult.sourceId,
-              directComplete: !primaryResult.importId,
+              directComplete: !primaryResult.importId && !primaryResult.sourceId,
               uploadError: null,
             }
           : prev,

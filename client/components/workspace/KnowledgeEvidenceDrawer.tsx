@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type { EvidenceReference } from "@/lib/knowledge/contracts";
 import { useKnowledgeContext } from "@/lib/knowledge/KnowledgeProvider";
+import { humanizeFieldKey } from "@/lib/knowledge/field-schema";
 import { VisibilityBadge } from "./knowledge-ui";
 
 function formatReviewedAt(value: string | null | undefined): string {
@@ -65,7 +66,7 @@ function EvidenceBody({
             {evidence.pageNumber !== undefined
               ? ` · Page ${evidence.pageNumber}`
               : ""}
-            {evidence.fieldKey ? ` · ${evidence.fieldKey}` : ""}
+            {evidence.fieldKey ? ` · ${humanizeFieldKey(evidence.fieldKey)}` : ""}
           </p>
         </div>
         {onClose && (

@@ -39,10 +39,29 @@ export interface NormalizedValue {
 }
 
 const UNKNOWN_TOKENS = new Set([
-  'na', 'n/a', 'n.a.', 'tbd', 'tba', '?', 'unknown', 'not known', 'on request', 'poa', 'price on request',
-  'as per actual', 'as per actuals', 'nil?', 'pending',
+  'na',
+  'n/a',
+  'n.a.',
+  'not applicable',
+  'unavailable',
+  'not available',
+  'discontinued',
+  'tbd',
+  'tba',
+  '?',
+  'unknown',
+  'not known',
+  'on request',
+  'poa',
+  'price on request',
+  'as per actual',
+  'as per actuals',
+  'nil?',
+  'pending',
 ]);
 const BLANK_TOKENS = new Set(['', '-', '--', '—', '–']);
+const OUT_OF_STOCK_RE = /^(?:out\s+of\s+stock|oos|no\s+stock|stock\s+out|zero\s+stock|nil\s+stock)$/i;
+const CONDITIONAL_MIN_QTY_RE = /(?:if\s+ordered|for|on|above|min(?:imum)?\s*qty\.?)\s*(\d+(?:,\d+)*)\s*\+?\s*(?:units?|pcs?|nos?)?/i;
 
 function empty(display: string): NormalizedValue {
   return {
@@ -247,8 +266,16 @@ export function parseMoney(raw: string | null | undefined): NormalizedValue {
     note: tax,
   };
   if (/\b(free|no charge|complimentary)\b/i.test(display)) return { ...base, state: 'zero', numeric: '0' };
+  const condMatch = CONDITIONAL_MIN_QTY_RE.exec(display);
+  const condNote = condMatch
+    ? `Conditional price (${condMatch[0].trim()})`
+    : /\bunder\s+specified\s+conditions\b|\bsubject\s+to\b/i.test(display)
+      ? 'Conditional rate (under specified conditions)'
+      : null;
+  if (condNote && !base.note) base.note = condNote;
   let work = display
     .replace(TAX_RE, ' ')
+    .replace(CONDITIONAL_MIN_QTY_RE, ' ')
     .replace(/\/-\s*$/, '')
     .replace(/(\/|\bper\s+)[a-z. ]+$/i, '')
     .replace(/(\d)\s*L\b/g, '$1 lakh');
@@ -288,27 +315,58 @@ export function parsePercent(raw: string | null | undefined): NormalizedValue {
 
 const UNIT_RE = /([a-zA-Z][a-zA-Z.\s/]*)$/;
 
-/** Quantities keep their unit; "48" stays 48 with unit null (never guessed). */
+function canonicalizeMeasure(value: string, unit: string | null): { numeric: string; unit: string | null } {
+  if (!unit) return { numeric: value, unit: null };
+  const u = unit.trim().toLowerCase().replace(/\.+$/, '');
+  const d = new Decimal(value);
+  if (u === 'kg' || u === 'kgs' || u === 'kilogram' || u === 'kilograms') {
+    return { numeric: d.times(1000).toString(), unit: 'g' };
+  }
+  if (u === 'l' || u === 'ltr' || u === 'ltrs' || u === 'liter' || u === 'liters' || u === 'litre' || u === 'litres') {
+    return { numeric: d.times(1000).toString(), unit: 'ml' };
+  }
+  if (u === 'cm' || u === 'centimeter' || u === 'centimeters') {
+    return { numeric: d.times(10).toString(), unit: 'mm' };
+  }
+  if (u === 'm' || u === 'mtr' || u === 'mtrs' || u === 'meter' || u === 'meters' || u === 'metre' || u === 'metres') {
+    return { numeric: d.times(1000).toString(), unit: 'mm' };
+  }
+  if (u === 'g' || u === 'gm' || u === 'gms' || u === 'gram' || u === 'grams') return { numeric: value, unit: 'g' };
+  if (u === 'ml' || u === 'milliliter' || u === 'millilitre') return { numeric: value, unit: 'ml' };
+  if (u === 'mm' || u === 'millimeter' || u === 'millimetre') return { numeric: value, unit: 'mm' };
+  return { numeric: value, unit: u };
+}
+
+/** Quantities keep their unit and normalize canonical mass/volume/length units; "48" stays 48 with unit null. */
 export function parseQuantity(raw: string | null | undefined): NormalizedValue {
   const display = (raw ?? '').trim();
   const pre = preclassify(display);
   if (pre === 'blank') return empty(display);
+  if (OUT_OF_STOCK_RE.test(display)) {
+    return { ...empty(display), state: 'zero', numeric: '0', qualifier: 'exact', note: 'Out of stock' };
+  }
   if (pre === 'unknown') return { ...empty(display), state: 'unknown', note: `Source says "${display}"` };
   const base = { ...empty(display), qualifier: 'exact' as Qualifier };
+  if (/\b(up\s*to|upto|max(?:imum)?|at most)\b/i.test(display)) base.qualifier = 'up_to';
+  else if (/\b(at least|min(?:imum)?|not less than)\b/i.test(display)) base.qualifier = 'min';
+  else if (/\b(approx(?:imately)?|around|about)\b|~/i.test(display)) base.qualifier = 'approx';
   const unitMatch = UNIT_RE.exec(display.replace(/\d/g, (d) => d));
-  const unit = unitMatch && /\d/.test(display) ? unitMatch[1].trim().toLowerCase() || null : null;
+  const rawUnit = unitMatch && /\d/.test(display) ? unitMatch[1].trim().toLowerCase() || null : null;
   const range = RANGE_RE.exec(display);
   if (range) {
-    const lo = parseDecimal(range[1]);
-    const hi = parseDecimal(range[2]);
-    if (lo !== null && hi !== null) {
-      return { ...base, state: 'value', qualifier: 'range', rangeMin: lo, rangeMax: hi, minInclusive: true, maxInclusive: true, unit };
+    const loRaw = parseDecimal(range[1]);
+    const hiRaw = parseDecimal(range[2]);
+    if (loRaw !== null && hiRaw !== null) {
+      const lo = canonicalizeMeasure(loRaw, rawUnit);
+      const hi = canonicalizeMeasure(hiRaw, rawUnit);
+      return { ...base, state: 'value', qualifier: 'range', rangeMin: lo.numeric, rangeMax: hi.numeric, minInclusive: true, maxInclusive: true, unit: lo.unit };
     }
   }
-  const numeric = parseDecimal(display);
-  if (numeric === null) return { ...base, state: 'invalid', note: `"${display}" is not a quantity` };
-  if (new Decimal(numeric).isNegative()) return { ...base, state: 'invalid', note: 'Negative quantity' };
-  return withNumeric({ ...base, unit }, numeric);
+  const numericRaw = parseDecimal(display);
+  if (numericRaw === null) return { ...base, state: 'invalid', note: `"${display}" is not a quantity` };
+  if (new Decimal(numericRaw).isNegative()) return { ...base, state: 'invalid', note: 'Negative quantity' };
+  const conv = canonicalizeMeasure(numericRaw, rawUnit);
+  return withNumeric({ ...base, unit: conv.unit }, conv.numeric);
 }
 
 export function parseInteger(raw: string | null | undefined): NormalizedValue {

@@ -144,7 +144,7 @@ export async function configureApp(app: NestFastifyApplication): Promise<void> {
 
   if (globalPrefix.length > 0) {
     app.setGlobalPrefix(globalPrefix, {
-      exclude: ['health', 'ready', 'docs', 'docs-json'],
+      exclude: ['health', 'health/knowledge', 'ready', 'docs', 'docs-json'],
     });
   }
 

@@ -62,7 +62,7 @@ describe('ProxiPilot Section 10 Acceptance: Chat-to-Quotation & 20 Templates (Re
     title: string;
     price: string;
     role?: 'complete_equipment' | 'spare_part' | 'accessory' | 'component' | 'complete_offering';
-    roleReviewState?: 'verified' | 'proposed';
+    roleReviewState?: 'approved' | 'proposed';
     stock?: { qty: string; hoursAgo?: number; freshnessHours?: number; location?: string; kind?: 'stock_sellable' | 'stock_physical' };
   }): Promise<string> {
     const evId = randomUUID();
@@ -90,21 +90,35 @@ describe('ProxiPilot Section 10 Acceptance: Chat-to-Quotation & 20 Templates (Re
       [pEvId, wsA, srcA, verA, spec.price, `₹${spec.price}`],
     );
     await admin.query(
-      `INSERT INTO knowledge_facts (workspace_id, entity_id, category_slug, fact_key, value_type, value_numeric, value_text, currency, unit, visibility, source_version_id, evidence_id, status)
-       VALUES ($1, $2, 'products-services', 'price', 'currency', $3, $4, 'INR', 'unit', 'buyer_facing', $5, $6, 'active')`,
-      [wsA, entId, spec.price, `₹${spec.price}`, verA, pEvId],
+      `INSERT INTO knowledge_facts (workspace_id, entity_id, field_key, value_state, value_text, value_numeric, currency, unit, visibility, is_current, source_version_id, evidence_id)
+       VALUES ($1, $2, 'price.dealer_net', 'value', $3, $4::numeric, 'INR', 'unit', 'buyer_facing', true, $5, $6)`,
+      [wsA, entId, `₹${spec.price}`, spec.price, verA, pEvId],
     );
     await admin.query(
-      `INSERT INTO knowledge_price_observations (workspace_id, entity_id, source_version_id, evidence_id, price_kind, price_list_scope, amount, currency, basis, value_state, visibility, status)
-       VALUES ($1, $2, $3, $4, 'standard', 'default', $5, 'INR', 'per_unit', 'priced', 'buyer_facing', 'active')`,
-      [wsA, entId, verA, pEvId, spec.price],
+      `INSERT INTO knowledge_commercial_observations (workspace_id, entity_id, observation_kind, value_state, amount, currency, basis, price_list_scope, observed_at, visibility, is_current, source_version_id, evidence_id)
+       VALUES ($1, $2, 'price', 'value', $3::numeric, 'INR', 'per_unit', 'standard', now(), 'buyer_facing', true, $4, $5)`,
+      [wsA, entId, spec.price, verA, pEvId],
     );
     if (spec.role) {
+      const conceptId = randomUUID();
       await admin.query(
-        `INSERT INTO entity_capabilities (workspace_id, entity_id, role, capability_label, review_state, confidence)
-         VALUES ($1, $2, $3, $4, $5, 0.95)
+        `INSERT INTO capability_concepts (id, workspace_id, concept_key, label, task, object_noun, review_state)
+         VALUES ($1, $2, $3, $4, $4, 'product', $5)
+         ON CONFLICT (workspace_id, concept_key) DO UPDATE SET updated_at = now()
+         RETURNING id`,
+        [conceptId, wsA, `qa:${spec.code.toLowerCase()}`, spec.title, spec.roleReviewState ?? 'approved'],
+      );
+      const cidRow = (
+        await admin.query<{ id: string }>(
+          `SELECT id FROM capability_concepts WHERE workspace_id = $1 AND concept_key = $2`,
+          [wsA, `qa:${spec.code.toLowerCase()}`],
+        )
+      ).rows[0];
+      await admin.query(
+        `INSERT INTO entity_capabilities (workspace_id, entity_id, concept_id, role, polarity, source_version_id, evidence_id, review_state)
+         VALUES ($1, $2, $3, $4, 'supports', $5, $6, $7)
          ON CONFLICT DO NOTHING`,
-        [wsA, entId, spec.role, spec.title, spec.roleReviewState ?? 'verified'],
+        [wsA, entId, cidRow.id, spec.role, verA, evId, spec.roleReviewState ?? 'approved'],
       );
     }
     if (spec.stock) {
@@ -116,15 +130,43 @@ describe('ProxiPilot Section 10 Acceptance: Chat-to-Quotation & 20 Templates (Re
         [sEvId, wsA, srcA, verA, spec.stock.qty],
       );
       await admin.query(
-        `INSERT INTO knowledge_facts (workspace_id, entity_id, category_slug, fact_key, value_type, value_numeric, value_text, unit, qualifier, visibility, source_version_id, evidence_id, observed_at, status)
-         VALUES ($1, $2, 'products-services', $3, 'number', $4, $4, 'unit', $5, 'buyer_facing', $6, $7, $8, 'active')`,
-        [wsA, entId, spec.stock.kind ?? 'stock_sellable', spec.stock.qty, spec.stock.location ?? 'default', verA, sEvId, observedAt],
+        `INSERT INTO knowledge_commercial_observations (
+           workspace_id, entity_id, observation_kind, value_state, quantity, unit, location, reservations_deducted,
+           observed_at, visibility, is_current, source_version_id, evidence_id
+         ) VALUES ($1, $2, $3, 'value', $4::numeric, 'unit', $5, $6, $7, 'buyer_facing', true, $8, $9)`,
+        [
+          wsA,
+          entId,
+          spec.stock.kind ?? 'stock_sellable',
+          spec.stock.qty,
+          spec.stock.location ?? 'default',
+          (spec.stock.kind ?? 'stock_sellable') === 'stock_sellable',
+          observedAt,
+          verA,
+          sEvId,
+        ],
+      );
+      const obsId = randomUUID();
+      await admin.query(
+        `INSERT INTO stock_verification_observations (id, workspace_id, entity_id, variant_code, location, basis, unit, quantity, source_kind, freshness_hours, idempotency_key, verified_at)
+         VALUES ($1, $2, $3, $4, $5, 'available_to_sell', 'units', $6::numeric, 'manual_staff', $7, $8, $9)`,
+        [
+          obsId,
+          wsA,
+          entId,
+          spec.code,
+          spec.stock.location ?? 'default',
+          spec.stock.qty,
+          spec.stock.freshnessHours ?? 24,
+          `seed-obs-${entId}`,
+          observedAt,
+        ],
       );
       await admin.query(
-        `INSERT INTO stock_current_projections (workspace_id, entity_id, location, basis, unit, available_quantity, source_kind, verified_at, freshness_hours, revision)
-         VALUES ($1, $2, $3, 'available_to_sell', 'unit', $4, 'manual_staff', $5, $6, 1)
-         ON CONFLICT (workspace_id, entity_id, location, basis) DO UPDATE SET available_quantity = EXCLUDED.available_quantity, verified_at = EXCLUDED.verified_at, freshness_hours = EXCLUDED.freshness_hours`,
-        [wsA, entId, spec.stock.location ?? 'default', spec.stock.qty, observedAt, spec.stock.freshnessHours ?? 24],
+        `INSERT INTO stock_current_projections (workspace_id, entity_id, location, basis, unit, quantity, source_kind, verified_at, observation_id, freshness_hours, revision)
+         VALUES ($1, $2, $3, 'available_to_sell', 'units', $4::numeric, 'manual_staff', $5, $6, $7, 1)
+         ON CONFLICT (workspace_id, entity_id, location, basis) DO UPDATE SET quantity = EXCLUDED.quantity, verified_at = EXCLUDED.verified_at, observation_id = EXCLUDED.observation_id, freshness_hours = EXCLUDED.freshness_hours`,
+        [wsA, entId, spec.stock.location ?? 'default', spec.stock.qty, observedAt, obsId, spec.stock.freshnessHours ?? 24],
       );
     }
     seededIds[spec.code] = entId;
@@ -135,6 +177,7 @@ describe('ProxiPilot Section 10 Acceptance: Chat-to-Quotation & 20 Templates (Re
     admin = new Pool({ connectionString: process.env.MIGRATION_DATABASE_URL });
     const migDir = resolve(import.meta.dirname, '..', 'src', 'infrastructure', 'database', 'migrations');
     await migrate(drizzle(admin), { migrationsFolder: migDir });
+    await admin.query(`TRUNCATE users, workspaces, sessions, login_transactions, audit_events, workspace_invitations CASCADE`);
 
     const mod = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = mod.createNestApplication(createFastifyAdapter());
@@ -146,7 +189,6 @@ describe('ProxiPilot Section 10 Acceptance: Chat-to-Quotation & 20 Templates (Re
     d = new Driver(app, issuer);
 
     ownerA = await d.signIn(person('qa-owner-a'));
-    memberA = await d.signIn(person('qa-member-a'));
     ownerB = await d.signIn(person('qa-owner-b'));
 
     const createdA = await d.createWorkspace(ownerA, `QA Quote Co ${key('a')}`);
@@ -154,35 +196,56 @@ describe('ProxiPilot Section 10 Acceptance: Chat-to-Quotation & 20 Templates (Re
     const createdB = await d.createWorkspace(ownerB, `QA Tenant B ${key('b')}`);
     wsB = createdB.id;
 
-    // Add memberA as viewer/member (lacking stock.verify)
-    await admin.query(
-      `INSERT INTO workspace_memberships (workspace_id, user_id, role, status)
-       VALUES ($1, $2, 'viewer', 'active')
-       ON CONFLICT (workspace_id, user_id) DO UPDATE SET role = 'viewer'`,
-      [wsA, memberA.userId!],
-    );
+    // Add memberA as 'member' (lacking stock.verify)
+    memberA = await d.join(ownerA, wsA, person('qa-member-a'), 'member');
 
     // Seed published source & Company Info profile
     srcA = randomUUID();
     verA = randomUUID();
     evBaseA = randomUUID();
     await admin.query(
-      `INSERT INTO knowledge_sources (id, workspace_id, category_slug, source_kind, title, status, visibility, created_by)
-       VALUES ($1, $2, 'products-services', 'manual_entry', 'QA Catalog', 'published', 'buyer_facing', $3)`,
+      `INSERT INTO knowledge_sources (id, workspace_id, category_slug, display_name, source_kind, visibility, active_generation, latest_version_number, created_by)
+       VALUES ($1, $2, 'products-services', 'QA Catalog', 'manual', 'buyer_facing', 1, 1, $3)`,
       [srcA, wsA, ownerA.userId!],
     );
     await admin.query(
-      `INSERT INTO knowledge_source_versions (id, workspace_id, source_id, version_number, status, published_by, published_at)
-       VALUES ($1, $2, $3, 1, 'published', $4, now())`,
-      [verA, wsA, srcA, ownerA.userId!],
+      `INSERT INTO knowledge_source_versions (id, workspace_id, source_id, version_number, format, manual_payload, visibility, idempotency_key, request_hash, status)
+       VALUES ($1, $2, $3, 1, 'manual', '{}'::jsonb, 'buyer_facing', $4, $5, 'published')`,
+      [verA, wsA, srcA, key('qa-ver'), '0'.repeat(64)],
     );
     await admin.query(
       `UPDATE knowledge_sources SET active_version_id = $1 WHERE id = $2`,
       [verA, srcA],
     );
 
+    const coSrc = randomUUID();
+    const coVer = randomUUID();
+    const coEv = randomUUID();
+    const coEnt = randomUUID();
+    await admin.query(
+      `INSERT INTO knowledge_sources (id, workspace_id, category_slug, display_name, source_kind, visibility, active_generation, latest_version_number, created_by)
+       VALUES ($1, $2, 'company-info', 'Company Profile', 'manual', 'buyer_facing', 1, 1, $3)`,
+      [coSrc, wsA, ownerA.userId!],
+    );
+    await admin.query(
+      `INSERT INTO knowledge_source_versions (id, workspace_id, source_id, version_number, format, manual_payload, visibility, idempotency_key, request_hash, status)
+       VALUES ($1, $2, $3, 1, 'manual', '{}'::jsonb, 'buyer_facing', $4, $5, 'published')`,
+      [coVer, wsA, coSrc, key('qa-cover'), '0'.repeat(64)],
+    );
+    await admin.query(`UPDATE knowledge_sources SET active_version_id = $1 WHERE id = $2`, [coVer, coSrc]);
+    await admin.query(
+      `INSERT INTO knowledge_evidence (id, workspace_id, source_id, source_version_id, locator_type, field_key, raw_value, display_value, normalized_value, visibility)
+       VALUES ($1, $2, $3, $4, 'manual_field', 'company.name', 'Dolphy India Pvt. Ltd.', 'Dolphy India Pvt. Ltd.', 'Dolphy India Pvt. Ltd.', 'buyer_facing')`,
+      [coEv, wsA, coSrc, coVer],
+    );
+    await admin.query(
+      `INSERT INTO knowledge_entities (id, workspace_id, category_slug, entity_kind, entity_key, title, summary, status, visibility, owner_source_id, source_version_id, evidence_id)
+       VALUES ($1, $2, 'company-info', 'company_profile', 'company_profile', 'Dolphy India Pvt. Ltd.', 'Manufacturer', 'active', 'buyer_facing', $3, $4, $5)`,
+      [coEnt, wsA, coSrc, coVer, coEv],
+    );
+
     // Configure verified 18% GST tax rules
-    const taxRes = await d.call(ownerA, 'PUT', `/api/v1/workspaces/${wsA}/pricing/tax-settings`, {
+    const taxRes = await d.call(ownerA, 'PATCH', `/api/v1/workspaces/${wsA}/pricing/tax-settings`, {
       configured: true,
       taxMode: 'gst_18',
       taxLabel: 'GST 18%',
@@ -224,19 +287,22 @@ describe('ProxiPilot Section 10 Acceptance: Chat-to-Quotation & 20 Templates (Re
   });
 
   it('T1: Exhaustive SQL min price finds DAHD0012 ₹4,100 beyond page 1, excluding spare decoy & unverified role, with zero stock editor mounted', async () => {
-    const proof = await retrieval.findExtremePriceInScope(wsA, {
-      categoryText: 'hand dryer',
+    const res = await retrieval.findExtremePriceInScope(wsA, {
+      topicQuery: 'hand dryer',
       direction: 'min',
       projection: 'buyer',
-      requireCompleteRole: true,
+      requireCompleteEquipment: true,
     });
-    expect(proof.status).toBe('ok');
-    expect(proof.winner?.code).toBe('DAHD0012');
-    expect(Number(proof.winner?.amount)).toBe(4100);
-    expect(proof.receipt.totalCandidatesEvaluated).toBeGreaterThanOrEqual(18);
-    expect(proof.receipt.excludedByRoleCount).toBeGreaterThanOrEqual(1);
+    expect(res.winners.length).toBeGreaterThanOrEqual(1);
+    expect(res.proof.winnerCode).toBe('DAHD0012');
+    expect(Number(res.proof.winnerPriceAmount)).toBe(4100);
+    expect(
+      res.proof.verifiedCount + res.proof.excludedSparesCount + res.proof.unclassifiedCount,
+    ).toBeGreaterThanOrEqual(18);
+    expect(res.proof.excludedSparesCount).toBeGreaterThanOrEqual(1);
 
     const turnRes = await d.call(ownerA, 'POST', `/api/v1/workspaces/${wsA}/conversations/turns`, {
+      requestId: key('qa-t1'),
       message: 'cheapest complete hand dryer',
       requestedAudience: 'buyer',
     });
@@ -249,6 +315,7 @@ describe('ProxiPilot Section 10 Acceptance: Chat-to-Quotation & 20 Templates (Re
 
     // Follow-up meta question does NOT trigger a new catalog search
     const clarify = await d.call(ownerA, 'POST', `/api/v1/workspaces/${wsA}/conversations/turns`, {
+      requestId: key('qa-t1-follow'),
       threadId: turn.threadId,
       message: 'which stock quantity you want?',
       requestedAudience: 'buyer',
@@ -259,6 +326,7 @@ describe('ProxiPilot Section 10 Acceptance: Chat-to-Quotation & 20 Templates (Re
 
   it('T2: Six-line continuation binds all 6 SKUs, rejects stale high stock as verified_sufficient, edits DQMG0019 3->4 (₹6,075->₹8,100), confirms & auto-generates verified DRAFT PDF', async () => {
     const sixLineRes = await d.call(ownerA, 'POST', `/api/v1/workspaces/${wsA}/conversations/turns`, {
+      requestId: key('qa-t2'),
       message:
         'Proceed further with these quantities: DQMG0019 — Qty: 3, DSCN0012 — Qty: 6, DQMG0031 — Qty: 5, DQMG0039 — Qty: 6, DQMG0046 — Qty: 4, DQMG0040 — Qty: 6.',
       requestedAudience: 'buyer',
@@ -327,7 +395,7 @@ describe('ProxiPilot Section 10 Acceptance: Chat-to-Quotation & 20 Templates (Re
       audience: 'buyer',
       acknowledgeUnresolvedExclusions: true,
     });
-    expect(prepRes.statusCode).toBe(201);
+    expect(prepRes.statusCode).toBe(200);
     const prep = prepRes.json() as { challengeId: string; expectedRevision: number; snapshotDigest: string };
 
     const idemKey = `confirm-${randomUUID()}`;

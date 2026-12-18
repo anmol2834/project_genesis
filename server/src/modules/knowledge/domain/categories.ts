@@ -10,23 +10,23 @@ export const KNOWLEDGE_CATEGORIES = [
 
 export type KnowledgeCategorySlug = (typeof KNOWLEDGE_CATEGORIES)[number];
 
-export const SOURCE_FORMATS = ['xlsx', 'xls', 'csv', 'pdf', 'docx', 'doc', 'md', 'txt'] as const;
+export const SOURCE_FORMATS = ['xlsx', 'csv', 'pdf', 'docx', 'md', 'txt'] as const;
 export type SourceFormat = (typeof SOURCE_FORMATS)[number];
 
 export const VISIBILITIES = ['public', 'buyer_facing', 'internal_only'] as const;
 export type Visibility = (typeof VISIBILITIES)[number];
 
-export const TABULAR_FORMATS: readonly SourceFormat[] = ['xlsx', 'xls', 'csv'];
-export const DOCUMENT_FORMATS: readonly SourceFormat[] = ['pdf', 'docx', 'doc', 'md', 'txt'];
+export const TABULAR_FORMATS: readonly SourceFormat[] = ['xlsx', 'csv'];
+export const DOCUMENT_FORMATS: readonly SourceFormat[] = ['pdf', 'docx', 'md', 'txt'];
 
 /** Accepted upload formats per category; Company Info is a form only. */
 export const CATEGORY_FORMATS: Record<KnowledgeCategorySlug, readonly SourceFormat[]> = {
   'company-info': [],
-  'products-services': ['xlsx', 'xls', 'csv'],
-  'policies-sla': ['pdf', 'docx', 'doc', 'md', 'txt'],
-  'coupons-offers': ['xlsx', 'xls', 'csv'],
-  'faqs-playbooks': ['pdf', 'docx', 'doc', 'csv', 'xlsx', 'xls', 'md', 'txt'],
-  'brand-collateral': ['pdf', 'docx', 'doc', 'md', 'txt'],
+  'products-services': ['xlsx', 'csv'],
+  'policies-sla': ['pdf', 'docx', 'md', 'txt'],
+  'coupons-offers': ['xlsx', 'csv'],
+  'faqs-playbooks': ['pdf', 'docx', 'csv', 'xlsx', 'md', 'txt'],
+  'brand-collateral': ['pdf', 'docx', 'md', 'txt'],
 };
 
 export const REQUIRED_CATEGORIES: readonly KnowledgeCategorySlug[] = ['company-info', 'products-services'];
