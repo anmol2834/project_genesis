@@ -48,6 +48,21 @@ export function RfqLedgerCard({
   const job = jobQuery.data;
   const lines = linesQuery.data;
 
+  // Live checkpoint reconciliation: whenever the worker commits a new exact/wave checkpoint
+  // or transitions status, refresh the visible ledger rows automatically!
+  const lastCheckpointSigRef = React.useRef<string>("");
+  const refetchLines = linesQuery.refetch;
+  const checkpointSig = job
+    ? `${job.status}:${job.processedLines}:${job.totalLines}:${job.verifiedCount}:${job.clarificationCount}`
+    : "";
+  React.useEffect(() => {
+    if (!checkpointSig) return;
+    if (lastCheckpointSigRef.current && lastCheckpointSigRef.current !== checkpointSig) {
+      void refetchLines();
+    }
+    lastCheckpointSigRef.current = checkpointSig;
+  }, [checkpointSig, refetchLines]);
+
   const handleCreateReview = async () => {
     setCreatingReview(true);
     try {

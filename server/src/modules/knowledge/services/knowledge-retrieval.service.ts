@@ -39,6 +39,7 @@ import { type BillingBasis, type Currency, normalizeText, parseDuration } from '
 import { one, q, slices, textArray, type Tx, uuidArray } from '../knowledge.db.js';
 import {
   type CapabilityDiscoveryHit,
+  type CapabilityDiscoveryResult,
   type CapabilityRole,
   inferOfferingRole,
   KnowledgeCapabilityService,
@@ -216,8 +217,12 @@ interface CacheEntry<T> {
 export class KnowledgeRetrievalService {
   private readonly logger = new Logger(KnowledgeRetrievalService.name);
   private readonly cache = new Map<string, CacheEntry<unknown>>();
+  private readonly inFlight = new Map<string, Promise<unknown>>();
+  private readonly fingerprintCache = new Map<string, { fp: string; expiresAt: number }>();
+  private readonly workspaceEpoch = new Map<string, number>();
   private readonly cacheMaxEntries = 400;
   private readonly cacheTtlMs = 20_000;
+  private readonly fingerprintTtlMs = 2_000;
 
   constructor(
     @Inject(DatabaseService) private readonly database: DatabaseService,
@@ -229,8 +234,10 @@ export class KnowledgeRetrievalService {
     return this.database.withTenant(ws, fn);
   }
 
-  /** Invalidates all cached retrieval results for a workspace (call after publish/delete/capability update). */
+  /** Invalidates all cached retrieval results & advances the workspace epoch immediately. */
   invalidateWorkspaceCache(ws: string): void {
+    this.workspaceEpoch.set(ws, (this.workspaceEpoch.get(ws) ?? 0) + 1);
+    this.fingerprintCache.delete(ws);
     const prefix = `${ws}|`;
     for (const key of this.cache.keys()) {
       if (key.startsWith(prefix)) this.cache.delete(key);
@@ -238,19 +245,29 @@ export class KnowledgeRetrievalService {
   }
 
   private async getWorkspaceRevisionFingerprint(ws: string): Promise<string> {
-    return this.run(ws, async (tx) => {
+    const now = Date.now();
+    const cachedFp = this.fingerprintCache.get(ws);
+    if (cachedFp && cachedFp.expiresAt > now) {
+      return cachedFp.fp;
+    }
+    const epoch = this.workspaceEpoch.get(ws) ?? 0;
+    const fp = await this.run(ws, async (tx) => {
       const row = await one<{ fp: string }>(
         tx,
         sql`SELECT concat_ws(':',
-              (SELECT count(*) FROM knowledge_sources WHERE workspace_id = ${ws} AND deleted_at IS NULL),
               COALESCE((SELECT max(active_generation) FROM knowledge_sources WHERE workspace_id = ${ws} AND deleted_at IS NULL), 0),
               COALESCE((SELECT max(extract(epoch from updated_at))::bigint FROM knowledge_sources WHERE workspace_id = ${ws} AND deleted_at IS NULL), 0),
-              (SELECT count(*) FROM entity_capabilities WHERE workspace_id = ${ws} AND review_state = 'approved'),
-              COALESCE((SELECT max(extract(epoch from updated_at))::bigint FROM entity_capabilities WHERE workspace_id = ${ws}), 0)
+              COALESCE((SELECT max(extract(epoch from updated_at))::bigint FROM entity_capabilities WHERE workspace_id = ${ws} AND review_state = 'approved'), 0)
             ) AS fp`,
       );
-      return row?.fp ?? '0:0:0:0:0';
+      return `${epoch}:${row?.fp ?? '0:0:0'}`;
     });
+    if (this.fingerprintCache.size > 500) {
+      const first = this.fingerprintCache.keys().next().value;
+      if (first) this.fingerprintCache.delete(first);
+    }
+    this.fingerprintCache.set(ws, { fp, expiresAt: now + this.fingerprintTtlMs });
+    return fp;
   }
 
   private async cached<T>(ws: string, projection: Projection, op: string, payload: unknown, loader: () => Promise<T>): Promise<T> {
@@ -262,13 +279,28 @@ export class KnowledgeRetrievalService {
     if (hit && hit.expiresAt > now) {
       return hit.value as T;
     }
-    const value = await loader();
-    if (this.cache.size >= this.cacheMaxEntries) {
-      const firstKey = this.cache.keys().next().value;
-      if (firstKey) this.cache.delete(firstKey);
+    const pending = this.inFlight.get(key);
+    if (pending) {
+      return pending as Promise<T>;
     }
-    this.cache.set(key, { expiresAt: now + this.cacheTtlMs, value });
-    return value;
+    const promise = loader()
+      .then((value) => {
+        const isDegraded =
+          Boolean(value && typeof value === 'object' && 'degraded' in (value as Record<string, unknown>) && (value as { degraded?: boolean }).degraded);
+        if (!isDegraded) {
+          if (this.cache.size >= this.cacheMaxEntries) {
+            const firstKey = this.cache.keys().next().value;
+            if (firstKey) this.cache.delete(firstKey);
+          }
+          this.cache.set(key, { expiresAt: Date.now() + this.cacheTtlMs, value });
+        }
+        return value;
+      })
+      .finally(() => {
+        this.inFlight.delete(key);
+      });
+    this.inFlight.set(key, promise);
+    return promise;
   }
 
   /* -------- “₹2,000 se ₹5,000 ke beech kaun si services hain?” ---------- */
@@ -471,13 +503,14 @@ export class KnowledgeRetrievalService {
         currency: string | null;
         basis: string | null;
         scope: string | null;
+        location: string | null;
         quantity: string | null;
         unit: string | null;
         min_quantity: string | null;
         reservations_deducted: boolean | null;
         valid_from: string | null;
         valid_to: string | null;
-        observed_at: string;
+        observed_at: string | null;
         evidence_id: string;
       }> = [];
 
@@ -486,7 +519,7 @@ export class KnowledgeRetrievalService {
           tx,
           sql`SELECT DISTINCT ON (o.entity_id, o.observation_kind, coalesce(o.price_list_scope, ''), coalesce(o.min_quantity, 0))
                 o.entity_id, o.observation_kind, o.value_state, o.amount::text, o.currency, o.basis, o.price_list_scope AS scope,
-                o.quantity::text, o.unit, o.min_quantity::text, o.reservations_deducted, o.valid_from, o.valid_to, o.observed_at, o.evidence_id
+                o.location, o.quantity::text, o.unit, o.min_quantity::text, o.reservations_deducted, o.valid_from, o.valid_to, o.observed_at, o.evidence_id
               FROM knowledge_commercial_observations o
               WHERE o.workspace_id = ${ws} AND o.entity_id = ANY(${uuidArray(idBatch)}) AND o.is_current
                 AND o.observation_kind IN ('price', 'stock_sellable', 'stock_physical') AND ${obsVisible('o', projection)}
@@ -539,8 +572,9 @@ export class KnowledgeRetrievalService {
               state: stockRow.value_state,
               quantity: stockRow.value_state === 'zero' ? '0' : stockRow.quantity,
               unit: stockRow.unit,
+              location: stockRow.location ?? null,
               reservationsDeducted: stockRow.reservations_deducted,
-              observedAt: stockRow.observed_at,
+              observedAt: stockRow.observed_at ?? null,
               evidenceId: stockRow.evidence_id,
             }
           : null;
@@ -568,6 +602,7 @@ export class KnowledgeRetrievalService {
           query: item.query,
           status: 'matched' as const,
           via: hit.via,
+          score: Number(hit.score.toFixed(3)),
           entity: { entityId: hit.id, code: hit.entity_key, title: hit.title },
           prices,
           stock,
@@ -1770,6 +1805,536 @@ export class KnowledgeRetrievalService {
   }
 
   /**
+   * High-throughput set-based batched discovery for RFQ unresolved tails.
+   *
+   * Properties:
+   *  - Deduplicates queries and embeds in batches of 64 (16 calls for 1,000 unique lines,
+   *    1 call for 10 repeated lines, 0 calls when embeddings are disabled/absent).
+   *  - Runs set-based lateral lexical and vector queries with per-group LIMIT quotas so
+   *    popular items never crowd out rare matches in another group.
+   *  - Runs batched capability discovery over the cached approved concept dictionary.
+   *  - Rehydrates active entities, facts, observations, and evidence in ONE pass per wave.
+   */
+  async discoverBatch(
+    ws: string,
+    input: {
+      queries: Array<{ key: string; query: string }>;
+      projection: Projection;
+      k?: number;
+      disableSemantic?: boolean;
+      disableCapability?: boolean;
+      embedBatchSize?: number;
+      routeTimeoutMs?: number;
+      asOf?: string;
+    },
+  ): Promise<Map<string, DiscoverResult>> {
+    const out = new Map<string, DiscoverResult>();
+    if (!input.queries.length) return out;
+
+    const k = Math.min(25, Math.max(1, input.k ?? 5));
+    const perGroupLimit = Math.max(k * 3, 12);
+    const model = this.ai.embeddingModel;
+    const timeoutMs = input.routeTimeoutMs ?? 12_000;
+    const embedBatchSize = Math.max(1, Math.min(128, input.embedBatchSize ?? 64));
+    const projectionFilter = this.projectionChunkFilter(input.projection);
+
+    const prepared = input.queries.map((item) => {
+      const trimmed = item.query.trim();
+      const variants = queryVariants(trimmed);
+      const qtext = variants[0] || trimmed;
+      const norm = normalizeText(qtext);
+      return { key: item.key, rawQuery: trimmed, qtext, norm, variants };
+    });
+
+    // 1) Batched capability discovery (0 SQL when approved concepts are empty/unmatched)
+    const capStarted = Date.now();
+    let capMap = new Map<string, CapabilityDiscoveryResult>();
+    let capError: string | null = null;
+    if (!input.disableCapability) {
+      try {
+        capMap = await this.capabilities.discoverByNeedBatch(
+          ws,
+          prepared.map((p) => ({ key: p.key, query: p.variants.join(' ') })),
+          input.projection,
+          { asOf: input.asOf, limit: perGroupLimit },
+        );
+      } catch (err) {
+        capError = 'Capability discovery unavailable';
+        this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Batched capability discovery failed');
+      }
+    }
+    const capDurationMs = Date.now() - capStarted;
+
+    // 2) Set-based batched lexical lateral search (per-group quota!)
+    type LexicalBatchRow = {
+      qkey: string;
+      chunk_id: string;
+      entity_id: string | null;
+      title: string | null;
+      content: string;
+      evidence_id: string | null;
+      source_id: string;
+      source_version_id: string;
+      active_version_id: string | null;
+      rank: number;
+    };
+    const lexByKey = new Map<string, LexicalBatchRow[]>();
+    const lexStarted = Date.now();
+    let lexError: string | null = null;
+    const nonEmptyLex = prepared.filter((p) => p.qtext.length >= 2);
+    if (nonEmptyLex.length > 0) {
+      try {
+        await this.run(ws, async (tx) => {
+          for (const batch of slices(nonEmptyLex, 128)) {
+            const payload = batch.map((b) => ({ qkey: b.key, qtext: b.qtext.slice(0, 500), norm: b.norm.slice(0, 200) }));
+            const rows = await q<LexicalBatchRow>(
+              tx,
+              sql`WITH req AS (
+                    SELECT qkey, qtext, norm
+                    FROM jsonb_to_recordset(${JSON.stringify(payload)}::jsonb) AS x(qkey text, qtext text, norm text)
+                  )
+                  SELECT req.qkey, m.chunk_id, m.entity_id, m.title, m.content, m.evidence_id,
+                         m.source_id, m.source_version_id, m.active_version_id, m.rank
+                  FROM req
+                  CROSS JOIN LATERAL (
+                    SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id,
+                           c.source_id, c.source_version_id, s.active_version_id,
+                           GREATEST(
+                             ts_rank(to_tsvector('simple', c.content), plainto_tsquery('simple', req.qtext)),
+                             ts_rank(to_tsvector('english', c.content), websearch_to_tsquery('english', req.qtext))
+                           )::float AS rank
+                    FROM knowledge_chunks c
+                    JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
+                    LEFT JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
+                    WHERE c.workspace_id = ${ws} AND c.status = 'active' AND ${projectionFilter}
+                      AND s.deleted_at IS NULL AND c.generation = s.active_generation
+                      AND (c.entity_id IS NULL OR e.status = 'active')
+                      AND (
+                        to_tsvector('simple', c.content) @@ plainto_tsquery('simple', req.qtext)
+                        OR to_tsvector('english', c.content) @@ websearch_to_tsquery('english', req.qtext)
+                      )
+                    ORDER BY rank DESC
+                    LIMIT ${perGroupLimit}
+                  ) m`,
+            );
+            for (const row of rows) {
+              const list = lexByKey.get(row.qkey) ?? [];
+              list.push(row);
+              lexByKey.set(row.qkey, list);
+            }
+          }
+        });
+      } catch (err) {
+        lexError = 'Lexical search temporarily unavailable';
+        this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Batched lexical discovery failed');
+      }
+    }
+    const lexDurationMs = Date.now() - lexStarted;
+
+    // 3) Batched semantic vector search (64 inputs per embedBatch call + lateral top-k per group)
+    type SemanticBatchRow = {
+      qkey: string;
+      chunk_id: string;
+      entity_id: string | null;
+      title: string | null;
+      content: string;
+      evidence_id: string | null;
+      source_id: string;
+      source_version_id: string;
+      active_version_id: string | null;
+      distance: number;
+    };
+    const semByKey = new Map<string, SemanticBatchRow[]>();
+    const semStarted = Date.now();
+    let semError: string | null = null;
+
+    if (!input.disableSemantic) {
+      // Deduplicate identical query texts before embedding so repeated texts are embedded once
+      const uniqueTexts: string[] = [];
+      const keysByText = new Map<string, string[]>();
+      for (const p of prepared) {
+        const txt = p.rawQuery;
+        if (!txt) continue;
+        const existing = keysByText.get(txt);
+        if (existing) {
+          existing.push(p.key);
+        } else {
+          keysByText.set(txt, [p.key]);
+          uniqueTexts.push(txt);
+        }
+      }
+
+      if (uniqueTexts.length > 0) {
+        const vectorByKey: Array<{ qkey: string; vec: string }> = [];
+        try {
+          for (const textChunk of slices(uniqueTexts, embedBatchSize)) {
+            const embedded = await this.ai.embedBatch(textChunk, { timeoutMs });
+            if (embedded.model !== model) {
+              throw new Error(`Embedding model mismatch: expected ${model}, got ${embedded.model}`);
+            }
+            for (let i = 0; i < textChunk.length; i += 1) {
+              const vec = embedded.vectors[i];
+              if (!vec?.length) continue;
+              const vecLit = `[${vec.join(',')}]`;
+              for (const qkey of keysByText.get(textChunk[i]) ?? []) {
+                vectorByKey.push({ qkey, vec: vecLit });
+              }
+            }
+          }
+
+          if (vectorByKey.length > 0) {
+            await this.run(ws, async (tx) => {
+              await tx.execute(sql`SELECT
+                CASE WHEN current_setting('hnsw.ef_search', true) IS NOT NULL THEN set_config('hnsw.ef_search', '100', true) END,
+                CASE WHEN current_setting('hnsw.iterative_scan', true) IS NOT NULL THEN set_config('hnsw.iterative_scan', 'relaxed_order', true) END`);
+
+              for (const vecBatch of slices(vectorByKey, 64)) {
+                const rows = await q<SemanticBatchRow>(
+                  tx,
+                  sql`WITH req AS (
+                        SELECT qkey, vec::vector AS qvec
+                        FROM jsonb_to_recordset(${JSON.stringify(vecBatch)}::jsonb) AS x(qkey text, vec text)
+                      )
+                      SELECT req.qkey, m.chunk_id, m.entity_id, m.title, m.content, m.evidence_id,
+                             m.source_id, m.source_version_id, m.active_version_id, m.distance
+                      FROM req
+                      CROSS JOIN LATERAL (
+                        SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id,
+                               c.source_id, c.source_version_id, s.active_version_id,
+                               (emb.embedding <=> req.qvec)::float AS distance
+                        FROM knowledge_embeddings emb
+                        JOIN knowledge_chunks c ON c.workspace_id = emb.workspace_id AND c.id = emb.chunk_id
+                        JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
+                        LEFT JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
+                        WHERE emb.workspace_id = ${ws} AND emb.model = ${model}
+                          AND c.status = 'active' AND ${projectionFilter}
+                          AND s.deleted_at IS NULL AND c.generation = s.active_generation
+                          AND (c.entity_id IS NULL OR e.status = 'active')
+                        ORDER BY emb.embedding <=> req.qvec ASC
+                        LIMIT ${perGroupLimit}
+                      ) m`,
+                );
+                const maxSemanticDistance = 0.55;
+                for (const row of rows) {
+                  if (row.distance > maxSemanticDistance) continue;
+                  const list = semByKey.get(row.qkey) ?? [];
+                  list.push(row);
+                  semByKey.set(row.qkey, list);
+                }
+              }
+            });
+          }
+        } catch (err) {
+          semError = 'Semantic search is temporarily unavailable; exact, structured, and keyword search remained active.';
+          this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Batched semantic discovery degraded');
+        }
+      }
+    }
+    const semDurationMs = Date.now() - semStarted;
+
+    // 4) Per-query 1-based weighted RRF fusion + collect union of entity/chunk IDs for single-pass rehydration
+    interface BatchAgg {
+      key: string;
+      entityId: string | null;
+      bestRanks: Partial<Record<RetrievalRouteName, number>>;
+      snippets: string[];
+      chunkIds: Set<string>;
+      evidenceIds: Set<string>;
+      indexLag: boolean;
+      capHits: CapabilityDiscoveryHit[];
+    }
+    const scoredByQuery = new Map<string, Array<{ entry: BatchAgg; score: number }>>();
+    const allEntityIds = new Set<string>();
+    const allChunkIds = new Set<string>();
+
+    for (const p of prepared) {
+      const agg = new Map<string, BatchAgg>();
+      const touch = (key: string, entityId: string | null): BatchAgg => {
+        let cur = agg.get(key);
+        if (!cur) {
+          cur = { key, entityId, bestRanks: {}, snippets: [], chunkIds: new Set(), evidenceIds: new Set(), indexLag: false, capHits: [] };
+          agg.set(key, cur);
+        }
+        return cur;
+      };
+      const recordRank = (entry: BatchAgg, route: RetrievalRouteName, rankOneBased: number) => {
+        const prev = entry.bestRanks[route];
+        if (prev === undefined || rankOneBased < prev) entry.bestRanks[route] = rankOneBased;
+      };
+
+      const capHits = capMap.get(p.key)?.hits ?? [];
+      const capSeen = new Set<string>();
+      let capRank = 0;
+      for (const h of capHits) {
+        const e = touch(h.entityId, h.entityId);
+        e.capHits.push(h);
+        e.evidenceIds.add(h.evidenceId);
+        if (!capSeen.has(h.entityId)) {
+          capSeen.add(h.entityId);
+          capRank += 1;
+          recordRank(e, 'capability', capRank);
+        }
+      }
+
+      const lexSeen = new Set<string>();
+      let lexRank = 0;
+      for (const r of lexByKey.get(p.key) ?? []) {
+        const key = r.entity_id ?? `chunk:${r.chunk_id}`;
+        const e = touch(key, r.entity_id);
+        e.chunkIds.add(r.chunk_id);
+        if (r.evidence_id) e.evidenceIds.add(r.evidence_id);
+        if (e.snippets.length < 3 && !e.snippets.includes(r.content)) e.snippets.push(r.content);
+        if (r.active_version_id && r.source_version_id !== r.active_version_id) e.indexLag = true;
+        if (!lexSeen.has(key)) {
+          lexSeen.add(key);
+          lexRank += 1;
+          recordRank(e, 'lexical', lexRank);
+        }
+      }
+
+      const semSeen = new Set<string>();
+      let semRank = 0;
+      for (const r of semByKey.get(p.key) ?? []) {
+        const key = r.entity_id ?? `chunk:${r.chunk_id}`;
+        const e = touch(key, r.entity_id);
+        e.chunkIds.add(r.chunk_id);
+        if (r.evidence_id) e.evidenceIds.add(r.evidence_id);
+        if (e.snippets.length < 3 && !e.snippets.includes(r.content)) e.snippets.push(r.content);
+        if (r.active_version_id && r.source_version_id !== r.active_version_id) e.indexLag = true;
+        if (!semSeen.has(key)) {
+          semSeen.add(key);
+          semRank += 1;
+          recordRank(e, 'semantic', semRank);
+        }
+      }
+
+      const scored = [...agg.values()]
+        .map((entry) => {
+          let score = 0;
+          for (const [route, rank] of Object.entries(entry.bestRanks) as Array<[RetrievalRouteName, number]>) {
+            if (rank > 0) score += ROUTE_WEIGHTS[route] / (RRF_K + rank);
+          }
+          return { entry, score };
+        })
+        .sort((a, b) => b.score - a.score)
+        .slice(0, k);
+
+      scoredByQuery.set(p.key, scored);
+      for (const s of scored) {
+        if (s.entry.entityId) allEntityIds.add(s.entry.entityId);
+        for (const cid of s.entry.chunkIds) allChunkIds.add(cid);
+      }
+    }
+
+    // 5) Single-pass active-evidence rehydration across the entire wave (0 SQL if zero hits!)
+    const entityIds = [...allEntityIds];
+    const chunkIds = [...allChunkIds];
+    const entityById = new Map<string, {
+      id: string;
+      entity_kind: string;
+      entity_key: string;
+      title: string;
+      category_slug: string;
+      owner_source_id: string;
+      source_version_id: string;
+      visibility: string;
+      evidence_id: string | null;
+    }>();
+    const factsByEntity = new Map<string, RehydratedFact[]>();
+    const obsByEntity = new Map<string, RehydratedObservation[]>();
+    const evByChunk = new Map<string, string[]>();
+
+    if (entityIds.length > 0 || chunkIds.length > 0) {
+      await this.run(ws, async (tx) => {
+        for (const idBatch of slices(entityIds, 500)) {
+          const entities = await q<{
+            id: string;
+            entity_kind: string;
+            entity_key: string;
+            title: string;
+            category_slug: string;
+            owner_source_id: string;
+            source_version_id: string;
+            visibility: string;
+            evidence_id: string | null;
+          }>(
+            tx,
+            sql`SELECT e.id, e.entity_kind, e.entity_key, e.title, e.category_slug, e.owner_source_id, e.source_version_id, e.visibility, e.evidence_id
+                FROM knowledge_entities e
+                WHERE e.workspace_id = ${ws} AND e.id = ANY(${uuidArray(idBatch)}) AND ${liveEntity('e', input.projection)}`,
+          );
+          for (const e of entities) entityById.set(e.id, e);
+          const liveIds = entities.map((e) => e.id);
+          if (!liveIds.length) continue;
+
+          const obs = await q<{
+            id: string;
+            entity_id: string;
+            observation_kind: string;
+            value_state: string;
+            amount: string | null;
+            currency: string | null;
+            quantity: string | null;
+            unit: string | null;
+            basis: string | null;
+            price_list_scope: string | null;
+            location: string | null;
+            min_quantity: string | null;
+            reservations_deducted: boolean | null;
+            valid_from: string | null;
+            valid_to: string | null;
+            observed_at: string;
+            visibility: string;
+            evidence_id: string;
+            source_version_id: string;
+          }>(
+            tx,
+            sql`SELECT id, entity_id, observation_kind, value_state, amount::text, currency, quantity::text, unit, basis,
+                       price_list_scope, location, min_quantity::text, reservations_deducted, valid_from, valid_to,
+                       observed_at, visibility, evidence_id, source_version_id
+                FROM knowledge_commercial_observations
+                WHERE workspace_id = ${ws} AND entity_id = ANY(${uuidArray(liveIds)}) AND is_current
+                  AND ${obsVisible('knowledge_commercial_observations', input.projection)}
+                ORDER BY observed_at DESC`,
+          );
+          for (const o of obs) {
+            const list = obsByEntity.get(o.entity_id) ?? [];
+            list.push({
+              id: o.id,
+              kind: o.observation_kind,
+              valueState: o.value_state,
+              amount: o.amount,
+              currency: o.currency,
+              quantity: o.quantity,
+              unit: o.unit,
+              basis: o.basis,
+              scope: o.price_list_scope,
+              location: o.location,
+              minQuantity: o.min_quantity,
+              reservationsDeducted: o.reservations_deducted,
+              validFrom: o.valid_from,
+              validTo: o.valid_to,
+              observedAt: o.observed_at,
+              visibility: o.visibility,
+              evidenceId: o.evidence_id,
+              sourceVersionId: o.source_version_id,
+            });
+            obsByEntity.set(o.entity_id, list);
+          }
+        }
+
+        for (const chunkBatch of slices(chunkIds, 500)) {
+          const chunkEv = await q<{ chunk_id: string; evidence_id: string }>(
+            tx,
+            sql`SELECT ce.chunk_id, ce.evidence_id
+                FROM chunk_evidence ce
+                JOIN knowledge_evidence ev ON ev.workspace_id = ce.workspace_id AND ev.id = ce.evidence_id
+                JOIN knowledge_sources s ON s.workspace_id = ev.workspace_id AND s.id = ev.source_id
+                WHERE ce.workspace_id = ${ws} AND ce.chunk_id = ANY(${uuidArray(chunkBatch)})
+                  AND s.deleted_at IS NULL
+                  ${input.projection === 'buyer' ? sql`AND ev.visibility <> 'internal_only'` : sql``}`,
+          );
+          for (const ce of chunkEv) {
+            const list = evByChunk.get(ce.chunk_id) ?? [];
+            list.push(ce.evidence_id);
+            evByChunk.set(ce.chunk_id, list);
+          }
+        }
+      });
+    }
+
+    // 6) Assemble per-query DiscoverResult
+    for (const p of prepared) {
+      const capRes = capMap.get(p.key) ?? { status: 'unmapped' as const, matchedConcepts: [], hits: [] };
+      const lexRows = lexByKey.get(p.key) ?? [];
+      const semRows = semByKey.get(p.key) ?? [];
+      const routes: RouteOutcome[] = [
+        {
+          route: 'capability',
+          status: input.disableCapability ? 'skipped' : capError ? 'error' : capRes.hits.length ? 'ok' : 'empty',
+          hitCount: capRes.hits.length,
+          durationMs: capDurationMs,
+          safeError: capError,
+        },
+        {
+          route: 'lexical',
+          status: lexError ? 'error' : lexRows.length ? 'ok' : 'empty',
+          hitCount: lexRows.length,
+          durationMs: lexDurationMs,
+          safeError: lexError,
+        },
+        {
+          route: 'semantic',
+          status: input.disableSemantic ? 'skipped' : semError ? 'error' : semRows.length ? 'ok' : 'empty',
+          hitCount: semRows.length,
+          durationMs: semDurationMs,
+          safeError: semError,
+        },
+      ];
+
+      const sourceVersions = new Set<string>();
+      const candidates: DiscoveryCandidate[] = [];
+      for (const { entry, score } of scoredByQuery.get(p.key) ?? []) {
+        const live = entry.entityId ? entityById.get(entry.entityId) ?? null : null;
+        if (entry.entityId && !live) continue;
+        const entityFacts = live ? factsByEntity.get(live.id) ?? [] : [];
+        const entityObs = live ? obsByEntity.get(live.id) ?? [] : [];
+        if (live) sourceVersions.add(live.source_version_id);
+
+        const evidenceIds = new Set<string>(entry.evidenceIds);
+        if (live?.evidence_id) evidenceIds.add(live.evidence_id);
+        for (const cid of entry.chunkIds) {
+          for (const eid of evByChunk.get(cid) ?? []) evidenceIds.add(eid);
+        }
+        for (const o of entityObs) evidenceIds.add(o.evidenceId);
+
+        candidates.push({
+          entityId: live?.id ?? null,
+          entityKind: live?.entity_kind ?? null,
+          code: live?.entity_key ?? null,
+          title: live?.title ?? null,
+          categorySlug: live?.category_slug ?? null,
+          sourceId: live?.owner_source_id ?? null,
+          sourceVersionId: live?.source_version_id ?? null,
+          visibility: live?.visibility ?? null,
+          score: Number(score.toFixed(6)),
+          routes: entry.bestRanks,
+          contentSnippets: entry.snippets,
+          evidenceIds: [...evidenceIds],
+          chunkIds: [...entry.chunkIds],
+          indexLag: entry.indexLag,
+          capabilities: entry.capHits.map((c) => ({
+            conceptKey: c.conceptKey,
+            conceptLabel: c.conceptLabel,
+            role: c.role,
+            polarity: c.polarity,
+            conditions: c.conditions,
+            evidenceId: c.evidenceId,
+          })),
+          facts: entityFacts,
+          observations: entityObs,
+        });
+      }
+
+      const degraded = routes.some((r) => r.status === 'error' || r.status === 'degraded');
+      out.set(p.key, {
+        model,
+        queryVariants: p.variants,
+        routes,
+        recoveryApplied: false,
+        recoveryReason: null,
+        capabilityStatus: input.disableCapability ? 'skipped' : capRes.status,
+        matchedConcepts: capRes.matchedConcepts,
+        candidates,
+        sourceVersions: [...sourceVersions],
+        degraded,
+      });
+    }
+
+    return out;
+  }
+
+  /**
    * Backward-compatible hybrid search endpoint used by existing retrieval API & specs.
    * Decoupled from embeddings: if embedBatch fails, lexical results still return with
    * `degraded: true` and `semanticError`. Uses 1-based RRF (`1 / (60 + rank)`).
@@ -2378,7 +2943,7 @@ export class KnowledgeRetrievalService {
             basis: outcome.chosen.basis ?? 'per_unit',
             evidenceId: outcome.chosen.evidenceId,
             sourceVersionId: outcome.chosen.sourceVersionId ?? entity.source_version_id,
-            observedAt: outcome.chosen.observedAt,
+            observedAt: outcome.chosen.observedAt ?? '',
             roleProven: resolvedRole,
           });
         } else if (outcome.status === 'conflicting') {

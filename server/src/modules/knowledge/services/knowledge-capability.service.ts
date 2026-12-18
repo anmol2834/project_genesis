@@ -155,11 +155,27 @@ export function inferOfferingRole(entityKind: string, text: string): InferredOff
   return 'unknown';
 }
 
+interface CachedConceptRow {
+  id: string;
+  concept_key: string;
+  label: string;
+  task: string;
+  object_noun: string;
+  definition: string;
+  phrases: string[];
+  exclusions: string[];
+}
+
 @Injectable()
 export class KnowledgeCapabilityService {
   private readonly logger = new Logger(KnowledgeCapabilityService.name);
+  private readonly approvedConceptCache = new Map<string, { expiresAt: number; rows: CachedConceptRow[] }>();
 
   constructor(@Inject(DatabaseService) private readonly database: DatabaseService) {}
+
+  invalidateConceptCache(ws: string): void {
+    this.approvedConceptCache.delete(ws);
+  }
 
   /* ------------------------------------------------ Concept Dictionary -- */
 
@@ -273,6 +289,7 @@ export class KnowledgeCapabilityService {
             requestId,
           });
         }
+        this.invalidateConceptCache(ws);
         return {
           id: row!.id,
           conceptKey: row!.concept_key,
@@ -626,21 +643,25 @@ export class KnowledgeCapabilityService {
     const limit = Math.min(50, Math.max(1, options?.limit ?? 24));
 
     return this.database.withTenant(ws, async (tx) => {
-      const concepts = await q<{
-        id: string;
-        concept_key: string;
-        label: string;
-        task: string;
-        object_noun: string;
-        definition: string;
-        phrases: string[];
-        exclusions: string[];
-      }>(
-        tx,
-        sql`SELECT id, concept_key, label, task, object_noun, definition, phrases, exclusions
-            FROM capability_concepts
-            WHERE workspace_id = ${ws} AND review_state = 'approved'`,
-      );
+      const cachedConcepts = this.approvedConceptCache.get(ws);
+      const nowMs = Date.now();
+      let concepts: CachedConceptRow[];
+      if (cachedConcepts && cachedConcepts.expiresAt > nowMs) {
+        concepts = cachedConcepts.rows;
+      } else {
+        concepts = await q<CachedConceptRow>(
+          tx,
+          sql`SELECT id, concept_key, label, task, object_noun, definition, phrases, exclusions
+              FROM capability_concepts
+              WHERE workspace_id = ${ws} AND review_state = 'approved'
+              LIMIT 500`,
+        );
+        if (this.approvedConceptCache.size > 300) {
+          const first = this.approvedConceptCache.keys().next().value;
+          if (first) this.approvedConceptCache.delete(first);
+        }
+        this.approvedConceptCache.set(ws, { expiresAt: nowMs + 30_000, rows: concepts });
+      }
       if (!concepts.length) return { status: 'unmapped', matchedConcepts: [], hits: [] };
 
       const scoredConcepts: Array<{
@@ -830,5 +851,217 @@ export class KnowledgeCapabilityService {
         hits,
       };
     });
+  }
+
+  /**
+   * Batched capability discovery across many RFQ / chat queries in at most 1–2 SQL
+   * queries total (0 queries when cached approved concepts are empty or unmapped).
+   */
+  async discoverByNeedBatch(
+    ws: string,
+    queries: Array<{ key: string; query: string }>,
+    projection: Projection,
+    options?: { asOf?: string; limit?: number; includeRoles?: CapabilityRole[]; entityKinds?: string[] },
+  ): Promise<Map<string, CapabilityDiscoveryResult>> {
+    const out = new Map<string, CapabilityDiscoveryResult>();
+    if (!queries.length) return out;
+    const asOf = options?.asOf ?? new Date().toISOString();
+    const limit = Math.min(50, Math.max(1, options?.limit ?? 12));
+
+    let concepts: CachedConceptRow[];
+    const cachedConcepts = this.approvedConceptCache.get(ws);
+    const nowMs = Date.now();
+    if (cachedConcepts && cachedConcepts.expiresAt > nowMs) {
+      concepts = cachedConcepts.rows;
+    } else {
+      concepts = await this.database.withTenant(ws, async (tx) =>
+        q<CachedConceptRow>(
+          tx,
+          sql`SELECT id, concept_key, label, task, object_noun, definition, phrases, exclusions
+              FROM capability_concepts
+              WHERE workspace_id = ${ws} AND review_state = 'approved'
+              LIMIT 500`,
+        ),
+      );
+      if (this.approvedConceptCache.size > 300) {
+        const first = this.approvedConceptCache.keys().next().value;
+        if (first) this.approvedConceptCache.delete(first);
+      }
+      this.approvedConceptCache.set(ws, { expiresAt: nowMs + 30_000, rows: concepts });
+    }
+
+    if (!concepts.length) {
+      for (const item of queries) out.set(item.key, { status: 'unmapped', matchedConcepts: [], hits: [] });
+      return out;
+    }
+
+    // Pre-normalize concepts once for the entire batch
+    const preparedConcepts = concepts.map((c) => ({
+      raw: c,
+      exclusions: (c.exclusions ?? []).map((ex) => normalizeText(ex)).filter((ex) => ex.length >= 3),
+      phrases: [
+        c.label,
+        c.task && c.object_noun ? `${c.task} ${c.object_noun}` : '',
+        c.definition,
+        ...(c.phrases ?? []),
+      ]
+        .filter(Boolean)
+        .map((p) => ({ raw: p, norm: normalizeText(p), tokens: tokenize(p) }))
+        .filter((p) => p.norm.length > 0),
+    }));
+
+    type ScoredConcept = { conceptId: string; conceptKey: string; label: string; score: number; matchedPhrase: string };
+    const matchedByKey = new Map<string, ScoredConcept[]>();
+    const neededConceptIds = new Set<string>();
+
+    for (const item of queries) {
+      const variants = queryVariants(item.query);
+      const queryNorms = variants.map((v) => normalizeText(v)).filter(Boolean);
+      const queryTokens = new Set(variants.flatMap(tokenize));
+      if (!queryNorms.length) {
+        out.set(item.key, { status: 'unmapped', matchedConcepts: [], hits: [] });
+        continue;
+      }
+
+      const scored: ScoredConcept[] = [];
+      for (const pc of preparedConcepts) {
+        if (pc.exclusions.some((nex) => queryNorms.some((qn) => qn.includes(nex)))) continue;
+        let bestScore = 0;
+        let bestPhrase = pc.raw.label;
+        for (const phrase of pc.phrases) {
+          if (queryNorms.some((qn) => qn.includes(phrase.norm) || (qn.length >= 4 && phrase.norm.includes(qn)))) {
+            if (0.95 > bestScore) {
+              bestScore = 0.95;
+              bestPhrase = phrase.raw;
+            }
+            continue;
+          }
+          if (!phrase.tokens.length) continue;
+          let overlap = 0;
+          for (const pt of phrase.tokens) {
+            if (queryTokens.has(pt)) {
+              overlap += 1;
+            } else if (pt.length >= 4) {
+              for (const qt of queryTokens) {
+                if (qt.length >= 4 && (qt.startsWith(pt.slice(0, 4)) || pt.startsWith(qt.slice(0, 4)))) {
+                  overlap += 0.7;
+                  break;
+                }
+              }
+            }
+          }
+          if (overlap > 0) {
+            const s = 0.65 * (overlap / phrase.tokens.length) + 0.35 * (overlap / Math.max(1, queryTokens.size));
+            if (s > bestScore) {
+              bestScore = s;
+              bestPhrase = phrase.raw;
+            }
+          }
+        }
+        if (bestScore >= 0.32) {
+          scored.push({
+            conceptId: pc.raw.id,
+            conceptKey: pc.raw.concept_key,
+            label: pc.raw.label,
+            score: Number(bestScore.toFixed(4)),
+            matchedPhrase: bestPhrase,
+          });
+        }
+      }
+      scored.sort((a, b) => b.score - a.score);
+      const top = scored.slice(0, 6);
+      if (top.length > 0) {
+        matchedByKey.set(item.key, top);
+        for (const c of top) neededConceptIds.add(c.conceptId);
+      } else {
+        out.set(item.key, { status: 'unmapped', matchedConcepts: [], hits: [] });
+      }
+    }
+
+    if (neededConceptIds.size === 0) return out;
+
+    const allConceptIds = [...neededConceptIds];
+    const links = await this.database.withTenant(ws, (tx) =>
+      q<{
+        entity_id: string;
+        entity_kind: string;
+        entity_key: string;
+        title: string;
+        concept_id: string;
+        role: CapabilityRole;
+        polarity: CapabilityPolarity;
+        conditions: Record<string, unknown>;
+        evidence_id: string;
+        source_version_id: string;
+      }>(
+        tx,
+        sql`SELECT ec.entity_id, e.entity_kind, e.entity_key, e.title, ec.concept_id,
+                   ec.role, ec.polarity, ec.conditions, ec.evidence_id, ec.source_version_id
+            FROM entity_capabilities ec
+            JOIN knowledge_entities e ON e.workspace_id = ec.workspace_id AND e.id = ec.entity_id
+            JOIN knowledge_sources s ON s.workspace_id = e.workspace_id AND s.id = e.owner_source_id
+            WHERE ec.workspace_id = ${ws}
+              AND ec.concept_id = ANY(${uuidArray(allConceptIds)})
+              AND ec.review_state = 'approved'
+              AND e.status = 'active'
+              AND s.deleted_at IS NULL
+              AND s.active_version_id IS NOT NULL
+              AND (ec.effective_from IS NULL OR ec.effective_from <= ${asOf}::timestamptz)
+              AND (ec.effective_to IS NULL OR ec.effective_to >= ${asOf}::timestamptz)
+              ${projection === 'buyer' ? sql`AND e.visibility <> 'internal_only'` : sql``}
+              ${options?.includeRoles?.length ? sql`AND ec.role = ANY(${textArray(options.includeRoles)})` : sql``}
+              ${options?.entityKinds?.length ? sql`AND e.entity_kind = ANY(${textArray(options.entityKinds)})` : sql``}`,
+      ),
+    );
+
+    const linksByConcept = new Map<string, typeof links>();
+    for (const l of links) {
+      const list = linksByConcept.get(l.concept_id) ?? [];
+      list.push(l);
+      linksByConcept.set(l.concept_id, list);
+    }
+
+    const roleBoost = (role: CapabilityRole): number => {
+      if (role === 'complete_equipment' || role === 'complete_offering' || role === 'installation_service' || role === 'subscription') {
+        return 1.0;
+      }
+      if (role === 'support_process') return 0.9;
+      if (role === 'accessory') return 0.6;
+      return 0.45;
+    };
+
+    for (const [key, topConcepts] of matchedByKey) {
+      const hits: CapabilityDiscoveryHit[] = [];
+      for (const concept of topConcepts) {
+        const cLinks = linksByConcept.get(concept.conceptId) ?? [];
+        for (const l of cLinks) {
+          hits.push({
+            entityId: l.entity_id,
+            entityKind: l.entity_kind,
+            code: l.entity_key,
+            title: l.title,
+            conceptId: l.concept_id,
+            conceptKey: concept.conceptKey,
+            conceptLabel: concept.label,
+            role: l.role,
+            polarity: l.polarity,
+            conditions: l.conditions ?? {},
+            evidenceId: l.evidence_id,
+            sourceVersionId: l.source_version_id,
+            score: Number((concept.score * roleBoost(l.role)).toFixed(4)),
+            matchedPhrase: concept.matchedPhrase,
+          });
+        }
+      }
+      hits.sort((a, b) => b.score - a.score);
+      const sliced = hits.slice(0, limit);
+      out.set(key, {
+        status: sliced.length > 0 ? 'mapped' : 'unmapped',
+        matchedConcepts: topConcepts,
+        hits: sliced,
+      });
+    }
+
+    return out;
   }
 }

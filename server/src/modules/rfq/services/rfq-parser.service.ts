@@ -62,8 +62,18 @@ const UNIT_HEADER_RE = /\b(uom|unit|measure)\b/i;
 const TIER_HEADER_RE = /\b(tier|price[\s_-]?list|segment|buyer[\s_-]?type|channel|dealer|wholesale|retail)\b/i;
 const NOTES_HEADER_RE = /\b(notes?|remarks?|condition|spec|delivery|location)\b/i;
 
-function computeGroupKey(code: string | null, description: string): string {
-  const basis = code ? `code:${normalizeIdentifierCode(code).toLowerCase()}` : `desc:${normalizeText(description).slice(0, 240)}`;
+function computeGroupKey(
+  code: string | null,
+  description: string,
+  sharedHeading?: string | null,
+  conditions?: Record<string, unknown>,
+): string {
+  const normDesc = normalizeText(description);
+  const normHeading = sharedHeading ? normalizeText(sharedHeading) : '';
+  const normNotes = typeof conditions?.notes === 'string' ? normalizeText(conditions.notes) : '';
+  const basis = code
+    ? `code:${normalizeIdentifierCode(code).toLowerCase()}|desc:${normDesc}|hdr:${normHeading}|notes:${normNotes}`
+    : `desc:${normDesc}|hdr:${normHeading}|notes:${normNotes}`;
   return createHash('sha256').update(basis).digest('hex').slice(0, 24);
 }
 
@@ -95,7 +105,7 @@ export class RfqParserService {
         ...entry,
         lineOrdinal: lines.length + 1,
         isDuplicate,
-        groupKey: computeGroupKey(entry.extractedCode, entry.extractedDescription),
+        groupKey: computeGroupKey(entry.extractedCode, entry.extractedDescription, entry.sharedHeading, entry.conditions),
       });
     };
 

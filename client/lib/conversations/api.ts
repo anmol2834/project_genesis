@@ -531,3 +531,121 @@ export function getRfqExportUrl(workspaceId: string, rfqJobId: string, audience:
     `/workspaces/${encodeURIComponent(workspaceId)}/rfqs/${encodeURIComponent(rfqJobId)}/export?audience=${audience}`,
   );
 }
+
+export interface TurnProgressEvent {
+  seq: number;
+  event_type: string;
+  label: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export function listTurnEvents(
+  workspaceId: string,
+  turnId: string,
+  audience: Audience,
+  afterSeq = 0,
+): Promise<{ turnId: string; afterSeq: number; turnStatus?: string; events: TurnProgressEvent[] }> {
+  return apiRequest<{ turnId: string; afterSeq: number; turnStatus?: string; events: TurnProgressEvent[] }>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/conversations/turns/${encodeURIComponent(turnId)}/events?audience=${audience}&afterSeq=${afterSeq}&format=json`,
+  );
+}
+
+/**
+ * Opens a resumable live SSE stream for an in-flight conversation turn (`afterSeq` replay)
+ * with automatic bounded JSON polling fallback if SSE disconnects before completion.
+ */
+export function subscribeTurnEvents(
+  workspaceId: string,
+  turnId: string,
+  audience: Audience,
+  handlers: {
+    afterSeq?: number;
+    onEvent: (event: TurnProgressEvent) => void;
+    onDone?: (status: string) => void;
+  },
+): () => void {
+  let lastSeq = handlers.afterSeq ?? 0;
+  let closed = false;
+  let es: EventSource | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+  const stop = () => {
+    if (closed) return;
+    closed = true;
+    es?.close();
+    es = null;
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const startJsonFallback = () => {
+    if (closed || pollTimer) return;
+    pollTimer = setInterval(() => {
+      if (closed) return;
+      void listTurnEvents(workspaceId, turnId, audience, lastSeq)
+        .then((res) => {
+          if (closed) return;
+          for (const ev of res.events) {
+            if (ev.seq > lastSeq) {
+              lastSeq = ev.seq;
+              handlers.onEvent(ev);
+            }
+          }
+          const st = res.turnStatus;
+          if (st === "completed" || st === "partial" || st === "failed" || st === "cancelled") {
+            handlers.onDone?.(st);
+            stop();
+          }
+        })
+        .catch(() => {
+          // transient poll failure; retry on next tick
+        });
+    }, 1200);
+  };
+
+  if (typeof window !== "undefined" && typeof EventSource !== "undefined") {
+    const url = buildProxyUrl(
+      `/workspaces/${encodeURIComponent(workspaceId)}/conversations/turns/${encodeURIComponent(turnId)}/events?audience=${audience}&afterSeq=${lastSeq}&format=sse`,
+    );
+    es = new EventSource(url, { withCredentials: true });
+    const handleIncoming = (msg: MessageEvent) => {
+      if (closed) return;
+      try {
+        const parsed = JSON.parse(msg.data) as TurnProgressEvent;
+        if (typeof parsed.seq === "number" && parsed.seq > lastSeq) {
+          lastSeq = parsed.seq;
+          handlers.onEvent(parsed);
+        }
+      } catch {
+        // ignore non-JSON frames
+      }
+    };
+    es.addEventListener("progress", handleIncoming as EventListener);
+    es.addEventListener("partial", handleIncoming as EventListener);
+    es.addEventListener("completed", handleIncoming as EventListener);
+    es.addEventListener("failed", handleIncoming as EventListener);
+    es.addEventListener("cancelled", handleIncoming as EventListener);
+    es.addEventListener("done", ((msg: MessageEvent) => {
+      if (closed) return;
+      try {
+        const data = JSON.parse(msg.data) as { status?: string };
+        handlers.onDone?.(data.status ?? "completed");
+      } catch {
+        handlers.onDone?.("completed");
+      }
+      stop();
+    }) as EventListener);
+    es.onerror = () => {
+      es?.close();
+      es = null;
+      startJsonFallback();
+    };
+  } else {
+    startJsonFallback();
+  }
+
+  return stop;
+}

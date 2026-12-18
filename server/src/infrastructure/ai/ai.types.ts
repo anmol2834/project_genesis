@@ -5,12 +5,23 @@ export interface StructuredPromptRequest<TOutput> {
   userPrompt: string;
   outputSchema: z.ZodType<TOutput>;
   schemaName: string;
+  /** Explicit per-call timeout in ms (defaults to 15,000 ms). */
+  timeoutMs?: number;
+  /** Optional upper bound on output tokens. */
+  maxOutputTokens?: number;
+  /** Optional abort signal propagated from an absolute request deadline. */
+  signal?: AbortSignal;
 }
 
 export interface StructuredPromptResponse<TOutput> {
   provider: 'mock' | 'openai';
   model: string;
   output: TOutput;
+  usage?: {
+    promptTokens: number;
+    completionTokens: number;
+    durationMs: number;
+  };
 }
 
 export interface EmbeddingResponse {

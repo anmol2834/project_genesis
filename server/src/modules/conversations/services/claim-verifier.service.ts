@@ -23,6 +23,7 @@ import {
 } from '../../knowledge/services/knowledge-retrieval.service.js';
 import { inferOfferingRole } from '../../knowledge/services/knowledge-capability.service.js';
 import {
+  formatStockShortfallPrompt,
   type PriceObservationCandidate,
   selectEligiblePriceObservations,
 } from '../../pricing/dto/pricing.contracts.js';
@@ -948,14 +949,29 @@ export class ClaimVerifierService {
       }
     }
 
-    // If user also asked for availability in the same clause, verify it independently
+    // If user also asked for availability in the same clause (or requested a quote with quantity), verify it independently
     const branchOutcomes: BranchOutcome[] = [branch];
-    if (req.requestedFields.includes('availability') && displayedItems.length === 1) {
-      const avail = await this.verifyAvailabilityForEntity(scope, req, displayedItems[0].entityId, req.quantity ?? '1', onProgress);
+    const shouldCheckStock =
+      (req.requestedFields.includes('availability') || (req.intent === 'quote_workflow' && Boolean(req.quantity))) &&
+      displayedItems.length === 1;
+    if (shouldCheckStock) {
+      const priceCtx =
+        res.status === 'ok'
+          ? { unitPrice: res.price.amount, currency: res.price.currency, basis: res.price.basis }
+          : null;
+      const avail = await this.verifyAvailabilityForEntity(
+        scope,
+        req,
+        displayedItems[0].entityId,
+        req.quantity ?? '1',
+        onProgress,
+        priceCtx,
+      );
       branchOutcomes.push(...avail.branchOutcomes);
       supportedClaims.push(...avail.supportedClaims);
       conditionalClaims.push(...avail.conditionalClaims);
       gaps.push(...avail.gaps);
+      if (!clarification && avail.clarification) clarification = avail.clarification;
     }
 
     return {
@@ -981,6 +997,7 @@ export class ClaimVerifierService {
     entityId: string,
     quantity: string,
     onProgress: ProgressCallback,
+    priceCtx?: { unitPrice: string | null; currency: string | null; basis: string | null } | null,
   ) {
     await onProgress('Checking stock and capacity', { requirementId: req.id });
     const started = Date.now();
@@ -1003,8 +1020,20 @@ export class ClaimVerifierService {
     const supportedClaims: Claim[] = [];
     const conditionalClaims: Claim[] = [];
     const gaps: TurnGap[] = [];
+    let clarification: string | null = null;
 
     if (avail.status === 'sufficient' || avail.status === 'insufficient') {
+      const shortfallPrompt =
+        avail.status === 'insufficient'
+          ? formatStockShortfallPrompt({
+              unitPrice: priceCtx?.unitPrice ?? null,
+              currency: priceCtx?.currency ?? null,
+              basis: priceCtx?.basis ?? null,
+              available: avail.quantity ?? '0',
+              requested: avail.requested,
+              unit: avail.unit,
+            })
+          : null;
       supportedClaims.push({
         requirementId: req.id,
         subjectId: avail.entity.entityId,
@@ -1014,9 +1043,18 @@ export class ClaimVerifierService {
         typedValue: `${avail.quantity ?? '0'} ${avail.unit ?? 'units'} (${avail.basis}) — ${avail.status === 'sufficient' ? `covers ${avail.requested}` : `short of ${avail.requested}`}`,
         unit: avail.unit,
         verdict: avail.status === 'sufficient' ? 'supported' : 'contradicted',
-        reason: avail.location ? `Location: ${avail.location}` : null,
+        reason: shortfallPrompt ?? (avail.location ? `Location: ${avail.location}` : null),
         evidenceRefs: [evRef(avail.evidenceId, { entityId: avail.entity.entityId, observedAt: avail.observedAt })],
       });
+      if (shortfallPrompt) {
+        clarification = shortfallPrompt;
+        gaps.push({
+          requirementId: req.id,
+          kind: 'no_verified_fit',
+          message: shortfallPrompt,
+          retryable: false,
+        });
+      }
     } else if (avail.status === 'stale') {
       conditionalClaims.push({
         requirementId: req.id,
@@ -1063,7 +1101,7 @@ export class ClaimVerifierService {
         retryable: false,
       });
     }
-    return { branchOutcomes, supportedClaims, conditionalClaims, gaps };
+    return { branchOutcomes, supportedClaims, conditionalClaims, gaps, clarification };
   }
 
   private async verifyAvailability(

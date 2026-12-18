@@ -293,21 +293,30 @@ export class AiService implements AiProviderContract, OnModuleInit {
       toJSONSchema(request.outputSchema),
     ) as Record<string, unknown>;
 
-    const completion = await this.getOpenAiClient().chat.completions.create({
-      model,
-      messages: [
-        { role: 'system', content: request.systemPrompt },
-        { role: 'user', content: request.userPrompt },
-      ],
-      response_format: {
-        type: 'json_schema',
-        json_schema: {
-          name: request.schemaName,
-          strict: true,
-          schema: jsonSchema,
+    const started = performance.now();
+    const completion = await this.getOpenAiClient().chat.completions.create(
+      {
+        model,
+        messages: [
+          { role: 'system', content: request.systemPrompt },
+          { role: 'user', content: request.userPrompt },
+        ],
+        ...(request.maxOutputTokens ? { max_completion_tokens: request.maxOutputTokens } : {}),
+        response_format: {
+          type: 'json_schema',
+          json_schema: {
+            name: request.schemaName,
+            strict: true,
+            schema: jsonSchema,
+          },
         },
       },
-    });
+      {
+        timeout: request.timeoutMs ?? 15_000,
+        maxRetries: 0,
+        ...(request.signal ? { signal: request.signal } : {}),
+      },
+    );
 
     const content = completion.choices[0]?.message?.content ?? '{}';
     const parsed = request.outputSchema.parse(JSON.parse(content));
@@ -315,6 +324,11 @@ export class AiService implements AiProviderContract, OnModuleInit {
       provider: 'openai',
       model: completion.model,
       output: parsed,
+      usage: {
+        promptTokens: completion.usage?.prompt_tokens ?? 0,
+        completionTokens: completion.usage?.completion_tokens ?? 0,
+        durationMs: Number((performance.now() - started).toFixed(2)),
+      },
     };
   }
 }

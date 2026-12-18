@@ -200,8 +200,9 @@ export class ConversationsController {
   }
 
   /**
-   * Resumable turn progress events: supports both SSE (default) and JSON
-   * polling fallback (`?format=json&afterSeq=0`).
+   * Resumable turn progress events: supports both live SSE streaming with
+   * `afterSeq` replay + zero-held-DB-connection event bus subscription, and
+   * JSON polling fallback (`?format=json&afterSeq=0`).
    */
   @RequireWorkspace('knowledge.read')
   @Get('turns/:turnId/events')
@@ -220,7 +221,7 @@ export class ConversationsController {
     @Res() reply: FastifyReply,
   ) {
     const audience = authorizeAudience(access, query.audience);
-    const events = await this.conversations.listTurnEvents(
+    const { turn, events } = await this.conversations.getTurnEventsSnapshot(
       access.workspaceId,
       turnId,
       audience,
@@ -228,15 +229,117 @@ export class ConversationsController {
       actorScopeFromAccess(user.userId, access),
     );
     if (query.format === 'json') {
-      return reply.send({ turnId, afterSeq: query.afterSeq, events });
+      return reply.send({ turnId, afterSeq: query.afterSeq, turnStatus: turn.status, events });
     }
-    const ssePayload = events
-      .map((e) => `id: ${e.seq}\nevent: ${e.event_type}\ndata: ${JSON.stringify(e)}\n\n`)
-      .join('');
-    return reply
-      .header('Content-Type', 'text/event-stream; charset=utf-8')
-      .header('Cache-Control', 'no-cache, no-transform')
-      .send(ssePayload || `: heartbeat\n\n`);
+
+    const isTerminalStatus =
+      turn.status === 'completed' ||
+      turn.status === 'partial' ||
+      turn.status === 'failed' ||
+      turn.status === 'cancelled';
+
+    const formatFrame = (e: {
+      seq: number;
+      event_type: string;
+      label: string;
+      payload: Record<string, unknown>;
+      created_at: string;
+    }) => `id: ${e.seq}\nevent: ${e.event_type}\ndata: ${JSON.stringify(e)}\n\n`;
+
+    if (isTerminalStatus) {
+      const ssePayload = events.map(formatFrame).join('');
+      const doneFrame = `event: done\ndata: ${JSON.stringify({ turnId, status: turn.status })}\n\n`;
+      return reply
+        .header('Content-Type', 'text/event-stream; charset=utf-8')
+        .header('Cache-Control', 'no-cache, no-transform')
+        .header('X-Accel-Buffering', 'no')
+        .send(ssePayload + doneFrame);
+    }
+
+    // Live SSE stream for an in-flight turn: zero held DB connection!
+    reply.hijack();
+    const raw = reply.raw;
+    raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+
+    let lastSeq = query.afterSeq;
+    for (const ev of events) {
+      if (ev.seq > lastSeq) {
+        lastSeq = ev.seq;
+        raw.write(formatFrame(ev));
+      }
+    }
+    if (events.length === 0) {
+      raw.write(': connected\n\n');
+    }
+
+    let closed = false;
+    let unsubscribe = () => {};
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      unsubscribe();
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      if (maxDurationTimer) clearTimeout(maxDurationTimer);
+      if (!raw.writableEnded) {
+        try {
+          raw.end();
+        } catch {
+          // ignore already-closed socket
+        }
+      }
+    };
+
+    unsubscribe = this.conversations.subscribeTurnEvents(access.workspaceId, turnId, (ev) => {
+      if (closed) return;
+      if (ev.seq <= lastSeq) return;
+      lastSeq = ev.seq;
+      try {
+        raw.write(formatFrame(ev));
+        if (ev.event_type === 'completed' || ev.event_type === 'failed' || ev.event_type === 'cancelled') {
+          raw.write(`event: done\ndata: ${JSON.stringify({ turnId, status: ev.event_type })}\n\n`);
+          cleanup();
+        }
+      } catch {
+        cleanup();
+      }
+    });
+
+    heartbeatTimer = setInterval(() => {
+      if (closed || raw.writableEnded) {
+        cleanup();
+        return;
+      }
+      try {
+        raw.write(': heartbeat\n\n');
+      } catch {
+        cleanup();
+      }
+    }, 15_000);
+    heartbeatTimer.unref?.();
+
+    maxDurationTimer = setTimeout(() => {
+      if (!closed && !raw.writableEnded) {
+        try {
+          raw.write(`event: reconnect\ndata: ${JSON.stringify({ turnId, afterSeq: lastSeq })}\n\n`);
+        } catch {
+          // ignore
+        }
+      }
+      cleanup();
+    }, 120_000);
+    maxDurationTimer.unref?.();
+
+    raw.on('close', cleanup);
+    raw.on('error', cleanup);
+    return reply;
   }
 
   @RequireWorkspace('knowledge.read')

@@ -979,32 +979,9 @@ export function WorkspaceClientView({
         const renderedPair = persistedTurnToMessages(persisted).map((m) =>
           m.role === "assistant" ? { ...m, animateTypewriter: true } : m
         );
-        const arrivedAssistant = renderedPair.find((m) => m.role === "assistant");
-        let nextRevealingId: string | null = null;
-        if (arrivedAssistant) {
-          if (arrivedAssistant.presentation?.version === 1) {
-            const hasAnimBlock = arrivedAssistant.presentation.blocks.some(
-              (b) =>
-                b.type === "paragraph" ||
-                b.type === "bullet_list" ||
-                b.type === "ordered_steps" ||
-                b.type === "comparison_table"
-            );
-            if (hasAnimBlock) {
-              nextRevealingId = arrivedAssistant.id;
-              setRevealingMsgId(arrivedAssistant.id);
-            }
-          } else {
-            const split = arrivedAssistant.browseItems?.length
-              ? splitReplyAroundCatalogTable(arrivedAssistant.text || "", arrivedAssistant.browseItems)
-              : null;
-            const hasRevealText = split ? Boolean(split.beforeText || split.afterText) : Boolean(arrivedAssistant.text);
-            if (hasRevealText) {
-              nextRevealingId = arrivedAssistant.id;
-              setRevealingMsgId(arrivedAssistant.id);
-            }
-          }
-        }
+        // Paint verified answers, tables, and workflow actions immediately without synthetic reveal lag
+        const nextRevealingId: string | null = null;
+        setRevealingMsgId(null);
         const nextMessages = [
           ...messagesRef.current.filter(
             (m) => m.id !== optimisticUserId && m.id !== optimisticAssistantId

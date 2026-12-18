@@ -50,7 +50,7 @@ export function useRfqJob(userId: string, workspaceId: string, rfqJobId: string 
     enabled: Boolean(userId && workspaceId && rfqJobId),
     refetchInterval: (query) => {
       const s = query.state.data?.status;
-      return s === "queued" || s === "running" ? 2000 : false;
+      return s === "queued" || s === "running" ? 1000 : false;
     },
   });
 }

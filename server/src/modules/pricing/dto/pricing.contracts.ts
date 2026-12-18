@@ -26,7 +26,7 @@ export interface PriceObservationCandidate {
   minQuantity: string | null;
   validFrom: string | null;
   validTo: string | null;
-  observedAt: string;
+  observedAt: string | null;
   evidenceId: string;
   sourceVersionId?: string | null;
 }
@@ -143,7 +143,9 @@ export function selectEligiblePriceObservations(
   const activeWindow = notFuture.filter((r) => !r.validTo || new Date(r.validTo).getTime() >= ctx.asOfMs);
   if (activeWindow.length === 0) {
     const newestExpired = [...notFuture].sort(
-      (a, b) => new Date(b.observedAt).getTime() - new Date(a.observedAt).getTime(),
+      (a, b) =>
+        (b.observedAt ? new Date(b.observedAt).getTime() : 0) -
+        (a.observedAt ? new Date(a.observedAt).getTime() : 0),
     )[0];
     return {
       status: 'stale',
@@ -251,7 +253,16 @@ export function selectEligiblePriceObservations(
 
   const chosen = tierPool[0];
   const effectiveAmount = chosen.valueState === 'zero' ? '0' : (chosen.amount ?? '0');
-  const ageMs = ctx.asOfMs - new Date(chosen.observedAt).getTime();
+  const observedMs = chosen.observedAt ? new Date(chosen.observedAt).getTime() : Number.NaN;
+  if (!Number.isFinite(observedMs)) {
+    return {
+      status: 'stale',
+      chosen,
+      effectiveAmount,
+      reason: 'Observation timestamp is missing; price freshness cannot be verified',
+    };
+  }
+  const ageMs = ctx.asOfMs - observedMs;
   if (ageMs > staleDays * 86_400_000) {
     return {
       status: 'stale',
@@ -462,3 +473,160 @@ export const workspaceTaxSettingsSchema = z.object({
 });
 
 export type WorkspaceTaxSettingsInput = z.infer<typeof workspaceTaxSettingsSchema>;
+
+/** Format currency + basis cleanly without hardcoding a single business or currency. */
+export function formatCommercialMoney(
+  amount: string | null,
+  currency: string | null,
+  basis?: string | null,
+): string {
+  if (amount === null) return 'Unknown';
+  let displayAmount = amount.trim();
+  const parsed = Number(displayAmount.replace(/,/g, ''));
+  if (Number.isFinite(parsed)) {
+    const isWhole = Math.abs(parsed - Math.round(parsed)) < 1e-6;
+    const locale = currency === 'INR' ? 'en-IN' : 'en-US';
+    displayAmount = new Intl.NumberFormat(locale, {
+      minimumFractionDigits: isWhole ? 0 : 2,
+      maximumFractionDigits: isWhole ? 0 : 4,
+    }).format(parsed);
+  }
+  const cur = currency === 'INR' ? '₹' : currency === 'USD' ? '$' : currency ? `${currency} ` : '';
+  const suffix = basis ? ` ${basis.replace(/_/g, ' ')}` : '';
+  return `${cur}${displayAmount}${suffix}`;
+}
+
+/**
+ * Shared actionable shortfall prompt used identically across chat, RFQ, and quote review.
+ * Example: "₹4,100 per unit. 1 of 5 available. Should I quote 1 or check availability for the remaining 4?"
+ */
+export function formatStockShortfallPrompt(input: {
+  unitPrice: string | null;
+  currency: string | null;
+  basis?: string | null;
+  available: string | number;
+  requested: string | number;
+  unit?: string | null;
+}): string {
+  const availDec = Decimal.max(0, new Decimal(input.available));
+  const reqDec = new Decimal(input.requested);
+  const shortfallDec = Decimal.max(0, reqDec.minus(availDec));
+  const availStr = availDec.toString();
+  const reqStr = reqDec.toString();
+  const shortStr = shortfallDec.toString();
+  const pricePrefix =
+    input.unitPrice !== null
+      ? `${formatCommercialMoney(input.unitPrice, input.currency, input.basis ?? 'per_unit')}. `
+      : '';
+  if (availDec.isZero()) {
+    return `${pricePrefix}0 of ${reqStr} available. Should I check availability for all ${reqStr}?`;
+  }
+  return `${pricePrefix}${availStr} of ${reqStr} available. Should I quote ${availStr} or check availability for the remaining ${shortStr}?`;
+}
+
+export interface StockObservationInput {
+  kind: string;
+  state: string;
+  quantity: string | null;
+  unit?: string | null;
+  location?: string | null;
+  reservationsDeducted?: boolean | null;
+  observedAt?: string | null;
+  evidenceId?: string | null;
+}
+
+export interface StockFulfillmentEvaluation {
+  status: 'sufficient' | 'insufficient' | 'on_hand_only' | 'unknown';
+  availableForLine: string | null;
+  cumulativeDemand: string | null;
+  shortfall: string | null;
+  nextAllocatedQty: Decimal;
+}
+
+/**
+ * Shared deterministic stock sufficiency check that accounts for cumulative demand
+ * across multiple lines targeting the same (entity, location).
+ */
+export function evaluateStockFulfillment(input: {
+  stock: StockObservationInput | null;
+  requestedQty: string | null;
+  previouslyAllocatedQty?: Decimal;
+}): StockFulfillmentEvaluation {
+  const prev = input.previouslyAllocatedQty ?? new Decimal(0);
+  if (!input.requestedQty) {
+    return {
+      status: 'unknown',
+      availableForLine: input.stock?.quantity ?? null,
+      cumulativeDemand: null,
+      shortfall: null,
+      nextAllocatedQty: prev,
+    };
+  }
+  let need: Decimal;
+  try {
+    need = new Decimal(input.requestedQty);
+    if (!need.isFinite() || need.lte(0)) {
+      return {
+        status: 'unknown',
+        availableForLine: input.stock?.quantity ?? null,
+        cumulativeDemand: null,
+        shortfall: null,
+        nextAllocatedQty: prev,
+      };
+    }
+  } catch {
+    return {
+      status: 'unknown',
+      availableForLine: input.stock?.quantity ?? null,
+      cumulativeDemand: null,
+      shortfall: null,
+      nextAllocatedQty: prev,
+    };
+  }
+
+  const nextAllocatedQty = prev.plus(need);
+  if (!input.stock || input.stock.quantity === null || input.stock.state === 'unknown') {
+    return {
+      status: 'unknown',
+      availableForLine: null,
+      cumulativeDemand: nextAllocatedQty.toString(),
+      shortfall: null,
+      nextAllocatedQty,
+    };
+  }
+
+  const totalHave = input.stock.state === 'zero' ? new Decimal(0) : new Decimal(input.stock.quantity);
+  const remainingForLine = Decimal.max(0, totalHave.minus(prev));
+  const isSellable =
+    input.stock.kind === 'stock_sellable' ||
+    input.stock.kind === 'service_capacity' ||
+    input.stock.reservationsDeducted === true;
+
+  if (remainingForLine.lessThan(need)) {
+    return {
+      status: 'insufficient',
+      availableForLine: remainingForLine.toString(),
+      cumulativeDemand: nextAllocatedQty.toString(),
+      shortfall: need.minus(remainingForLine).toString(),
+      nextAllocatedQty,
+    };
+  }
+
+  if (!isSellable) {
+    return {
+      status: 'on_hand_only',
+      availableForLine: remainingForLine.toString(),
+      cumulativeDemand: nextAllocatedQty.toString(),
+      shortfall: null,
+      nextAllocatedQty,
+    };
+  }
+
+  return {
+    status: 'sufficient',
+    availableForLine: remainingForLine.toString(),
+    cumulativeDemand: nextAllocatedQty.toString(),
+    shortfall: null,
+    nextAllocatedQty,
+  };
+}

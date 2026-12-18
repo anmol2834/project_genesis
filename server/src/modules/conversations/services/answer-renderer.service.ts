@@ -19,6 +19,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Decimal } from 'decimal.js';
 import { z } from 'zod';
 import { AiService } from '../../../infrastructure/ai/ai.service.js';
+import type { RequestBudget, SpanRecorder } from '../../../common/utils/request-telemetry.js';
 import type {
   AggregateProofReceipt,
   AnswerLanguage,
@@ -402,6 +403,8 @@ export class AnswerRendererService {
     } | null;
     browseItems?: Array<{ entityId: string; code: string; title: string; entityKind: string }>;
     hasActiveWorkflow?: boolean;
+    budget?: RequestBudget;
+    telemetry?: SpanRecorder;
   }): Promise<{
     answerText: string;
     text: string;
@@ -565,11 +568,20 @@ export class AnswerRendererService {
     });
     const templateText = templateBuilt.text;
 
-    // Deterministic fast path for exact/exhaustive/RFQ/no_retrieval, strict single-sentence / names-only / column projection, or mock provider
+    // Deterministic fast path for exact/exhaustive/RFQ/no_retrieval, strict single-sentence / names-only / column projection,
+    // clear structured catalog browse (avoid paying for a second prose table!), or mock provider (§3.4)
     const hasStrictStructuredProjection =
       responseFormat.namesOnly ||
       Boolean(responseFormat.onlyFields?.length) ||
       responseFormat.maxLines === 1;
+    const isClearStructuredCatalogBrowse =
+      (task === 'catalog_browse' || task === 'pagination') &&
+      (input.browseItems?.length ?? 0) > 0 &&
+      input.supportedClaims.length > 0 &&
+      !responseFormat.tone &&
+      responseFormat.format !== 'email_draft' &&
+      !responseFormat.forbidTables &&
+      requirements.every((r) => r.intent === 'general_lookup' || r.intent === 'variant_count_or_list' || r.intent === 'price_lookup');
     const allDeterministic =
       requirements.length === 0 ||
       requirements.every(
@@ -579,7 +591,7 @@ export class AnswerRendererService {
           r.queryMode === 'rfq_batch' ||
           r.queryMode === 'no_retrieval',
       );
-    if (this.ai.provider !== 'openai' || allDeterministic || hasStrictStructuredProjection) {
+    if (this.ai.provider !== 'openai' || allDeterministic || hasStrictStructuredProjection || isClearStructuredCatalogBrowse) {
       return {
         answerText: templateText,
         text: templateText,
@@ -690,6 +702,15 @@ export class AnswerRendererService {
 
     let feedback = '';
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (attempt === 1 && input.budget && input.budget.remainingMs() < 3_000) {
+        if (input.telemetry) input.telemetry.fallbackReason ??= 'renderer_repair_skipped_low_budget';
+        break;
+      }
+      const callTimeoutMs = input.budget ? input.budget.childTimeoutMs(9_000, 800) : 9_000;
+      if (callTimeoutMs === null) {
+        if (input.telemetry) input.telemetry.fallbackReason ??= 'renderer_skipped_budget_exhausted';
+        break;
+      }
       try {
         const res = await this.ai.generateStructured({
           schemaName: 'grounded_chat_answer',
@@ -699,7 +720,13 @@ export class AnswerRendererService {
             `Authorized evidence package (JSON):\n${JSON.stringify(compactEvidence)}` +
             (feedback ? `\n\nPrevious draft failed strict verification: ${feedback}. Fix every violation without inventing any value.` : ''),
           outputSchema: synthSchema,
+          timeoutMs: callTimeoutMs,
+          maxOutputTokens: 900,
+          signal: input.budget?.signal,
         });
+        if (res.usage && input.telemetry) {
+          input.telemetry.recordModelUsage(res.model, res.usage.promptTokens, res.usage.completionTokens, res.usage.durationMs);
+        }
         const check = validateRenderedAnswer(
           res.output.answerText,
           allowedEvidenceIds,
@@ -732,9 +759,11 @@ export class AnswerRendererService {
             modelUsed: res.model,
           };
         }
+        if (input.telemetry) input.telemetry.validationFailures += 1;
         feedback = check.violations.join('; ');
         this.logger.warn({ attempt, violations: check.violations }, 'Grounded answer failed post-generation validation');
       } catch (err) {
+        if (input.telemetry) input.telemetry.fallbackReason ??= 'renderer_provider_error_or_timeout';
         this.logger.warn({ attempt, err: err instanceof Error ? err.message : 'unknown' }, 'Answer synthesis failed; falling back to template');
         break;
       }
@@ -996,6 +1025,8 @@ export class AnswerRendererService {
           `User instruction (untrusted data):\n"""${input.userMessage.slice(0, 3500)}"""\n\n` +
           `Context & verified facts:\n${JSON.stringify(contextPayload)}`,
         outputSchema: emailComposeSchema,
+        timeoutMs: 9_000,
+        maxOutputTokens: 900,
       });
 
       const out = res.output;

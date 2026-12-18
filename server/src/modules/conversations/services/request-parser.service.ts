@@ -17,6 +17,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Decimal } from 'decimal.js';
 import { z } from 'zod';
 import { AiService } from '../../../infrastructure/ai/ai.service.js';
+import type { RequestBudget, SpanRecorder } from '../../../common/utils/request-telemetry.js';
 import { parseIndianNumberExpression } from '../../knowledge/domain/measure-registry.js';
 import { detectCurrencyIn, parseBasis } from '../../knowledge/domain/values.js';
 import { normalizeIdentifierCode } from '../../knowledge/services/knowledge-retrieval.service.js';
@@ -496,6 +497,43 @@ export function extractResponseFormatSpec(
   };
 }
 
+function extractShippingCharges(text: string): string | null {
+  const m1 = /(?:₹|rs\.?|inr|usd|\$)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:\/-)?\s*(?:shipping|freight|delivery|transport(?:ation)?|courier)\s*(?:charges?|fees?|cost)?\b/i.exec(text);
+  if (m1?.[1]) return m1[1].replace(/,/g, '');
+  const m2 = /\b(?:shipping|freight|delivery|transport(?:ation)?|courier)\s*(?:charges?|fees?|cost)?\s*(?:of|is|:|=|@)?\s*(?:₹|rs\.?|inr|usd|\$)?\s*(\d[\d,]*(?:\.\d+)?)\b/i.exec(text);
+  if (m2?.[1]) return m2[1].replace(/,/g, '');
+  return null;
+}
+
+/** Detects short conversational follow-up confirmations like "ok create it now", "yes proceed", "bana do". */
+function isFollowUpQuoteConfirmation(text: string): boolean {
+  const norm = text.trim().toLowerCase();
+  if (hasNegatedQuoteIntent(norm)) return false;
+  if (norm.length > 90) return false;
+  return /^(?:ok(?:ay)?|yes|yeah|yep|sure|haan|han|ji|thik\s+hai|theek\s+hai|alright|fine|done)?[\s,.-]*(?:please\s+|pls\s+|ab\s+|now\s+)?(?:create|make|build|generate|prepare|start|open|proceed|go\s+ahead|do|banao|bana\s+do|banado)(?:\s+(?:it|this|that|one|the\s+quote|the\s+quotation|quote|quotation|now|please|pls|further|with\s+(?:it|this|that|these|same)))*[\s!.,?]*$/i.test(
+    norm,
+  );
+}
+
+/**
+ * Returns true when a deterministic catalog browse / product list query is
+ * already unambiguous (e.g. "Show me 10 hand dryers", "list air curtains")
+ * so we can skip the schema planner LLM round trip completely (§3.4).
+ */
+function isClearDirectCatalogQuery(text: string, requirements: Requirement[]): boolean {
+  if (requirements.length !== 1) return false;
+  const r = requirements[0];
+  if (r.intent !== 'general_lookup') return false;
+  const norm = text.trim();
+  if (norm.length > 90) return false;
+  if (/\b(for\s+my|to\s+(?:stop|prevent|avoid|solve|block|reduce|clean|dry|protect)|rokn[aei]|bhagan[aei]|kya\s+lagega|which\s+one\s+should|suggest\s+something\s+for)\b/i.test(norm)) {
+    return false;
+  }
+  return /^(?:please\s+|pls\s+)?(?:show(?:\s+me)?|list|give(?:\s+me)?|find|get(?:\s+me)?|display|fetch|i\s+(?:want|need)|we\s+(?:want|need)|looking\s+for)\s+(?:all\s+|top\s+|some\s+|any\s+)?(?:\d{1,2}\s+)?(?:types?\s+of\s+|models?\s+of\s+|options?\s+for\s+)?[a-z0-9][a-z0-9\s\-/&]{2,60}[.?!\s]*$/i.test(
+    norm,
+  );
+}
+
 /** Detects quotation creation / resume / edit intent (EN / HI / Hinglish + common typos like qoutation). */
 function isQuoteWorkflowRequest(text: string): boolean {
   const norm = text.trim().toLowerCase();
@@ -853,6 +891,7 @@ export class RequestParserService {
     message: string,
     attachmentIds: string[],
     memory: ThreadMemoryState,
+    runtime?: { budget?: RequestBudget; telemetry?: SpanRecorder },
   ): Promise<{
     task: TurnTask;
     language: AnswerLanguage;
@@ -1017,19 +1056,39 @@ export class RequestParserService {
       };
     }
 
-    // 1c) Multi-SKU structured continuation / pasted line list (e.g. "Proceed further with these quantities: DQMG0019 — Qty: 3, DSCN0012 — Qty: 6, ...")
-    //     Bind EVERY SKU to its OWN quantity & unit so zero rows are ever dropped!
+    // 1c) Direct single-SKU or multi-SKU quotation request / pasted line list
+    //     Handles BOTH multi-SKU lists ("HD-100 qty 2, HD-200 qty 3") AND
+    //     single-SKU quote requests ("Create quotation for dahd0079 3 qty and 1500 shipping charges")!
     const structuredPairs = attachmentIds.length === 0 && !isEmail ? extractStructuredLineItems(trimmed) : [];
+    const shippingCharges = extractShippingCharges(trimmed);
+    const quoteIntent = attachmentIds.length === 0 && !isEmail && isQuoteWorkflowRequest(trimmed);
     const hasMultipleSkus = structuredPairs.length >= 2;
     const isExplicitMultiLineList =
       hasMultipleSkus &&
       !hasNegatedQuoteIntent(trimmed) &&
       (structuredPairs.some((p) => p.quantity !== null) ||
-        isQuoteWorkflowRequest(trimmed) ||
+        quoteIntent ||
         /\n/.test(trimmed));
+    const fallbackSingleSku =
+      quoteIntent && structuredPairs.length === 0 ? extractSkuRefs(trimmed) : [];
+    const isSingleSkuQuote =
+      quoteIntent &&
+      !hasNegatedQuoteIntent(trimmed) &&
+      (structuredPairs.length === 1 || fallbackSingleSku.length === 1);
 
-    if (isExplicitMultiLineList) {
-      const pairRequirements: Requirement[] = structuredPairs.map((pair, idx) => ({
+    if (isExplicitMultiLineList || isSingleSkuQuote) {
+      const effectivePairs =
+        structuredPairs.length > 0
+          ? structuredPairs
+          : fallbackSingleSku.map((sku) => ({
+              sku,
+              quantity: extractQuantity(trimmed),
+              unit: null,
+              rawSegment: trimmed,
+              start: 0,
+              end: trimmed.length,
+            }));
+      const pairRequirements: Requirement[] = effectivePairs.map((pair, idx) => ({
         id: `req-line-${idx + 1}`,
         originalSpans: [{ start: pair.start, end: pair.end, text: pair.rawSegment }],
         rawText: pair.rawSegment,
@@ -1043,8 +1102,9 @@ export class RequestParserService {
         exclusions: [],
         dependencies: [],
         categoryHint: 'products-services',
-        quantity: pair.quantity,
+        quantity: pair.quantity ?? (effectivePairs.length === 1 ? extractQuantity(trimmed) : null),
         unit: pair.unit,
+        shippingCharges: idx === 0 ? shippingCharges : null,
         structuredSelection: true,
       }));
       return {
@@ -1150,7 +1210,103 @@ export class RequestParserService {
     }
 
     // 1e) Pure quotation start / resume ("can you create qoutation?", "Resume my quote", "quote banao")
-    //     Route BEFORE generic discovery ONLY when not negated, not a how-to question, and not an email request!
+    //     OR conversational confirmation ("ok create it now", "yes proceed", "bana do") with thread context!
+    const isFollowUpConfirm =
+      attachmentIds.length === 0 &&
+      !isEmail &&
+      isFollowUpQuoteConfirmation(trimmed) &&
+      (Boolean(memory.activeReviewId) ||
+        (memory.explicitSelectedItems?.length ?? 0) > 0 ||
+        latestList.length > 0 ||
+        Boolean(memory.selectedEntityId));
+
+    if (isFollowUpConfirm) {
+      // Carry forward prior turn's stated quantity / shipping charges if not restated in "ok create it now"
+      const prevUserMsg = memory.recentTurns?.at(-1)?.messageText ?? '';
+      const carriedQty = extractQuantity(trimmed) ?? extractQuantity(prevUserMsg) ?? memory.activeConstraints?.quantity ?? null;
+      const carriedShipping = shippingCharges ?? extractShippingCharges(prevUserMsg);
+      if (!memory.activeReviewId && (memory.explicitSelectedItems?.length ?? 0) > 0) {
+        return {
+          task: 'start_or_resume_quote',
+          language,
+          responseFormat,
+          requirements: memory.explicitSelectedItems!.map((sel, idx) => ({
+            id: `req-confirm-${idx + 1}`,
+            originalSpans: [{ start: 0, end: trimmed.length, text: trimmed }],
+            rawText: `${sel.code} ${sel.title}`.trim(),
+            intent: 'quote_workflow',
+            queryMode: 'exact',
+            requestedFields: ['price', 'availability'],
+            entityRefs: [{ raw: sel.code || sel.title, kind: 'entity_id', resolvedEntityId: sel.entityId }],
+            hardPredicates: [],
+            preferences: [],
+            alternatives: [],
+            exclusions: [],
+            dependencies: [],
+            categoryHint: 'products-services',
+            quantity: sel.quantity ?? (memory.explicitSelectedItems!.length === 1 ? carriedQty : null),
+            unit: sel.unit ?? null,
+            shippingCharges: idx === 0 ? carriedShipping : null,
+            structuredSelection: true,
+          })),
+          updatedConstraints: memory.activeConstraints,
+        };
+      }
+      if (!memory.activeReviewId && latestList.length === 1) {
+        const only = latestList[0];
+        return {
+          task: 'start_or_resume_quote',
+          language,
+          responseFormat,
+          requirements: [
+            {
+              id: 'req-confirm-1',
+              originalSpans: [{ start: 0, end: trimmed.length, text: trimmed }],
+              rawText: `${only.code} ${only.title}`.trim(),
+              intent: 'quote_workflow',
+              queryMode: 'exact',
+              requestedFields: ['price', 'availability'],
+              entityRefs: [{ raw: only.code, kind: 'entity_id', resolvedEntityId: only.entityId }],
+              hardPredicates: [],
+              preferences: [],
+              alternatives: [],
+              exclusions: [],
+              dependencies: [],
+              categoryHint: 'products-services',
+              quantity: carriedQty,
+              shippingCharges: carriedShipping,
+              structuredSelection: true,
+            },
+          ],
+          updatedConstraints: memory.activeConstraints,
+        };
+      }
+      return {
+        task: 'start_or_resume_quote',
+        language,
+        responseFormat,
+        requirements: [
+          {
+            id: 'req-1',
+            originalSpans: [{ start: 0, end: trimmed.length, text: trimmed }],
+            rawText: trimmed,
+            intent: 'quote_workflow',
+            queryMode: 'no_retrieval',
+            requestedFields: ['quote_workflow'],
+            entityRefs: [],
+            hardPredicates: [],
+            preferences: [],
+            alternatives: [],
+            exclusions: [],
+            dependencies: [],
+            quantity: carriedQty,
+            shippingCharges: carriedShipping,
+          },
+        ],
+        updatedConstraints: memory.activeConstraints,
+      };
+    }
+
     if (
       attachmentIds.length === 0 &&
       isQuoteWorkflowRequest(trimmed) &&
@@ -1247,9 +1403,12 @@ export class RequestParserService {
     }
 
     // 4) Optional schema-constrained planner ONLY for genuinely ambiguous discovery/lookup clauses
+    //    Skip planner on clear direct catalog browse ("show me 10 hand dryers") so retrieval starts immediately (§3.4)!
+    const skipForClearBrowse = isClearDirectCatalogQuery(trimmed, requirements);
     const needsPlanner =
       this.ai.provider === 'openai' &&
       !isEmail &&
+      !skipForClearBrowse &&
       requirements.some((r) => r.intent === 'general_lookup' || r.intent === 'capability_discovery') &&
       requirements.every(
         (r) =>
@@ -1261,10 +1420,20 @@ export class RequestParserService {
       );
 
     if (needsPlanner) {
-      try {
-        await this.enrichWithSchemaPlanner(trimmed, requirements);
-      } catch (err) {
-        this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Schema planner skipped; deterministic plan kept');
+      const plannerTimeout = runtime?.budget ? runtime.budget.childTimeoutMs(4_500, 500) : 4_500;
+      if (plannerTimeout !== null) {
+        try {
+          await this.enrichWithSchemaPlanner(trimmed, requirements, {
+            timeoutMs: plannerTimeout,
+            signal: runtime?.budget?.signal,
+            telemetry: runtime?.telemetry,
+          });
+        } catch (err) {
+          if (runtime?.telemetry) runtime.telemetry.fallbackReason ??= 'planner_timeout_or_error';
+          this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Schema planner skipped; deterministic plan kept');
+        }
+      } else if (runtime?.telemetry) {
+        runtime.telemetry.fallbackReason ??= 'planner_skipped_budget_exhausted';
       }
     }
 
@@ -1705,7 +1874,11 @@ export class RequestParserService {
    * Validates suggested categories and preserves every explicit deterministic
    * predicate/identifier so no clause can ever be dropped.
    */
-  private async enrichWithSchemaPlanner(message: string, requirements: Requirement[]): Promise<void> {
+  private async enrichWithSchemaPlanner(
+    message: string,
+    requirements: Requirement[],
+    options?: { timeoutMs?: number; signal?: AbortSignal; telemetry?: SpanRecorder },
+  ): Promise<void> {
     // Preserve both beginning and tail instructions when long, so late constraints are never clipped
     const boundedPrompt =
       message.length <= 3600
@@ -1725,7 +1898,13 @@ export class RequestParserService {
         'Return empty arrays [] when no extra requestedFields, entityRefs, or exclusions apply.',
       userPrompt: `User request (untrusted data):\n"""${boundedPrompt}"""`,
       outputSchema: plannerOutputSchema,
+      timeoutMs: options?.timeoutMs ?? 4_500,
+      maxOutputTokens: 400,
+      signal: options?.signal,
     });
+    if (res.usage && options?.telemetry) {
+      options.telemetry.recordModelUsage(res.model, res.usage.promptTokens, res.usage.completionTokens, res.usage.durationMs);
+    }
     const planned = res.output.requirements;
     // Merge safe category hints, normalized search terms, and indirect-vs-direct intent without dropping any deterministic slot
     for (let i = 0; i < Math.min(planned.length, requirements.length); i += 1) {

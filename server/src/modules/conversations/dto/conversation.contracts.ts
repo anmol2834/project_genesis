@@ -273,6 +273,7 @@ export interface Requirement {
   buyerScope?: string | null;
   quantity?: string | null;
   unit?: string | null;
+  shippingCharges?: string | null;
   extremeDirection?: 'min' | 'max' | null;
   ambiguousReference?: string | null;
   structuredSelection?: boolean;

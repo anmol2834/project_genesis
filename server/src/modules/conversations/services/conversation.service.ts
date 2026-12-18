@@ -11,9 +11,11 @@
  *  - Internal-to-buyer draft reconstruction from buyer-visible evidence only
  */
 import { createHash, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
 import { sql } from 'drizzle-orm';
 import { apiError } from '../../../common/utils/api-error.js';
+import { RequestBudget, SpanRecorder } from '../../../common/utils/request-telemetry.js';
 import { DatabaseService } from '../../../infrastructure/database/database.service.js';
 import { audit, jsonb, one, q, redact, textArray, uuidArray } from '../../knowledge/knowledge.db.js';
 import { KnowledgeRetrievalService } from '../../knowledge/services/knowledge-retrieval.service.js';
@@ -78,6 +80,11 @@ export interface PersistedTurnView {
 @Injectable()
 export class ConversationService {
   private readonly logger = new Logger(ConversationService.name);
+  private readonly turnEventBus = new EventEmitter();
+  private readonly helpReadinessCache = new Map<
+    string,
+    { expiresAt: number; name: string; businessType: 'product' | 'service' | 'hybrid' | null; companyInfoReady: boolean; catalogReady: boolean; policiesReady: boolean; taxConfigured: boolean }
+  >();
 
   constructor(
     @Inject(DatabaseService) private readonly database: DatabaseService,
@@ -424,22 +431,30 @@ export class ConversationService {
         }
 
         let resolvedThreadId = input.threadId ?? null;
-        let thread: { id: string; memory_state: ThreadMemoryState; title: string } | null = null;
+        let thread: { id: string; memory_state: ThreadMemoryState; title: string; active_revision: number } | null = null;
         if (!resolvedThreadId) {
-          const created = await one<{ id: string; title: string; memory_state: ThreadMemoryState }>(
+          const created = await one<{ id: string; title: string; memory_state: ThreadMemoryState; active_revision?: number }>(
             tx,
             sql`INSERT INTO conversation_threads (workspace_id, created_by, title, channel, default_audience)
                 VALUES (${ws}, ${scope.actorId}, ${(input.message.trim() || 'New conversation').slice(0, 80)}, ${scope.channel}, ${effectiveAudience})
-                RETURNING id, title, memory_state`,
+                RETURNING id, title, memory_state, active_revision`,
           );
           resolvedThreadId = created!.id;
-          thread = { id: created!.id, title: created!.title, memory_state: created!.memory_state ?? {} };
+          thread = {
+            id: created!.id,
+            title: created!.title,
+            memory_state: created!.memory_state ?? {},
+            active_revision: Number(created!.active_revision ?? 1),
+          };
         } else {
-          thread = await one<{ id: string; memory_state: ThreadMemoryState; title: string }>(
+          const loaded = await one<{ id: string; memory_state: ThreadMemoryState; title: string; active_revision?: number }>(
             tx,
-            sql`SELECT id, memory_state, title FROM conversation_threads
+            sql`SELECT id, memory_state, title, active_revision FROM conversation_threads
                 WHERE workspace_id = ${ws} AND id = ${resolvedThreadId} AND archived_at IS NULL FOR UPDATE`,
           );
+          if (loaded) {
+            thread = { ...loaded, active_revision: Number(loaded.active_revision ?? 1) };
+          }
         }
         if (!thread) throw apiError(HttpStatus.NOT_FOUND, 'thread_not_found', 'Conversation thread not found.');
 
@@ -546,7 +561,14 @@ export class ConversationService {
           await tx.execute(sql`UPDATE conversation_threads SET updated_at = now() WHERE workspace_id = ${ws} AND id = ${resolvedThreadId}`);
         }
 
-        return { replayed: false as const, threadId: resolvedThreadId, turnId, turnOrdinal, memory: thread.memory_state ?? {} };
+        return {
+          replayed: false as const,
+          threadId: resolvedThreadId,
+          turnId,
+          turnOrdinal,
+          memory: thread.memory_state ?? {},
+          expectedActiveRevision: thread.active_revision,
+        };
       },
       { userId: scope.actorId ?? undefined },
     );
@@ -560,9 +582,24 @@ export class ConversationService {
       message: input.message,
       attachmentIds: input.attachmentIds,
       revision: 1,
+      expectedActiveRevision: init.expectedActiveRevision,
       memory: init.memory,
       options,
     });
+  }
+
+  /** Subscribes to real-time committed progress/block events for an active turn without holding a DB connection. */
+  subscribeTurnEvents(
+    ws: string,
+    turnId: string,
+    listener: (ev: { seq: number; event_type: string; label: string; payload: Record<string, unknown>; created_at: string }) => void,
+  ): () => void {
+    const channel = `${ws}:${turnId}`;
+    this.turnEventBus.setMaxListeners(100);
+    this.turnEventBus.on(channel, listener);
+    return () => {
+      this.turnEventBus.off(channel, listener);
+    };
   }
 
   private async executeTurnPipeline(
@@ -574,6 +611,7 @@ export class ConversationService {
       message: string;
       attachmentIds: string[];
       revision: number;
+      expectedActiveRevision?: number;
       memory: ThreadMemoryState;
       onlyRequirementIds?: Set<string>;
       existingResultsByReqId?: Map<string, RequirementExecutionResult>;
@@ -586,6 +624,8 @@ export class ConversationService {
   ): Promise<PersistedTurnView> {
     const ws = scope.workspaceId;
     const startedAt = Date.now();
+    const budget = new RequestBudget(25_000);
+    const telemetry = new SpanRecorder(ctx.requestId);
     let seq = ctx.revision === 1 ? 1 : await this.nextEventSeq(ws, ctx.turnId);
     const pendingEvents: Array<{ seq: number; eventType: string; label: string; payload: Record<string, unknown> }> = [];
 
@@ -593,42 +633,88 @@ export class ConversationService {
       const currentSeq = seq;
       seq += 1;
       pendingEvents.push({ seq: currentSeq, eventType, label, payload });
+      this.turnEventBus.emit(`${ws}:${ctx.turnId}`, {
+        seq: currentSeq,
+        event_type: eventType,
+        label,
+        payload,
+        created_at: new Date().toISOString(),
+      });
     };
 
     const flushPendingEvents = async (tx: Parameters<Parameters<DatabaseService['withTenant']>[1]>[0]) => {
       if (pendingEvents.length === 0) return;
       const batch = pendingEvents.splice(0, pendingEvents.length);
-      for (const ev of batch) {
-        await tx.execute(sql`
-          INSERT INTO conversation_turn_events (workspace_id, turn_id, seq, event_type, label, payload)
-          VALUES (${ws}, ${ctx.turnId}, ${ev.seq}, ${ev.eventType}, ${ev.label}, ${jsonb(ev.payload)})
-          ON CONFLICT (workspace_id, turn_id, seq) DO NOTHING`);
-      }
+      await tx.execute(sql`
+        INSERT INTO conversation_turn_events (workspace_id, turn_id, seq, event_type, label, payload)
+        SELECT ${ws}, ${ctx.turnId}, x.seq, x.event_type, x.label, x.payload
+        FROM jsonb_to_recordset(${JSON.stringify(
+          batch.map((ev) => ({
+            seq: ev.seq,
+            event_type: ev.eventType,
+            label: ev.label,
+            payload: ev.payload,
+          })),
+        )}::jsonb) AS x(seq int, event_type text, label text, payload jsonb)
+        ON CONFLICT (workspace_id, turn_id, seq) DO NOTHING`);
     };
 
     await emitEvent('progress', 'Understanding your request', { revision: ctx.revision });
 
-    // 1) Parse into validated requirements
-    const parsed = await this.parser.parseTurn(ctx.message, ctx.attachmentIds, ctx.memory);
+    // 1) Parse into validated requirements (with bounded planner deadline)
+    const parsed = await telemetry.measure('parse_turn', () =>
+      this.parser.parseTurn(ctx.message, ctx.attachmentIds, ctx.memory, { budget, telemetry }),
+    );
     const requirements = parsed.requirements;
 
-    // 2) Create one persisted result slot per requirement BEFORE dispatch (and flush initial progress event)
-    await this.database.withTenant(ws, async (tx) => {
-      await flushPendingEvents(tx);
-      for (let idx = 0; idx < requirements.length; idx += 1) {
-        const r = requirements[idx];
-        await tx.execute(sql`
-          INSERT INTO conversation_turn_requirements (
-            workspace_id, turn_id, revision, requirement_id, ordinal, original_spans, intent, query_mode,
-            requested_fields, entity_refs, hard_predicates, preferences, alternatives, exclusions, dependencies, status
-          ) VALUES (
-            ${ws}, ${ctx.turnId}, ${ctx.revision}, ${r.id}, ${idx + 1}, ${jsonb(r.originalSpans)}, ${r.intent},
-            ${r.queryMode}, ${textArray(r.requestedFields)}, ${jsonb(r.entityRefs)}, ${jsonb(r.hardPredicates)},
-            ${jsonb(r.preferences)}, ${jsonb(r.alternatives)}, ${jsonb(r.exclusions)}, ${textArray(r.dependencies)}, 'pending'
-          )
-          ON CONFLICT (workspace_id, turn_id, revision, requirement_id) DO NOTHING`);
-      }
-    });
+    // 2) For slow/multi-step/RFQ turns, persist requirement slots BEFORE dispatch so live SSE/poll sees them immediately.
+    //    For fast single-pass deterministic/exact turns with no attachments, defer slot INSERT into the atomic final commit (saves 1 full DB transaction!).
+    const isFastSinglePass =
+      ctx.attachmentIds.length === 0 &&
+      requirements.length > 0 &&
+      requirements.length <= 6 &&
+      requirements.every((r) => r.queryMode === 'no_retrieval' || r.queryMode === 'exact');
+
+    const persistRequirementSlots = async (tx: Parameters<Parameters<DatabaseService['withTenant']>[1]>[0]) => {
+      if (requirements.length === 0) return;
+      const rowsJson = JSON.stringify(
+        requirements.map((r, idx) => ({
+          requirement_id: r.id,
+          ordinal: idx + 1,
+          original_spans: r.originalSpans,
+          intent: r.intent,
+          query_mode: r.queryMode,
+          requested_fields: r.requestedFields,
+          entity_refs: r.entityRefs,
+          hard_predicates: r.hardPredicates,
+          preferences: r.preferences,
+          alternatives: r.alternatives,
+          exclusions: r.exclusions,
+          dependencies: r.dependencies,
+        })),
+      );
+      await tx.execute(sql`
+        INSERT INTO conversation_turn_requirements (
+          workspace_id, turn_id, revision, requirement_id, ordinal, original_spans, intent, query_mode,
+          requested_fields, entity_refs, hard_predicates, preferences, alternatives, exclusions, dependencies, status
+        )
+        SELECT ${ws}, ${ctx.turnId}, ${ctx.revision}, x.requirement_id, x.ordinal, x.original_spans, x.intent, x.query_mode,
+               ARRAY(SELECT jsonb_array_elements_text(x.requested_fields)), x.entity_refs, x.hard_predicates,
+               x.preferences, x.alternatives, x.exclusions, ARRAY(SELECT jsonb_array_elements_text(x.dependencies)), 'pending'
+        FROM jsonb_to_recordset(${rowsJson}::jsonb) AS x(
+          requirement_id text, ordinal int, original_spans jsonb, intent text, query_mode text,
+          requested_fields jsonb, entity_refs jsonb, hard_predicates jsonb, preferences jsonb,
+          alternatives jsonb, exclusions jsonb, dependencies jsonb
+        )
+        ON CONFLICT (workspace_id, turn_id, revision, requirement_id) DO NOTHING`);
+    };
+
+    if (!isFastSinglePass) {
+      await this.database.withTenant(ws, async (tx) => {
+        await flushPendingEvents(tx);
+        await persistRequirementSlots(tx);
+      });
+    }
 
     // 3) Execute each requirement independently (preserving partial results on failure)
     let rfqJobId: string | null = null;
@@ -675,7 +761,7 @@ export class ConversationService {
       }
 
       if (req.intent === 'rfq_attachment' && ctx.attachmentIds.length > 0) {
-        await emitEvent('progress', `Processing ${ctx.attachmentIds.length} attached RFQ file(s)`, { requirementId: req.id });
+        await emitEvent('progress', `Queuing ${ctx.attachmentIds.length} attached RFQ file(s)`, { requirementId: req.id });
         const attStarted = Date.now();
         try {
           const rfqJob = await this.rfq.createFromAttachments(ws, scope.actorId, {
@@ -684,11 +770,14 @@ export class ConversationService {
             turnId: ctx.turnId,
             effectiveAudience: scope.effectiveAudience,
             idempotencyKey: `turn-rfq:${ctx.turnId}:${ctx.attachmentIds.join(',')}`,
+            asyncExtract: true,
           });
           rfqJobId = rfqJob.id;
           rfqSummary =
-            `RFQ batch queued across ${ctx.attachmentIds.length} file(s) (${rfqJob.totalLines} extracted line(s) across ${rfqJob.totalRegions} region(s)). ` +
-            `Open the RFQ ledger to inspect paginated line-by-line status or export to CSV once processing finishes.`;
+            rfqJob.totalLines > 0
+              ? `RFQ batch queued across ${ctx.attachmentIds.length} file(s) (${rfqJob.totalLines} extracted line(s) across ${rfqJob.totalRegions} region(s)). ` +
+                `Open the RFQ ledger to inspect paginated line-by-line status or export to CSV once processing finishes.`
+              : `RFQ batch accepted across ${ctx.attachmentIds.length} file(s). Extracting lines and checking verified catalog matches now — exact matches will appear in the live RFQ ledger as each checkpoint commits.`;
           return {
             requirement: req,
             status: 'verified',
@@ -698,7 +787,7 @@ export class ConversationService {
                 route: 'rfq_batch',
                 status: 'ok',
                 candidates: rfqJob.totalLines,
-                coverage: 'complete',
+                coverage: rfqJob.totalLines > 0 ? 'complete' : 'partial',
                 duration: Date.now() - attStarted,
                 safeError: null,
               },
@@ -710,7 +799,10 @@ export class ConversationService {
                 subjectCode: rfqJob.id.slice(0, 8),
                 subjectTitle: 'Attached RFQ Batch',
                 field: 'rfq_job',
-                typedValue: `${rfqJob.totalLines} line(s) queued (status: ${rfqJob.status})`,
+                typedValue:
+                  rfqJob.totalLines > 0
+                    ? `${rfqJob.totalLines} line(s) queued (status: ${rfqJob.status})`
+                    : `Queued for background extraction & matching (status: ${rfqJob.status})`,
                 unit: 'lines',
                 verdict: 'supported',
                 evidenceRefs: [],
@@ -870,12 +962,15 @@ export class ConversationService {
     const settled = await Promise.all(executions);
     reqResults.push(...settled);
 
-    // Check cancellation before overwriting turn state
-    const cancelled = await this.isTurnCancelled(ws, ctx.turnId);
-    if (cancelled) {
-      await emitEvent('cancelled', 'Turn cancelled by user', {});
-      await this.database.withTenant(ws, (tx) => flushPendingEvents(tx));
-      return this.getTurn(ws, ctx.turnId, scope.effectiveAudience);
+    // Check cancellation before expensive rendering when turn has been running long or isn't fast single-pass
+    // (Atomic CAS `WHERE cancelled_at IS NULL` in final commit always protects against late races!)
+    if (!isFastSinglePass || Date.now() - startedAt >= 250) {
+      const cancelled = await this.isTurnCancelled(ws, ctx.turnId);
+      if (cancelled) {
+        await emitEvent('cancelled', 'Turn cancelled by user', {});
+        await this.database.withTenant(ws, (tx) => flushPendingEvents(tx));
+        return this.getTurn(ws, ctx.turnId, scope.effectiveAudience);
+      }
     }
 
     // Merge all requirements by stable IDs (never using first branch status as whole answer!)
@@ -949,10 +1044,19 @@ export class ConversationService {
         };
       });
 
+      const shippingCharge = requirements.find((r) => r.shippingCharges)?.shippingCharges ?? null;
       const review = await this.quotations.createReview(ws, scope.actorId, scope.effectiveAudience, {
         threadId: ctx.threadId,
         audience: scope.effectiveAudience,
         lines: reviewLines,
+        ...(shippingCharge
+          ? {
+              terms: {
+                deliveryTerms: `Requested shipping / freight charges: ₹${shippingCharge} (verify before finalizing).`,
+                notes: `User-requested shipping charges: ₹${shippingCharge}`,
+              },
+            }
+          : {}),
       });
       nextActiveReviewId = review.id;
       nextExplicitSelected = review.lines
@@ -977,13 +1081,14 @@ export class ConversationService {
       const lineSummary = review.lines
         .map((l) => `- **${l.itemTitle ?? l.itemCode ?? l.requirementText}** (${l.itemCode ?? '—'}) · Qty: ${l.quotedQuantity ?? 'missing'}${l.unit ? ` ${l.unit}` : ''}${l.lineSubtotal ? ` · ${l.currency ?? ''} ${l.lineSubtotal}` : ''}`)
         .join('\n');
+      const shippingNote = shippingCharge ? `\n- **Shipping charges noted:** ₹${shippingCharge} (included in delivery terms)\n` : '';
       directResponseText =
-        `Prepared your quotation review with all **${review.lines.length} lines** retained:\n\n${lineSummary}\n\n` +
+        `Prepared your quotation review with **${review.lines.length} line${review.lines.length === 1 ? '' : 's'}** retained:\n\n${lineSummary}${shippingNote}\n\n` +
         (workflowContract.nextAction?.kind === 'resolve_shortfall'
           ? 'Some lines exceed verified available stock — choose how to handle the shortfall below.'
           : workflowContract.nextAction?.kind === 'verify_stock'
-            ? 'Review or skip stock verification below, then proceed to final confirmation.'
-            : 'Inspect totals, choose a PDF design, and click **Verify & Generate Quote PDF** when ready.');
+            ? 'Review or skip stock verification below, then add any missing buyer details and proceed to final confirmation.'
+            : 'Inspect totals, fill any missing quotation details, choose a PDF design, and click **Verify & Generate Quote PDF** when ready.');
     } else if (isPureQuoteStart) {
       const req0 = requirements[0];
       if (req0.ordinalEdit && ctx.memory.activeReviewId && scope.actorId && scope.capabilities.includes('quotes.review')) {
@@ -1104,18 +1209,20 @@ export class ConversationService {
       };
     }
 
-    // Exact decision-key suppression only (removed brittle global field-substring suppression per Section 4!)
-    const settledDecisions = await this.database.withTenant(ws, (tx) =>
-      q<{ decision_key: string; status: string }>(
-        tx,
-        sql`SELECT decision_key, status
-            FROM conversation_decisions
-            WHERE workspace_id = ${ws} AND thread_id = ${ctx.threadId} AND status IN ('answered','skipped')`,
-      ),
-    );
-    const settledKeys = new Set(settledDecisions.map((d) => d.decision_key));
-    if (clarification && requirements.length === 1 && settledKeys.has(`clarify:${requirements[0].id}`)) {
-      clarification = null;
+    // Exact decision-key suppression — only query DB when a clarification is actually pending!
+    if (clarification && requirements.length === 1) {
+      const settledDecisions = await this.database.withTenant(ws, (tx) =>
+        q<{ decision_key: string; status: string }>(
+          tx,
+          sql`SELECT decision_key, status
+              FROM conversation_decisions
+              WHERE workspace_id = ${ws} AND thread_id = ${ctx.threadId} AND status IN ('answered','skipped')`,
+        ),
+      );
+      const settledKeys = new Set(settledDecisions.map((d) => d.decision_key));
+      if (settledKeys.has(`clarify:${requirements[0].id}`)) {
+        clarification = null;
+      }
     }
 
     const paginationNote =
@@ -1183,27 +1290,31 @@ export class ConversationService {
 
     await emitEvent('progress', 'Verifying citations and drafting answer', { task: parsed.task });
 
-    const rendered = await this.renderer.render({
-      userMessage: ctx.message,
-      language: parsed.language,
-      effectiveAudience: scope.effectiveAudience,
-      task: parsed.task,
-      responseFormat: parsed.responseFormat,
-      requirements,
-      supportedClaims: allSupported,
-      conditionalClaims: allConditional,
-      gaps: allGaps,
-      clarification,
-      rfqSummary,
-      paginationNote,
-      aggregateProofs: allAggregateProofs,
-      directResponseText,
-      workspaceHelp,
-      priorArtifact: ctx.memory.lastArtifact ?? null,
-      attachmentSummaryData,
-      browseItems: preliminaryBrowseItems,
-      hasActiveWorkflow: Boolean(workflowContract),
-    });
+    const rendered = await telemetry.measure('render_answer', () =>
+      this.renderer.render({
+        userMessage: ctx.message,
+        language: parsed.language,
+        effectiveAudience: scope.effectiveAudience,
+        task: parsed.task,
+        responseFormat: parsed.responseFormat,
+        requirements,
+        supportedClaims: allSupported,
+        conditionalClaims: allConditional,
+        gaps: allGaps,
+        clarification,
+        rfqSummary,
+        paginationNote,
+        aggregateProofs: allAggregateProofs,
+        directResponseText,
+        workspaceHelp,
+        priorArtifact: ctx.memory.lastArtifact ?? null,
+        attachmentSummaryData,
+        browseItems: preliminaryBrowseItems,
+        hasActiveWorkflow: Boolean(workflowContract),
+        budget,
+        telemetry,
+      }),
+    );
 
     const verifiedCount = reqResults.filter((r) => r.status === 'verified').length;
     const failedCount = reqResults.filter((r) => r.status === 'failed').length;
@@ -1391,22 +1502,45 @@ export class ConversationService {
       gaps: allGaps.length,
     });
 
-    // Persist requirement outcomes, turn result, thread memory, redacted retrieval_traces, and ordered events atomically
+    // Persist requirement outcomes, turn result, thread memory (with CAS), redacted retrieval_traces, and ordered events atomically
     const persistedRow = await this.database.withTenant(
       ws,
       async (tx) => {
-        for (const r of reqResults) {
+        if (isFastSinglePass) {
+          await persistRequirementSlots(tx);
+        }
+        if (reqResults.length > 0) {
+          const reqUpdatesJson = JSON.stringify(
+            reqResults.map((r) => ({
+              requirement_id: r.requirement.id,
+              status: r.status,
+              route_outcomes: r.branchOutcomes,
+              claims: [...r.supportedClaims, ...r.conditionalClaims],
+              gaps: r.gaps,
+              coverage: {
+                supported: r.supportedClaims.length,
+                conditional: r.conditionalClaims.length,
+                gaps: r.gaps.length,
+                recoveryReason: r.recoveryReason,
+              },
+              clarification: r.clarification,
+            })),
+          );
           await tx.execute(sql`
-            UPDATE conversation_turn_requirements
-            SET status = ${r.status},
-                route_outcomes = ${jsonb(r.branchOutcomes)},
-                claims = ${jsonb([...r.supportedClaims, ...r.conditionalClaims])},
-                gaps = ${jsonb(r.gaps)},
-                coverage = ${jsonb({ supported: r.supportedClaims.length, conditional: r.conditionalClaims.length, gaps: r.gaps.length, recoveryReason: r.recoveryReason })},
-                clarification = ${r.clarification},
+            UPDATE conversation_turn_requirements r
+            SET status = x.status,
+                route_outcomes = x.route_outcomes,
+                claims = x.claims,
+                gaps = x.gaps,
+                coverage = x.coverage,
+                clarification = x.clarification,
                 updated_at = now()
-            WHERE workspace_id = ${ws} AND turn_id = ${ctx.turnId}
-              AND revision = ${ctx.revision} AND requirement_id = ${r.requirement.id}`);
+            FROM jsonb_to_recordset(${reqUpdatesJson}::jsonb) AS x(
+              requirement_id text, status text, route_outcomes jsonb, claims jsonb,
+              gaps jsonb, coverage jsonb, clarification text
+            )
+            WHERE r.workspace_id = ${ws} AND r.turn_id = ${ctx.turnId}
+              AND r.revision = ${ctx.revision} AND r.requirement_id = x.requirement_id`);
         }
 
         const updatedTurn = await one<{
@@ -1442,33 +1576,54 @@ export class ConversationService {
                   completed_at = now(),
                   updated_at = now()
               WHERE workspace_id = ${ws} AND id = ${ctx.turnId} AND cancelled_at IS NULL
+                AND status IN ('running', 'processing', 'queued')
               RETURNING id, thread_id, parent_turn_id, turn_ordinal, request_id, channel, requested_audience, effective_audience,
                         message_text, attachment_ids, status, revision, answer_text, answer_language, displayed_entity_ids,
                         result_payload, error_code, error_message, created_at, completed_at`,
         );
 
-        await tx.execute(sql`
-          UPDATE conversation_threads
-          SET memory_state = ${jsonb(nextMemory)},
-              summary_json = ${jsonb({
-                lastTurnId: ctx.turnId,
-                activeConstraints: nextMemory.activeConstraints ?? {},
-                selectedCode: nextMemory.selectedCode ?? null,
-                activeResultSessionId: nextMemory.activeResultSessionId ?? null,
-                rfqJobId,
-                updatedAt: new Date().toISOString(),
-              })},
-              summary_revision = summary_revision + 1,
-              summary_through_ordinal = GREATEST(summary_through_ordinal, COALESCE((SELECT turn_ordinal FROM conversation_turns WHERE id = ${ctx.turnId}), 1)),
-              active_revision = active_revision + 1,
-              updated_at = now()
-          WHERE workspace_id = ${ws} AND id = ${ctx.threadId}`);
+        // If turn was cancelled or superseded while executing, do not overwrite thread memory!
+        if (!updatedTurn) {
+          return null;
+        }
+
+        // Compare-and-set on active_revision when expectedActiveRevision is known so a late turn never clobbers newer memory
+        const threadCasClause =
+          ctx.expectedActiveRevision !== undefined
+            ? sql`AND active_revision = ${ctx.expectedActiveRevision}`
+            : sql``;
+        const updatedThread = await one<{ id: string }>(
+          tx,
+          sql`UPDATE conversation_threads
+              SET memory_state = ${jsonb(nextMemory)},
+                  summary_json = ${jsonb({
+                    lastTurnId: ctx.turnId,
+                    activeConstraints: nextMemory.activeConstraints ?? {},
+                    selectedCode: nextMemory.selectedCode ?? null,
+                    activeResultSessionId: nextMemory.activeResultSessionId ?? null,
+                    rfqJobId,
+                    updatedAt: new Date().toISOString(),
+                  })},
+                  summary_revision = summary_revision + 1,
+                  summary_through_ordinal = GREATEST(summary_through_ordinal, COALESCE(${updatedTurn.turn_ordinal}, 1)),
+                  active_revision = active_revision + 1,
+                  updated_at = now()
+              WHERE workspace_id = ${ws} AND id = ${ctx.threadId} ${threadCasClause}
+              RETURNING id`,
+        );
+        if (!updatedThread && ctx.expectedActiveRevision !== undefined) {
+          this.logger.warn(
+            { workspace: redact(ws), thread: redact(ctx.threadId), turn: redact(ctx.turnId) },
+            'Thread active_revision advanced concurrently; preserving newer thread memory while keeping turn result',
+          );
+        }
 
         await tx.execute(sql`
           UPDATE conversation_idempotency_keys
           SET status = ${turnStatus === 'failed' ? 'failed' : 'completed'}, updated_at = now()
           WHERE workspace_id = ${ws} AND operation = 'submit_turn' AND request_id = ${ctx.requestId}`);
 
+        const tel = telemetry.summary();
         await tx.execute(sql`
           INSERT INTO retrieval_traces (
             workspace_id, request_id, turn_id, channel, effective_audience, routes_json,
@@ -1477,9 +1632,20 @@ export class ConversationService {
             ${ws}, ${ctx.requestId}, ${ctx.turnId}, ${scope.channel}, ${scope.effectiveAudience},
             ${jsonb(allBranches)}, ${jsonb([...allSourceVersions])},
             ${jsonb({ supported: allSupported.length, conditional: allConditional.length, gaps: allGaps.length, displayed: displayedEntityIds.length })},
-            ${reqResults.find((r) => r.recoveryReason)?.recoveryReason ?? null},
+            ${reqResults.find((r) => r.recoveryReason)?.recoveryReason ?? tel.fallbackReason},
             ${latencyMs},
-            ${jsonb({ usedSynthesis: rendered.usedSynthesis, validationViolations: rendered.validationViolations.length, policyVersion: rendered.policyVersion, modelUsed: rendered.modelUsed })}
+            ${jsonb({
+              usedSynthesis: rendered.usedSynthesis,
+              validationViolations: rendered.validationViolations.length,
+              policyVersion: rendered.policyVersion,
+              modelUsed: rendered.modelUsed,
+              promptTokens: tel.promptTokens,
+              completionTokens: tel.completionTokens,
+              estimatedCostUsd: tel.estimatedCostUsd,
+              ttftMs: tel.ttftMs,
+              totalDurationMs: tel.totalDurationMs,
+              correlationId: tel.correlationId,
+            })}
           )`);
 
         await flushPendingEvents(tx);
@@ -1554,8 +1720,19 @@ export class ConversationService {
     afterSeq = 0,
     actor?: ConversationActorScope,
   ) {
-    await this.getTurn(ws, turnId, effectiveAudience, actor);
-    return this.database.withTenant(ws, (tx) =>
+    const snap = await this.getTurnEventsSnapshot(ws, turnId, effectiveAudience, afterSeq, actor);
+    return snap.events;
+  }
+
+  async getTurnEventsSnapshot(
+    ws: string,
+    turnId: string,
+    effectiveAudience: Audience,
+    afterSeq = 0,
+    actor?: ConversationActorScope,
+  ) {
+    const turn = await this.getTurn(ws, turnId, effectiveAudience, actor);
+    const events = await this.database.withTenant(ws, (tx) =>
       q<{ seq: number; event_type: string; label: string; payload: Record<string, unknown>; created_at: string }>(
         tx,
         sql`SELECT seq, event_type, label, payload, created_at
@@ -1565,6 +1742,7 @@ export class ConversationService {
             LIMIT 200`,
       ),
     );
+    return { turn, events };
   }
 
   async cancelTurn(ws: string, userId: string, turnId: string, canViewAll = false) {
@@ -1799,40 +1977,73 @@ export class ConversationService {
   }
 
   private async loadWorkspaceHelpReadiness(ws: string, scope: TrustedScope): Promise<WorkspaceHelpReadiness> {
+    const cached = this.helpReadinessCache.get(ws);
+    const now = Date.now();
+    if (cached && cached.expiresAt > now) {
+      return {
+        workspaceId: ws,
+        companyName: cached.name,
+        businessType: cached.businessType,
+        companyInfoReady: cached.companyInfoReady,
+        catalogReady: cached.catalogReady,
+        policiesReady: cached.policiesReady,
+        taxConfigured: cached.taxConfigured,
+        canReadKnowledge: scope.capabilities.includes('knowledge.read'),
+        canReviewQuotes: scope.capabilities.includes('quotes.review'),
+        canApproveQuotes: scope.capabilities.includes('quotes.approve'),
+        emailDeliveryConnected: false,
+        schedulesBackendActive: false,
+      };
+    }
     try {
-      return await this.database.withTenant(ws, async (tx) => {
-        const wsRow = await one<{ name: string; business_type: 'product' | 'service' | 'hybrid' | null }>(
+      const snap = await this.database.withTenant(ws, async (tx) => {
+        const row = await one<{
+          name: string | null;
+          business_type: 'product' | 'service' | 'hybrid' | null;
+          company_ready: boolean;
+          catalog_ready: boolean;
+          policies_ready: boolean;
+          tax_configured: boolean;
+        }>(
           tx,
-          sql`SELECT name, business_type FROM workspaces WHERE id = ${ws}`,
+          sql`SELECT
+                w.name,
+                w.business_type,
+                EXISTS (SELECT 1 FROM knowledge_sources s WHERE s.workspace_id = ${ws} AND s.deleted_at IS NULL AND s.active_version_id IS NOT NULL AND s.category_slug = 'company-info') AS company_ready,
+                EXISTS (SELECT 1 FROM knowledge_sources s WHERE s.workspace_id = ${ws} AND s.deleted_at IS NULL AND s.active_version_id IS NOT NULL AND s.category_slug = 'products-services') AS catalog_ready,
+                EXISTS (SELECT 1 FROM knowledge_sources s WHERE s.workspace_id = ${ws} AND s.deleted_at IS NULL AND s.active_version_id IS NOT NULL AND s.category_slug = 'policies-sla') AS policies_ready,
+                COALESCE((SELECT t.configured FROM workspace_tax_settings t WHERE t.workspace_id = ${ws} LIMIT 1), false) AS tax_configured
+              FROM workspaces w
+              WHERE w.id = ${ws}`,
         );
-        const catRows = await q<{ category_slug: string; published: number }>(
-          tx,
-          sql`SELECT category_slug, count(*) FILTER (WHERE active_version_id IS NOT NULL)::int AS published
-              FROM knowledge_sources
-              WHERE workspace_id = ${ws} AND deleted_at IS NULL
-                AND category_slug IN ('company-info', 'products-services', 'policies-sla')
-              GROUP BY category_slug`,
-        );
-        const taxRow = await one<{ configured: boolean }>(
-          tx,
-          sql`SELECT configured FROM workspace_tax_settings WHERE workspace_id = ${ws}`,
-        );
-        const catMap = new Map(catRows.map((c) => [c.category_slug, c.published > 0]));
         return {
-          workspaceId: ws,
-          companyName: wsRow?.name ?? 'your workspace',
-          businessType: wsRow?.business_type ?? null,
-          companyInfoReady: Boolean(catMap.get('company-info')),
-          catalogReady: Boolean(catMap.get('products-services')),
-          policiesReady: Boolean(catMap.get('policies-sla')),
-          taxConfigured: Boolean(taxRow?.configured),
-          canReadKnowledge: scope.capabilities.includes('knowledge.read'),
-          canReviewQuotes: scope.capabilities.includes('quotes.review'),
-          canApproveQuotes: scope.capabilities.includes('quotes.approve'),
-          emailDeliveryConnected: false,
-          schedulesBackendActive: false,
+          name: row?.name ?? 'your workspace',
+          businessType: row?.business_type ?? null,
+          companyInfoReady: Boolean(row?.company_ready),
+          catalogReady: Boolean(row?.catalog_ready),
+          policiesReady: Boolean(row?.policies_ready),
+          taxConfigured: Boolean(row?.tax_configured),
         };
       });
+      if (this.helpReadinessCache.size > 200) {
+        const first = this.helpReadinessCache.keys().next().value;
+        if (first) this.helpReadinessCache.delete(first);
+      }
+      this.helpReadinessCache.set(ws, { ...snap, expiresAt: now + 30_000 });
+      return {
+        workspaceId: ws,
+        companyName: snap.name,
+        businessType: snap.businessType,
+        companyInfoReady: snap.companyInfoReady,
+        catalogReady: snap.catalogReady,
+        policiesReady: snap.policiesReady,
+        taxConfigured: snap.taxConfigured,
+        canReadKnowledge: scope.capabilities.includes('knowledge.read'),
+        canReviewQuotes: scope.capabilities.includes('quotes.review'),
+        canApproveQuotes: scope.capabilities.includes('quotes.approve'),
+        emailDeliveryConnected: false,
+        schedulesBackendActive: false,
+      };
     } catch {
       return {
         workspaceId: ws,
