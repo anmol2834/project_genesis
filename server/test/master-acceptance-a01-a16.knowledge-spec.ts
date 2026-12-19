@@ -1206,7 +1206,15 @@ describe('ProxiPilot Master Acceptance Gates A01–A16 (Real PG + pgvector + For
     await admin.query(`UPDATE knowledge_entities SET status = 'archived' WHERE id = $1`, [tempEnt.entityId]);
     expect((await retrieval.priceOf(wsA, 'TEMP-REVOKE-1', 'buyer')).status).toBe('not_found');
 
-    // 3) Migration 0007 (+ dependent 0008 columns) Rollback Rehearsal -> DOWN -> UP -> verify forced RLS!
+    // 3) Migration 0007 (+ dependent 0008 & 0012 objects) Rollback Rehearsal -> DOWN -> UP -> verify forced RLS!
+    const downSql0012 = readFileSync(
+      resolve(import.meta.dirname, '..', 'src', 'infrastructure', 'database', 'migrations', 'rollback', '0012_reliable_quotations_customers.down.sql'),
+      'utf8',
+    );
+    const upSql0012 = readFileSync(
+      resolve(import.meta.dirname, '..', 'src', 'infrastructure', 'database', 'migrations', '0012_reliable_quotations_customers.sql'),
+      'utf8',
+    );
     const downSql0008 = readFileSync(
       resolve(import.meta.dirname, '..', 'src', 'infrastructure', 'database', 'migrations', 'rollback', '0008_quotation_workflow_and_templates.down.sql'),
       'utf8',
@@ -1224,19 +1232,23 @@ describe('ProxiPilot Master Acceptance Gates A01–A16 (Real PG + pgvector + For
       'utf8',
     );
 
+    await admin.query(downSql0012);
     await admin.query(downSql0008);
     await admin.query(downSql);
     const afterDown = await rawSql<{ n: number }>(
       `SELECT count(*)::int AS n FROM pg_class WHERE relname = ANY($1::text[]) AND relkind = 'r'`,
-      [['quote_reviews', 'quote_draft_versions', 'stock_verification_observations', 'workspace_tax_settings']],
+      [['quote_reviews', 'quote_draft_versions', 'stock_verification_observations', 'workspace_tax_settings', 'customers', 'quote_notes']],
     );
     expect(afterDown[0].n).toBe(0);
 
-    // Re-apply 0007 UP then 0008 UP cleanly
+    // Re-apply 0007 UP -> 0008 UP -> 0012 UP cleanly
     for (const stmt of upSql.split('--> statement-breakpoint').map((s) => s.trim()).filter(Boolean)) {
       await admin.query(stmt);
     }
     for (const stmt of upSql0008.split('--> statement-breakpoint').map((s) => s.trim()).filter(Boolean)) {
+      await admin.query(stmt);
+    }
+    for (const stmt of upSql0012.split('--> statement-breakpoint').map((s) => s.trim()).filter(Boolean)) {
       await admin.query(stmt);
     }
     const tables0007 = [

@@ -312,13 +312,35 @@ export class ResultSessionService {
       // Rehydrate live visibility/price/stock so revoked or deleted items are filtered out!
       let hydrated = await this.rehydrateLiveItems(tx, ws, candidateBatch, input.effectiveAudience, session.next_offset);
 
-      // If some items in candidateBatch were deleted/revoked, pull additional unseen items so we don't under-fill unnecessarily
+      // Batched stale-page top-up (Phase 4 & 7): if items in candidateBatch were deleted/revoked,
+      // fetch unseen replacements in batches instead of serial 1-by-1 queries!
       while (hydrated.length < session.page_size && cursorIdx < allOrdered.length) {
-        const nextCand = allOrdered[cursorIdx];
-        cursorIdx += 1;
-        if (shownSet.has(nextCand.entityId) || rejectedSet.has(nextCand.entityId)) continue;
-        const extra = await this.rehydrateLiveItems(tx, ws, [nextCand], input.effectiveAudience, session.next_offset + hydrated.length);
-        hydrated = [...hydrated, ...extra];
+        const needed = session.page_size - hydrated.length;
+        const batchTarget = Math.max(needed * 2, session.page_size);
+        const topUpBatch: Array<{ cand: StoredResultCandidate; endCursor: number }> = [];
+        while (cursorIdx < allOrdered.length && topUpBatch.length < batchTarget) {
+          const nextCand = allOrdered[cursorIdx];
+          cursorIdx += 1;
+          if (shownSet.has(nextCand.entityId) || rejectedSet.has(nextCand.entityId)) continue;
+          topUpBatch.push({ cand: nextCand, endCursor: cursorIdx });
+        }
+        if (topUpBatch.length === 0) break;
+        const extra = await this.rehydrateLiveItems(
+          tx,
+          ws,
+          topUpBatch.map((b) => b.cand),
+          input.effectiveAudience,
+          session.next_offset + hydrated.length,
+        );
+        if (extra.length > needed) {
+          const kept = extra.slice(0, needed);
+          const lastKeptId = kept[kept.length - 1]?.entityId;
+          const matchEntry = topUpBatch.find((b) => b.cand.entityId === lastKeptId);
+          if (matchEntry) cursorIdx = matchEntry.endCursor;
+          hydrated = [...hydrated, ...kept];
+        } else {
+          hydrated = [...hydrated, ...extra];
+        }
       }
 
       // Re-number ordinals cleanly 1..pageSize

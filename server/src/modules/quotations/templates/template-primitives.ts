@@ -168,14 +168,43 @@ export function renderTotalsRows(totals: QuoteCanonicalTotals, locale = 'en-IN')
     rows.push(`<div class="t-row"><span>Subtotal</span><span class="mono">${fmtMoney(totals.subtotal, cur, locale)}</span></div>`);
   }
 
+  // Typed freight charge rendered exactly once (Phase 5 & 6)
+  if (totals.freightMode === 'chargeable' && totals.freightAmount && Number(totals.freightAmount) > 0) {
+    rows.push(
+      `<div class="t-row"><span>${esc(totals.freightLabel || 'Freight / Delivery')}</span><span class="mono">${fmtMoney(totals.freightAmount, cur, locale)}</span></div>`,
+    );
+  } else if (totals.freightMode === 'included' || totals.freightMode === 'waived') {
+    rows.push(
+      `<div class="t-row t-muted"><span>${esc(totals.freightLabel || 'Freight / Delivery')}</span><span>${totals.freightMode === 'included' ? 'Included' : 'Waived'}</span></div>`,
+    );
+  } else if (totals.freightMode === 'unresolved') {
+    rows.push(
+      `<div class="t-row t-warn"><span>${esc(totals.freightLabel || 'Freight / Delivery')}</span><span>Pending confirmation</span></div>`,
+    );
+  }
+
   if (totals.taxConfirmed && totals.taxAmount !== null) {
     const modeTag = totals.taxInclusive ? ' (incl.)' : '';
-    rows.push(
-      `<div class="t-row"><span>${esc(totals.taxLabel)}${modeTag}</span><span class="mono">${fmtMoney(totals.taxAmount, cur, locale)}</span></div>`,
-    );
-    rows.push(
-      `<div class="t-row t-grand"><span>Grand Total</span><span class="mono">${fmtMoney(totals.grandTotal, cur, locale)}</span></div>`,
-    );
+    if (totals.taxBreakdown && totals.taxBreakdown.length > 0) {
+      for (const comp of totals.taxBreakdown) {
+        rows.push(
+          `<div class="t-row"><span>${esc(comp.label)} (${esc(comp.ratePct)}%)${modeTag}</span><span class="mono">${fmtMoney(comp.amount, cur, locale)}</span></div>`,
+        );
+      }
+    } else {
+      rows.push(
+        `<div class="t-row"><span>${esc(totals.taxLabel)}${modeTag}</span><span class="mono">${fmtMoney(totals.taxAmount, cur, locale)}</span></div>`,
+      );
+    }
+    if (totals.freightMode === 'unresolved' || totals.grandTotal === null) {
+      rows.push(
+        `<div class="t-row t-grand"><span>Total (pending freight confirmation)</span><span class="mono">—</span></div>`,
+      );
+    } else {
+      rows.push(
+        `<div class="t-row t-grand"><span>Grand Total</span><span class="mono">${fmtMoney(totals.grandTotal, cur, locale)}</span></div>`,
+      );
+    }
   } else {
     rows.push(
       `<div class="t-row t-muted"><span>${esc(totals.taxLabel || 'Tax')}</span><span>Tax unconfirmed</span></div>`,
@@ -359,33 +388,55 @@ export function buildBasePrintCss(opts: {
   `;
 }
 
+export function isIssuedCommercialDocument(doc: QuoteDocument): boolean {
+  return (
+    !doc.isPreview &&
+    doc.lifecycleState === 'issued' &&
+    doc.approvalStatus !== 'pending_approval' &&
+    doc.approvalStatus !== 'rejected'
+  );
+}
+
 export function renderDraftBanner(doc: QuoteDocument): string {
-  if (doc.isPreview) {
+  if (doc.isPreview || doc.lifecycleState === 'preview') {
     return `<div class="draft-strip" style="background:#f8fafc;border-color:#cbd5e1;color:#334155;">
       <span>PREVIEW ONLY — NO QUOTATION NUMBER ASSIGNED YET</span>
       <span class="aud-tag" style="border-color:#cbd5e1;color:#475569;">Preview</span>
     </div>`;
   }
-  if (doc.approvalStatus === 'pending_approval') {
+  if (doc.approvalStatus === 'pending_approval' || doc.lifecycleState === 'pending_approval') {
     return `<div class="draft-strip" style="background:#fffbeb;border-color:#fde68a;color:#92400e;">
-      <span>QUOTATION ${esc(doc.draftCode)} · v${doc.versionNumber} — PENDING MANAGER APPROVAL</span>
-      <span class="aud-tag" style="border-color:#fcd34d;color:#92400e;">Approval Pending</span>
+      <span>DRAFT QUOTATION ${esc(doc.draftCode)} · v${doc.versionNumber} — PENDING MANAGER APPROVAL (NOT ISSUED)</span>
+      <span class="aud-tag" style="border-color:#fcd34d;color:#92400e;">Draft · Pending Approval</span>
     </div>`;
   }
-  // Confirmed final quotation: clean, original commercial document with NO draft banner!
+  if (!isIssuedCommercialDocument(doc)) {
+    return `<div class="draft-strip">
+      <span>DRAFT QUOTATION ${esc(doc.draftCode)} · v${doc.versionNumber} — NOT YET ISSUED</span>
+      <span class="aud-tag">Draft</span>
+    </div>`;
+  }
+  // Explicitly issued commercial quotation: clean final document with NO draft banner!
   return '';
 }
 
 export function renderDraftFooter(doc: QuoteDocument): string {
-  if (doc.isPreview) {
+  if (doc.isPreview || doc.lifecycleState === 'preview') {
     return `<footer class="draft-footer keep-together">
-      <span>PREVIEW ONLY — Review layout and details before confirming your final quotation.</span>
+      <span>PREVIEW ONLY — Review layout and details before confirming your quotation.</span>
       <span class="mono" style="white-space:nowrap;">PREVIEW · ${esc(doc.templateId)}</span>
     </footer>`;
   }
   const sellerMeta = [doc.seller.legalName, doc.seller.website].filter(Boolean).join(' · ');
+  if (!isIssuedCommercialDocument(doc)) {
+    return `<footer class="draft-footer keep-together">
+      <span>DRAFT QUOTATION (UNISSUED) · ${esc(sellerMeta)}</span>
+      <span class="mono" style="white-space:nowrap;">${esc(doc.draftCode)} · v${doc.versionNumber}</span>
+    </footer>`;
+  }
+  const issuedStamp = doc.issuedAt ? ` · Issued ${fmtDate(doc.issuedAt, doc.locale, doc.timezone)}` : '';
   return `<footer class="draft-footer keep-together">
-    <span>Commercial Quotation · ${esc(sellerMeta)}</span>
+    <span>Commercial Quotation · ${esc(sellerMeta)}${esc(issuedStamp)}</span>
     <span class="mono" style="white-space:nowrap;">${esc(doc.draftCode)} · v${doc.versionNumber}</span>
   </footer>`;
 }
@@ -395,10 +446,19 @@ export function buildRunningHeaderFooterTemplates(doc: QuoteDocument): {
   footerTemplate: string;
 } {
   const sellerShort = esc(doc.seller.legalName).slice(0, 48);
-  const label = doc.isPreview ? 'PREVIEW ONLY' : `Quotation ${doc.draftCode} · v${doc.versionNumber}`;
-  const footerLeft = doc.isPreview
-    ? 'PREVIEW ONLY — NOT CONFIRMED'
-    : `Commercial Quotation · ${sellerShort}`;
+  const issued = isIssuedCommercialDocument(doc);
+  const label =
+    doc.isPreview || doc.lifecycleState === 'preview'
+      ? 'PREVIEW ONLY'
+      : issued
+        ? `Quotation ${doc.draftCode} · v${doc.versionNumber}`
+        : `DRAFT Quotation ${doc.draftCode} · v${doc.versionNumber}`;
+  const footerLeft =
+    doc.isPreview || doc.lifecycleState === 'preview'
+      ? 'PREVIEW ONLY — NOT CONFIRMED'
+      : issued
+        ? `Commercial Quotation · ${sellerShort}`
+        : `DRAFT — NOT ISSUED · ${sellerShort}`;
   return {
     headerTemplate: `<div style="width:100%;font-family:sans-serif;font-size:7.5px;color:#64748b;padding:0 12mm;display:flex;justify-content:space-between;">
       <span>${sellerShort}</span>

@@ -20,6 +20,7 @@ const createRfqSchema = z.object({
   turnId: uuid.nullable().optional(),
   audience: audienceSchema,
   idempotencyKey: z.string().trim().min(6).max(160).optional(),
+  asyncExtract: z.boolean().optional().default(false),
 });
 
 const patchRfqLineSchema = z.object({
@@ -59,6 +60,7 @@ export class RfqController {
         turnId: body.turnId ?? null,
         effectiveAudience: resolveAudience(access, body.audience),
         idempotencyKey: body.idempotencyKey ?? `rfq:${body.attachmentIds.slice().sort().join(',')}:${Date.now()}`,
+        asyncExtract: body.asyncExtract,
       },
       undefined,
       access.capabilities.includes('conversations.view_all'),

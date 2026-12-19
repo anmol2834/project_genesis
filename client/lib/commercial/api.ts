@@ -880,6 +880,8 @@ export interface QuotationDraftLibraryItem {
   linkedRfqFileNames: string[];
   versionNumber: number;
   draftCode: string;
+  lifecycleState?: "draft" | "pending_approval" | "approved" | "issued" | string;
+  issuedAt?: string | null;
   effectiveAudience: Audience;
   buyerName: string | null;
   contactName: string | null;
@@ -1021,5 +1023,187 @@ export function listQuotationLibrary(
   if (params.limit) qs.set("limit", String(params.limit));
   return apiRequest<QuotationLibraryResponse>(
     `/workspaces/${encodeURIComponent(workspaceId)}/quotations/library?${qs.toString()}`,
+  );
+}
+
+/* ------------------------------------------- Phase 6 Quotation Workspace API -- */
+
+export type QuoteTypedCommandPayload =
+  | {
+      kind: "update_quantity";
+      lineId?: string;
+      ordinal?: number;
+      quotedQuantity: string;
+      unit?: string | null;
+    }
+  | { kind: "apply_discount"; lineId?: string; discountPct: number }
+  | {
+      kind: "replace_item";
+      lineId: string;
+      entityId: string;
+      itemCode?: string | null;
+      itemTitle?: string | null;
+      requestedCode?: string | null;
+      reason?: string;
+    }
+  | {
+      kind: "update_terms";
+      validityDays?: number;
+      paymentTerms?: string;
+      deliveryTerms?: string;
+      warrantyTerms?: string;
+      notes?: string;
+    }
+  | {
+      kind: "update_freight";
+      freightCharge: {
+        mode: "included" | "chargeable" | "waived" | "inapplicable" | "unresolved";
+        amount?: string | null;
+        currency?: string | null;
+        label?: string | null;
+        taxable?: boolean;
+        payer?: "buyer" | "seller" | "shared";
+      };
+    }
+  | {
+      kind: "update_buyer";
+      customerId?: string | null;
+      buyerName?: string | null;
+      buyerDetails?: Record<string, string | null | undefined>;
+    }
+  | { kind: "update_template"; templateId: string }
+  | { kind: "exclude_line"; lineId: string; excluded: boolean; reason?: string };
+
+export interface QuoteCommandDiff {
+  revisionFrom: number;
+  revisionTo: number;
+  changes: Array<{ field: string; before: string | null; after: string | null }>;
+}
+
+export function applyQuoteCommand(
+  workspaceId: string,
+  reviewId: string,
+  input: {
+    expectedRevision: number;
+    audience: Audience;
+    idempotencyKey?: string;
+    command: QuoteTypedCommandPayload;
+  },
+): Promise<{ review: QuoteReviewDetail; diff: QuoteCommandDiff }> {
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/reviews/${encodeURIComponent(reviewId)}/command`,
+    { method: "POST", body: JSON.stringify(input) },
+  );
+}
+
+export function issueQuoteDraft(
+  workspaceId: string,
+  draftId: string,
+  input: { audience: Audience; idempotencyKey?: string; approveAndIssue?: boolean },
+): Promise<{
+  draftId: string;
+  draftCode: string;
+  lifecycleState: "issued";
+  issuedAt: string;
+  issuedSha256: string;
+  issuedSizeBytes: number;
+  issuedPageCount: number | null;
+  idempotentReplay: boolean;
+}> {
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/drafts/${encodeURIComponent(draftId)}/issue`,
+    { method: "POST", body: JSON.stringify(input) },
+  );
+}
+
+export function reviseQuoteReview(
+  workspaceId: string,
+  reviewId: string,
+  input: { audience: Audience; reason?: string },
+): Promise<QuoteReviewDetail> {
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/reviews/${encodeURIComponent(reviewId)}/revise`,
+    { method: "POST", body: JSON.stringify(input) },
+  );
+}
+
+export interface QuoteNoteView {
+  id: string;
+  review_id: string;
+  draft_id: string | null;
+  author_user_id: string | null;
+  body: string;
+  visibility: string;
+  created_at: string;
+}
+
+export function listQuoteNotes(
+  workspaceId: string,
+  reviewId: string,
+  audience: Audience,
+): Promise<QuoteNoteView[]> {
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/reviews/${encodeURIComponent(reviewId)}/notes?audience=${audience}`,
+  );
+}
+
+export function addQuoteNote(
+  workspaceId: string,
+  reviewId: string,
+  input: { body: string; visibility?: "internal_only" | "team"; draftId?: string | null },
+): Promise<QuoteNoteView> {
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/reviews/${encodeURIComponent(reviewId)}/notes`,
+    { method: "POST", body: JSON.stringify(input) },
+  );
+}
+
+export interface QuoteLinkedDocumentView {
+  id: string;
+  review_id: string;
+  draft_id: string | null;
+  document_role: string;
+  title: string;
+  file_name: string | null;
+  sha256: string | null;
+  size_bytes: number | null;
+  version_label: string | null;
+  audience: string;
+  source_ref_id: string | null;
+  created_at: string;
+}
+
+export function listQuoteLinkedDocuments(
+  workspaceId: string,
+  reviewId: string,
+  audience: Audience,
+): Promise<QuoteLinkedDocumentView[]> {
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/reviews/${encodeURIComponent(reviewId)}/documents?audience=${audience}`,
+  );
+}
+
+export function addQuoteLinkedDocument(
+  workspaceId: string,
+  reviewId: string,
+  input: {
+    documentRole:
+      | "rfq_source"
+      | "quote_draft_pdf"
+      | "quote_issued_pdf"
+      | "purchase_order"
+      | "proforma"
+      | "invoice"
+      | "supporting";
+    title: string;
+    fileName?: string | null;
+    versionLabel?: string | null;
+    audience?: "buyer" | "internal";
+    sourceRefId?: string | null;
+  },
+): Promise<QuoteLinkedDocumentView> {
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/reviews/${encodeURIComponent(reviewId)}/documents`,
+    { method: "POST", body: JSON.stringify(input) },
   );
 }

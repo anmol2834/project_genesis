@@ -1004,12 +1004,24 @@ export class ConversationService {
 
     // Handle workflow-aware intents deterministically BEFORE fallback rendering (Section 3 & 4)
     const isMetaClarify = requirements.length === 1 && requirements[0].intent === 'workflow_clarify';
+    const isQuoteDocumentAction =
+      requirements.length === 1 &&
+      requirements[0].intent === 'quote_document_action' &&
+      Boolean(requirements[0].quoteDocumentRef);
     const isPureQuoteStart =
       requirements.length === 1 &&
       requirements[0].intent === 'quote_workflow' &&
       requirements[0].queryMode === 'no_retrieval';
+    const isQuoteDiscovery =
+      requirements.length === 1 &&
+      requirements[0].intent === 'quote_workflow' &&
+      requirements[0].queryMode === 'discovery';
     const isStructuredQuoteLines =
       requirements.length > 0 && requirements.every((r) => r.intent === 'quote_workflow' && r.structuredSelection);
+
+    const actorScope: ConversationActorScope | undefined = scope.actorId
+      ? { userId: scope.actorId, canViewAll: scope.capabilities.includes('conversations.view_all') }
+      : undefined;
 
     if (isMetaClarify) {
       const currentWf = await this.workflows.getThreadWorkflow(ws, ctx.threadId, scope.effectiveAudience, scope.capabilities);
@@ -1018,8 +1030,106 @@ export class ConversationService {
         parsed.language,
       );
       workflowContract = currentWf.workflow;
+    } else if (isQuoteDocumentAction) {
+      // Phase 2: Resolve quote document references strictly inside the authorized quotations namespace
+      // without falling back to product SKU search or creating a replacement document!
+      const ref = requirements[0].quoteDocumentRef!;
+      const drafts = await this.quotations.listDrafts(ws, scope.effectiveAudience, 50, actorScope).catch(() => []);
+      const reviews = await this.quotations.listReviews(ws, scope.effectiveAudience, 50, actorScope).catch(() => []);
+
+      const codeUpper = ref.quoteCode?.toUpperCase() ?? null;
+      const matchingDrafts = codeUpper
+        ? drafts.filter(
+            (d) =>
+              d.draft_code.toUpperCase() === codeUpper ||
+              d.draft_code.toUpperCase().startsWith(`${codeUpper}-`) ||
+              d.review_id.toUpperCase().startsWith(codeUpper.replace(/^QT-/, '')),
+          )
+        : ctx.memory.activeReviewId
+          ? drafts.filter((d) => d.review_id === ctx.memory.activeReviewId)
+          : drafts.slice(0, 5);
+
+      const distinctReviewIds = [...new Set(matchingDrafts.map((d) => d.review_id))];
+      if (distinctReviewIds.length > 1 && (codeUpper || !ctx.memory.activeReviewId)) {
+        const listText = distinctReviewIds
+          .slice(0, 5)
+          .map((rid) => {
+            const latest = matchingDrafts.find((d) => d.review_id === rid)!;
+            return `- **${latest.draft_code}** (v${latest.version_number}, ${latest.approval_status}${latest.buyer_name ? `, buyer: ${latest.buyer_name}` : ''})`;
+          })
+          .join('\n');
+        directResponseText = `Multiple quotations match your request. Please specify which one you want:\n\n${listText}`;
+      } else {
+        const targetReviewId =
+          distinctReviewIds[0] ??
+          ctx.memory.activeReviewId ??
+          (codeUpper
+            ? reviews.find((r) => r.id.toUpperCase().startsWith(codeUpper.replace(/^QT-/, '')))?.id ?? null
+            : reviews[0]?.id ?? null);
+
+        if (!targetReviewId) {
+          directResponseText = codeUpper
+            ? `I could not find an authorized quotation matching **${codeUpper}** in this workspace. No new quotation was created.`
+            : 'There is no active or saved quotation in this thread yet. Tell me which quote number (e.g. `QT-...`) you want to view or download.';
+        } else {
+          const rev = await this.quotations.getReview(ws, targetReviewId, scope.effectiveAudience, actorScope).catch(() => null);
+          if (!rev) {
+            directResponseText = `Quotation **${codeUpper ?? targetReviewId}** is not accessible in your current scope.`;
+          } else {
+            nextActiveReviewId = rev.id;
+            const sortedDrafts = [...rev.drafts].sort((a, b) => b.versionNumber - a.versionNumber);
+            if (ref.action === 'download_previous_approved') {
+              const approved = sortedDrafts.find((d) => d.approvalStatus === 'approved' || d.approvalStatus === 'not_required');
+              if (!approved) {
+                directResponseText = `No previously approved version exists for this quotation yet (latest version is **${sortedDrafts[0]?.draftCode ?? 'working draft'}** with status \`${sortedDrafts[0]?.approvalStatus ?? rev.status}\`).`;
+              } else {
+                directResponseText = `Found approved quotation **${approved.draftCode}** (v${approved.versionNumber}, PDF status: **${approved.pdfStatus}**). Use the download action below — no new version was created.`;
+                workflowContract = await this.workflows.computeContractForReview(
+                  ws,
+                  ctx.threadId,
+                  rev.id,
+                  scope.effectiveAudience,
+                  scope.capabilities,
+                  { turnId: ctx.turnId },
+                );
+              }
+            } else if (ref.action === 'compare_previous') {
+              if (sortedDrafts.length < 2) {
+                directResponseText = `This quotation currently has ${sortedDrafts.length} saved version(s) (${sortedDrafts[0]?.draftCode ?? 'working review only'}), so there is no earlier saved version to compare yet.`;
+              } else {
+                const [curr, prev] = sortedDrafts;
+                const currTotal = curr.totals?.grandTotal ?? '—';
+                const prevTotal = prev.totals?.grandTotal ?? '—';
+                directResponseText =
+                  `Comparison between **${curr.draftCode} (v${curr.versionNumber})** and **${prev.draftCode} (v${prev.versionNumber})**:\n\n` +
+                  `- **Total:** ${prev.totals?.currency ?? ''} ${prevTotal} → ${curr.totals?.currency ?? ''} ${currTotal}\n` +
+                  `- **Approval:** ${prev.approvalStatus} → ${curr.approvalStatus}\n` +
+                  `- **Template:** ${prev.templateId} → ${curr.templateId}`;
+              }
+            } else {
+              const latestDraft = sortedDrafts[0] ?? null;
+              workflowContract = await this.workflows.computeContractForReview(
+                ws,
+                ctx.threadId,
+                rev.id,
+                scope.effectiveAudience,
+                scope.capabilities,
+                { turnId: ctx.turnId },
+              );
+              const totalDisplay = rev.totals?.grandTotal
+                ? `${rev.totals.currency ?? ''} ${rev.totals.grandTotal}`.trim()
+                : 'pending verification';
+              directResponseText = latestDraft
+                ? `Loaded quotation **${latestDraft.draftCode}** (v${latestDraft.versionNumber}${rev.buyerName ? ` · Buyer: **${rev.buyerName}**` : ''}) · **${rev.lines.length} line(s)** · Total: **${totalDisplay}** · Approval: **${latestDraft.approvalStatus}** · PDF: **${latestDraft.pdfStatus}**.`
+                : `Loaded working quotation review (**r${rev.revision}**${rev.buyerName ? ` · Buyer: **${rev.buyerName}**` : ''}) · **${rev.lines.length} line(s)** · Total: **${totalDisplay}** · Status: **${rev.status}**.`;
+            }
+          }
+        }
+      }
     } else if (isStructuredQuoteLines && scope.actorId && scope.capabilities.includes('quotes.review')) {
       // Every bound SKU-quantity line is preserved and converted directly into a durable Quote Review!
+      const commercialFacts = requirements.find((r) => r.commercialFacts)?.commercialFacts ?? null;
+      const lineDiscountPct = commercialFacts?.discountPct ?? 0;
       const reviewLines = requirements.map((req, idx) => {
         const exec = reqResults[idx];
         const matched = exec?.displayedItems[0] ?? null;
@@ -1028,6 +1138,7 @@ export class ConversationService {
         const matchedKind = matched?.entityKind ?? exec?.supportedClaims[0]?.entityKind ?? 'product_variant';
         return {
           requirementText: req.rawText,
+          requestedCode: skuRaw,
           entityId: resolvedId,
           itemCode: matched?.code ?? skuRaw,
           itemTitle: matched?.title ?? null,
@@ -1038,22 +1149,61 @@ export class ConversationService {
           quotedQuantity: req.quantity ?? null,
           unit: req.unit ?? null,
           location: 'default',
-          discountPct: 0,
+          discountPct: lineDiscountPct,
           excluded: false,
           excludedAcknowledged: false,
         };
       });
 
       const shippingCharge = requirements.find((r) => r.shippingCharges)?.shippingCharges ?? null;
+      const freightCharge =
+        commercialFacts?.freightMode
+          ? {
+              mode: commercialFacts.freightMode,
+              amount: commercialFacts.freightAmount ?? (commercialFacts.freightMode === 'chargeable' ? shippingCharge : '0'),
+              currency: commercialFacts.freightCurrency ?? 'INR',
+              taxable: true,
+              payer: 'buyer' as const,
+            }
+          : shippingCharge
+            ? {
+                mode: 'chargeable' as const,
+                amount: shippingCharge,
+                currency: 'INR',
+                taxable: true,
+                payer: 'buyer' as const,
+              }
+            : undefined;
+
+      const buyerName = commercialFacts?.buyerName ?? requirements.find((r) => r.buyerName)?.buyerName ?? null;
+      const buyerAddress = commercialFacts?.buyerAddress ?? requirements.find((r) => r.buyerAddress)?.buyerAddress ?? null;
+      const buyerTaxId = commercialFacts?.buyerTaxId ?? requirements.find((r) => r.buyerTaxId)?.buyerTaxId ?? null;
+      const buyerTaxIdPlaceholder =
+        commercialFacts?.buyerTaxIdPlaceholder ?? requirements.find((r) => r.buyerTaxIdPlaceholder)?.buyerTaxIdPlaceholder ?? null;
+
       const review = await this.quotations.createReview(ws, scope.actorId, scope.effectiveAudience, {
         threadId: ctx.threadId,
         audience: scope.effectiveAudience,
+        buyerName,
+        ...(buyerAddress || buyerTaxId
+          ? {
+              buyerDetails: {
+                address: buyerAddress,
+                taxId: buyerTaxId, // NEVER stores placeholder like XXXXXXXX as verified!
+              },
+            }
+          : {}),
+        ...(freightCharge ? { freightCharge } : {}),
         lines: reviewLines,
-        ...(shippingCharge
+        ...(shippingCharge || commercialFacts?.paymentTerms
           ? {
               terms: {
-                deliveryTerms: `Requested shipping / freight charges: ₹${shippingCharge} (verify before finalizing).`,
-                notes: `User-requested shipping charges: ₹${shippingCharge}`,
+                ...(commercialFacts?.paymentTerms ? { paymentTerms: commercialFacts.paymentTerms } : {}),
+                ...(shippingCharge
+                  ? {
+                      deliveryTerms: `Requested shipping / freight charges: ${freightCharge?.currency ?? 'INR'} ${shippingCharge}.`,
+                    }
+                  : {}),
               },
             }
           : {}),
@@ -1081,17 +1231,251 @@ export class ConversationService {
       const lineSummary = review.lines
         .map((l) => `- **${l.itemTitle ?? l.itemCode ?? l.requirementText}** (${l.itemCode ?? '—'}) · Qty: ${l.quotedQuantity ?? 'missing'}${l.unit ? ` ${l.unit}` : ''}${l.lineSubtotal ? ` · ${l.currency ?? ''} ${l.lineSubtotal}` : ''}`)
         .join('\n');
-      const shippingNote = shippingCharge ? `\n- **Shipping charges noted:** ₹${shippingCharge} (included in delivery terms)\n` : '';
+      const detailNotes: string[] = [];
+      if (buyerName) detailNotes.push(`- **Buyer:** ${buyerName}${buyerAddress ? ` · ${buyerAddress}` : ''}`);
+      if (buyerTaxId) detailNotes.push(`- **Buyer Tax ID:** ${buyerTaxId}`);
+      if (buyerTaxIdPlaceholder) {
+        detailNotes.push(`- **Tax ID unverified:** \`${buyerTaxIdPlaceholder}\` looks like a placeholder and was NOT saved as a verified GSTIN/Tax ID. Provide a real GSTIN if required.`);
+      }
+      if (freightCharge?.mode === 'chargeable' && freightCharge.amount) {
+        detailNotes.push(`- **Freight / Delivery:** ${freightCharge.currency ?? 'INR'} ${freightCharge.amount} (applied once to totals)`);
+      } else if (freightCharge?.mode === 'included' || freightCharge?.mode === 'waived') {
+        detailNotes.push(`- **Freight / Delivery:** ${freightCharge.mode}`);
+      }
+      const extraBlock = detailNotes.length > 0 ? `\n${detailNotes.join('\n')}\n` : '';
       directResponseText =
-        `Prepared your quotation review with **${review.lines.length} line${review.lines.length === 1 ? '' : 's'}** retained:\n\n${lineSummary}${shippingNote}\n\n` +
+        `Prepared your quotation review with **${review.lines.length} line${review.lines.length === 1 ? '' : 's'}** retained:\n\n${lineSummary}${extraBlock}\n\n` +
         (workflowContract.nextAction?.kind === 'resolve_shortfall'
           ? 'Some lines exceed verified available stock — choose how to handle the shortfall below.'
           : workflowContract.nextAction?.kind === 'verify_stock'
             ? 'Review or skip stock verification below, then add any missing buyer details and proceed to final confirmation.'
             : 'Inspect totals, fill any missing quotation details, choose a PDF design, and click **Verify & Generate Quote PDF** when ready.');
+    } else if (isQuoteDiscovery) {
+      // Phase 2: "Create a quotation for 10 air curtains, 2 metre models"
+      // Preserve the quote task, requested quantity, and dimensional filter, and offer matching models when ambiguous!
+      const req0 = requirements[0];
+      const matches = rawDisplayed.filter((d) => !d.entityKind || isSelectableCatalogKind(d.entityKind));
+      if (matches.length === 0) {
+        directResponseText = `I kept your quotation request${req0.quantity ? ` (Qty: **${req0.quantity}**)` : ''}, but I did not find verified catalog items matching all requested specifications. Please confirm the exact model code or relax a filter.`;
+      } else {
+        const wfId = this.workflows.newWorkflowId();
+        const selectAction = await this.workflows.proposeAction(ws, {
+          threadId: ctx.threadId,
+          turnId: ctx.turnId,
+          reviewId: null,
+          workflowId: wfId,
+          kind: 'select_items',
+          effectiveAudience: scope.effectiveAudience,
+          revision: 1,
+          dependencyVersion: 'v1',
+          payload: {
+            reason: 'quote_discovery_needs_model_selection',
+            lineIds: [],
+            allowedChoices: ['start_quote'],
+            canSkip: true,
+            requestedQuantity: req0.quantity ?? null,
+            commercialFacts: req0.commercialFacts ?? null,
+            items: matches.slice(0, 10).map((d) => ({
+              entityId: d.entityId,
+              code: d.code,
+              title: d.title,
+              priceAmount: d.priceAmount ?? null,
+              currency: d.currency ?? null,
+              basis: d.basis ?? null,
+              defaultQuantity: req0.quantity ?? null,
+            })),
+          },
+        });
+        workflowContract = {
+          workflowId: wfId,
+          reviewId: null,
+          revision: 1,
+          state: 'needs_selection',
+          actionState: 'proposed',
+          nextAction: selectAction,
+        };
+        const listLines = matches
+          .slice(0, 8)
+          .map((m, i) => `${i + 1}. **${m.title}** (\`${m.code}\`)${m.priceAmount ? ` — ${m.currency ?? 'INR'} ${m.priceAmount}` : ''}`)
+          .join('\n');
+        directResponseText =
+          `I found **${matches.length}** verified option(s) matching your criteria for this quotation` +
+          `${req0.quantity ? ` (requested quantity: **${req0.quantity}**)` : ''}. Select which model(s) to include below:\n\n${listLines}`;
+      }
     } else if (isPureQuoteStart) {
       const req0 = requirements[0];
-      if (req0.ordinalEdit && ctx.memory.activeReviewId && scope.actorId && scope.capabilities.includes('quotes.review')) {
+      const cmd = req0.quoteEditCommand ?? null;
+      if (cmd && ctx.memory.activeReviewId && scope.actorId && scope.capabilities.includes('quotes.review')) {
+        const activeRev = await this.quotations
+          .getReview(ws, ctx.memory.activeReviewId, scope.effectiveAudience, actorScope)
+          .catch(() => null);
+        if (activeRev) {
+          if (cmd.kind === 'update_quantity') {
+            const targetLine = cmd.targetOrdinal
+              ? activeRev.lines.find((l) => l.ordinal === cmd.targetOrdinal)
+              : cmd.targetCode
+                ? activeRev.lines.find((l) => {
+                    const metaReqCode = typeof l.metadata?.requestedCode === 'string' ? l.metadata.requestedCode : null;
+                    return (
+                      l.itemCode?.toLowerCase() === cmd.targetCode!.toLowerCase() ||
+                      metaReqCode?.toLowerCase() === cmd.targetCode!.toLowerCase()
+                    );
+                  })
+                : null;
+            if (targetLine && cmd.newQuantity) {
+              const prevQty = targetLine.quotedQuantity ?? targetLine.requestedQuantity ?? '—';
+              const prevTotal = activeRev.totals?.grandTotal ?? '—';
+              const updated = await this.quotations.patchReview(ws, scope.actorId, scope.effectiveAudience, activeRev.id, {
+                expectedRevision: activeRev.revision,
+                audience: scope.effectiveAudience,
+                lineUpdates: [
+                  {
+                    lineId: targetLine.id,
+                    quotedQuantity: cmd.newQuantity,
+                    unit: cmd.unit ?? targetLine.unit,
+                  },
+                ],
+              });
+              workflowContract = await this.workflows.computeContractForReview(
+                ws,
+                ctx.threadId,
+                updated.id,
+                scope.effectiveAudience,
+                scope.capabilities,
+                { turnId: ctx.turnId },
+              );
+              const refreshedLine = updated.lines.find((l) => l.id === targetLine.id);
+              directResponseText =
+                `Updated line #${targetLine.ordinal} (**${targetLine.itemCode ?? targetLine.itemTitle}**): ` +
+                `quantity **${prevQty} → ${cmd.newQuantity}** (all other ${updated.lines.length - 1} line(s) preserved).\n` +
+                `- Line subtotal: ${refreshedLine?.currency ?? ''} ${refreshedLine?.lineSubtotal ?? '—'}\n` +
+                `- Quotation total: ${updated.totals?.currency ?? ''} ${prevTotal} → **${updated.totals?.grandTotal ?? '—'}**`;
+            }
+          } else if (cmd.kind === 'apply_discount' && typeof cmd.discountPct === 'number') {
+            const prevTotal = activeRev.totals?.grandTotal ?? '—';
+            const activeLines = activeRev.lines.filter((l) => !l.excluded);
+            const updated = await this.quotations.patchReview(ws, scope.actorId, scope.effectiveAudience, activeRev.id, {
+              expectedRevision: activeRev.revision,
+              audience: scope.effectiveAudience,
+              lineUpdates: activeLines.map((l) => ({
+                lineId: l.id,
+                discountPct: cmd.discountPct!,
+              })),
+            });
+            workflowContract = await this.workflows.computeContractForReview(
+              ws,
+              ctx.threadId,
+              updated.id,
+              scope.effectiveAudience,
+              scope.capabilities,
+              { turnId: ctx.turnId },
+            );
+            directResponseText =
+              `Applied **${cmd.discountPct}% discount** across ${activeLines.length} active line(s) (revision r${activeRev.revision} → r${updated.revision}).\n` +
+              `- Quotation total: ${updated.totals?.currency ?? ''} ${prevTotal} → **${updated.totals?.grandTotal ?? '—'}**`;
+          } else if (cmd.kind === 'update_payment_terms' && cmd.paymentTerms) {
+            const prevTerms = activeRev.terms?.paymentTerms ?? 'Not set';
+            const updated = await this.quotations.patchReview(ws, scope.actorId, scope.effectiveAudience, activeRev.id, {
+              expectedRevision: activeRev.revision,
+              audience: scope.effectiveAudience,
+              terms: {
+                ...activeRev.terms,
+                paymentTerms: cmd.paymentTerms,
+              },
+            });
+            workflowContract = await this.workflows.computeContractForReview(
+              ws,
+              ctx.threadId,
+              updated.id,
+              scope.effectiveAudience,
+              scope.capabilities,
+              { turnId: ctx.turnId },
+            );
+            directResponseText = `Updated payment terms: **${prevTerms}** → **${cmd.paymentTerms}** (all ${updated.lines.length} line(s) preserved, revision r${updated.revision}).`;
+          } else if (cmd.kind === 'update_freight' && cmd.freightMode) {
+            const prevTotal = activeRev.totals?.grandTotal ?? '—';
+            const updated = await this.quotations.patchReview(ws, scope.actorId, scope.effectiveAudience, activeRev.id, {
+              expectedRevision: activeRev.revision,
+              audience: scope.effectiveAudience,
+              freightCharge: {
+                mode: cmd.freightMode,
+                amount: cmd.freightAmount ?? '0',
+                currency: cmd.freightCurrency ?? 'INR',
+                taxable: true,
+                payer: 'buyer',
+              },
+            });
+            workflowContract = await this.workflows.computeContractForReview(
+              ws,
+              ctx.threadId,
+              updated.id,
+              scope.effectiveAudience,
+              scope.capabilities,
+              { turnId: ctx.turnId },
+            );
+            directResponseText =
+              `Updated freight treatment to **${cmd.freightMode}**${cmd.freightMode === 'chargeable' ? ` (${cmd.freightCurrency ?? 'INR'} ${cmd.freightAmount})` : ''}.\n` +
+              `- Quotation total: ${updated.totals?.currency ?? ''} ${prevTotal} → **${updated.totals?.grandTotal ?? '—'}**`;
+          } else if (cmd.kind === 'replace_item' && cmd.targetCode && cmd.replacementCode) {
+            const targetLine = activeRev.lines.find((l) => {
+              const metaReqCode = typeof l.metadata?.requestedCode === 'string' ? l.metadata.requestedCode : null;
+              return (
+                l.itemCode?.toLowerCase() === cmd.targetCode!.toLowerCase() ||
+                metaReqCode?.toLowerCase() === cmd.targetCode!.toLowerCase()
+              );
+            });
+            if (!targetLine) {
+              directResponseText = `Line with code **${cmd.targetCode}** was not found in the active quotation review. No lines were changed.`;
+            } else {
+              const lookup = await this.retrieval.bulkLookup(ws, {
+                projection: scope.effectiveAudience,
+                items: [{ query: cmd.replacementCode }],
+              });
+              const firstRes = lookup.results[0];
+              const replacementHit =
+                firstRes && firstRes.status === 'matched' && firstRes.entity
+                  ? {
+                      entityId: firstRes.entity.entityId,
+                      code: firstRes.entity.code ?? cmd.replacementCode,
+                      title: firstRes.entity.title ?? cmd.replacementCode,
+                    }
+                  : null;
+              if (!replacementHit) {
+                directResponseText = `Replacement code **${cmd.replacementCode}** could not be verified in your workspace catalog. Line #${targetLine.ordinal} (**${targetLine.itemCode}**) was left unchanged.`;
+              } else {
+                const prevCode = targetLine.itemCode ?? targetLine.requirementText;
+                const prevTotal = activeRev.totals?.grandTotal ?? '—';
+                const updated = await this.quotations.patchReview(ws, scope.actorId, scope.effectiveAudience, activeRev.id, {
+                  expectedRevision: activeRev.revision,
+                  audience: scope.effectiveAudience,
+                  lineUpdates: [
+                    {
+                      lineId: targetLine.id,
+                      entityId: replacementHit.entityId,
+                      acceptSubstitution: {
+                        proposedEntityId: replacementHit.entityId,
+                        reason: 'explicit_chat_replace_command',
+                      },
+                    },
+                  ],
+                });
+                workflowContract = await this.workflows.computeContractForReview(
+                  ws,
+                  ctx.threadId,
+                  updated.id,
+                  scope.effectiveAudience,
+                  scope.capabilities,
+                  { turnId: ctx.turnId },
+                );
+                const refreshedLine = updated.lines.find((l) => l.id === targetLine.id);
+                directResponseText =
+                  `Replaced line #${targetLine.ordinal}: **${prevCode}** → **${refreshedLine?.itemCode ?? cmd.replacementCode}** (${refreshedLine?.itemTitle ?? replacementHit.title}) with live price & stock rechecked (all other ${updated.lines.length - 1} line(s) preserved).\n` +
+                  `- Quotation total: ${updated.totals?.currency ?? ''} ${prevTotal} → **${updated.totals?.grandTotal ?? '—'}**`;
+              }
+            }
+          }
+        }
+      } else if (req0.ordinalEdit && ctx.memory.activeReviewId && scope.actorId && scope.capabilities.includes('quotes.review')) {
         // Edit a single ordinal line directly on the active quote review without touching the other lines!
         const activeRev = await this.quotations.getReview(ws, ctx.memory.activeReviewId, scope.effectiveAudience).catch(() => null);
         const targetLine = activeRev?.lines.find((l) => l.ordinal === req0.ordinalEdit!.ordinal) ?? null;

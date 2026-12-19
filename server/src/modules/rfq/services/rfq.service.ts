@@ -841,11 +841,14 @@ export class RfqService {
           quantity: string | null;
           unit: string | null;
           requested_tier: string | null;
+          shared_heading: string | null;
+          conditions: Record<string, unknown> | null;
+          source_coordinates: Record<string, unknown> | null;
           group_key: string;
         }>(
           tx,
           sql`SELECT l.id AS line_id, l.line_ordinal, l.line_key, l.extracted_code, l.extracted_description,
-                     l.quantity, l.unit, l.requested_tier, l.group_key
+                     l.quantity, l.unit, l.requested_tier, l.shared_heading, l.conditions, l.source_coordinates, l.group_key
               FROM rfq_lines l
               JOIN rfq_line_results r ON r.workspace_id = l.workspace_id AND r.rfq_line_id = l.id
               WHERE l.workspace_id = ${ws} AND l.rfq_job_id = ${rfqJobId}
@@ -1113,9 +1116,12 @@ export class RfqService {
           .map(([gkey, groupLines]) => {
             const rep = groupLines[0];
             const desc = (rep?.extracted_description || '').trim();
+            const heading = (rep?.shared_heading || '').trim();
+            const notes = typeof rep?.conditions?.notes === 'string' ? rep.conditions.notes.trim() : '';
             const code = rep?.extracted_code ?? null;
             const useful = code ? this.hasUsefulDescriptionForFallback(code, desc) : desc.length >= 4;
-            return { gkey, groupLines, qtext: desc, hasCode: Boolean(code), useful };
+            const enrichedQuery = [desc, heading, notes].filter(Boolean).join(' — ');
+            return { gkey, groupLines, qtext: enrichedQuery || desc, hasCode: Boolean(code), useful };
           });
 
         const eligibleMeta = candidateDescriptions.filter((g) => g.useful);
@@ -2277,13 +2283,14 @@ export class RfqService {
       async (tx) => {
         const line = await one<{
           id: string;
+          extracted_code: string | null;
           quantity: string | null;
           unit: string | null;
           requested_tier: string | null;
           extracted_description: string;
         }>(
           tx,
-          sql`SELECT id, quantity, unit, requested_tier, extracted_description
+          sql`SELECT id, extracted_code, quantity, unit, requested_tier, extracted_description
               FROM rfq_lines
               WHERE workspace_id = ${ws} AND rfq_job_id = ${rfqJobId} AND id = ${lineId}
               FOR UPDATE`,
@@ -2329,18 +2336,26 @@ export class RfqService {
         let commercialSummary: Record<string, unknown> = { ...(latest?.commercial_summary ?? {}), quantity: nextQty };
         let evidenceRefs: unknown[] = latest?.evidence_refs ?? [];
 
+        let nextAction: string | null = null;
+
         if (input.exclude) {
           status = 'clarification_needed';
           verdict = 'excluded_by_user';
           commercialSummary = { ...commercialSummary, excluded: true, note: input.note ?? null };
-        } else if (input.selectedEntityId) {
-          const snap = await this.retrieval.getEntitySnapshot(ws, input.selectedEntityId, effectiveAudience);
+          nextAction = 'Excluded from RFQ by reviewer';
+        } else if (input.selectedEntityId || (input.quantity !== undefined && entityId)) {
+          // Phase 1.4: Unified authoritative re-evaluation for BOTH human selection AND quantity edits!
+          // Never simply multiply an old unit price on quantity change, and never upgrade to verified
+          // solely because a price exists when stock/capacity or tier eligibility fails.
+          const targetEntityId = input.selectedEntityId ?? entityId!;
+          const snap = await this.retrieval.getEntitySnapshot(ws, targetEntityId, effectiveAudience);
           if (!snap) {
             throw apiError(HttpStatus.NOT_FOUND, 'entity_not_found', 'Selected catalog entity is not available in this scope.');
           }
           entityId = snap.entity.id;
           entityCode = snap.entity.entity_key;
           entityTitle = snap.entity.title;
+
           const priceOutcome = selectEligiblePriceObservations(
             snap.observations
               .filter((o) => o.kind === 'price')
@@ -2353,7 +2368,7 @@ export class RfqService {
                 minQuantity: o.minQuantity,
                 validFrom: o.validFrom,
                 validTo: o.validTo,
-                observedAt: o.observedAt,
+                observedAt: o.observedAt ?? null,
                 evidenceId: o.evidenceId,
               })),
             {
@@ -2368,17 +2383,103 @@ export class RfqService {
             chosenAmount && nextQty
               ? new Decimal(chosenAmount).times(new Decimal(nextQty)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2)
               : null;
+
+          // Compute cumulative pool demand from all OTHER non-excluded lines in this RFQ targeting this entityId
+          const otherPoolRows = await q<{ qty: string | null }>(
+            tx,
+            sql`WITH latest_other AS (
+                  SELECT DISTINCT ON (rfq_line_id) rfq_line_id, candidate_entity_id, commercial_summary, status
+                  FROM rfq_line_results
+                  WHERE workspace_id = ${ws} AND rfq_job_id = ${rfqJobId} AND rfq_line_id <> ${lineId}
+                  ORDER BY rfq_line_id, revision DESC
+                )
+                SELECT l.quantity AS qty
+                FROM latest_other o
+                JOIN rfq_lines l ON l.workspace_id = ${ws} AND l.id = o.rfq_line_id
+                WHERE o.candidate_entity_id = ${entityId}
+                  AND o.status = 'verified'
+                  AND COALESCE((o.commercial_summary->>'excluded')::boolean, false) = false`,
+          );
+          let otherAllocated = new Decimal(0);
+          for (const row of otherPoolRows) {
+            if (row.qty) {
+              try {
+                const d = new Decimal(row.qty);
+                if (d.isFinite() && d.gt(0)) otherAllocated = otherAllocated.plus(d);
+              } catch {
+                // ignore malformed qty
+              }
+            }
+          }
+
+          const stockObs =
+            snap.observations.find((o) => o.kind === 'stock_sellable') ??
+            snap.observations.find((o) => o.kind === 'stock_physical') ??
+            null;
+          const stockEval = evaluateStockFulfillment({
+            stock: stockObs
+              ? {
+                  kind: stockObs.kind,
+                  state: stockObs.valueState,
+                  quantity: stockObs.valueState === 'zero' ? '0' : stockObs.quantity,
+                  unit: stockObs.unit,
+                  location: stockObs.location,
+                  reservationsDeducted: stockObs.reservationsDeducted,
+                  observedAt: stockObs.observedAt ?? null,
+                  evidenceId: stockObs.evidenceId,
+                }
+              : null,
+            requestedQty: nextQty,
+            previouslyAllocatedQty: otherAllocated,
+          });
+
           missingData.delete('candidate_disambiguation');
           missingData.delete('catalog_match');
-          if (chosenPrice) {
-            missingData.delete('price_missing');
-            status = 'verified';
-            verdict = 'human_selected_verified';
-          } else {
-            missingData.add('price_missing');
-            status = 'clarification_needed';
-            verdict = 'human_selected_price_missing';
+          missingData.delete('unknown_explicit_code');
+          missingData.delete('price_missing');
+          missingData.delete('price_stale');
+          missingData.delete('price_conflicting');
+          missingData.delete('stock_insufficient');
+          missingData.delete('sellable_stock_unverified_on_hand_only');
+
+          if (priceOutcome.status === 'ineligible') missingData.add(`price_${priceOutcome.reasonCode}`);
+          else if (priceOutcome.status === 'stale') missingData.add('price_stale');
+          else if (priceOutcome.status === 'conflicting') missingData.add('price_conflicting');
+          else if (!chosenPrice) missingData.add('price_missing');
+
+          const isService = snap.entity.entity_kind === 'service_offering';
+          const hasStockBlocker =
+            !isService && Boolean(nextQty) && (stockEval.status === 'insufficient' || stockEval.status === 'on_hand_only');
+          if (!isService && nextQty && stockEval.status === 'insufficient') missingData.add('stock_insufficient');
+          if (!isService && nextQty && stockEval.status === 'on_hand_only') {
+            missingData.add('sellable_stock_unverified_on_hand_only');
           }
+
+          if (chosenPrice && !hasStockBlocker) {
+            status = 'verified';
+            verdict = input.selectedEntityId ? 'human_selected_verified' : 'verified_match';
+            nextAction = null;
+          } else if (chosenPrice && stockEval.status === 'insufficient' && nextQty) {
+            status = 'clarification_needed';
+            verdict = 'verified_price_stock_short';
+            nextAction = formatStockShortfallPrompt({
+              unitPrice: chosenAmount,
+              currency: chosenPrice.currency ?? null,
+              basis: chosenPrice.basis ?? null,
+              available: stockEval.availableForLine ?? stockObs?.quantity ?? '0',
+              requested: nextQty,
+              unit: stockObs?.unit ?? line.unit,
+            });
+          } else if (chosenPrice && stockEval.status === 'on_hand_only') {
+            status = 'clarification_needed';
+            verdict = 'verified_price_on_hand_stock_only';
+            nextAction = 'Verify sellable stock (physical on-hand only)';
+          } else {
+            status = 'clarification_needed';
+            verdict = priceOutcome.status === 'ineligible' ? `price_ineligible_${priceOutcome.reasonCode}` : 'human_selected_price_missing';
+            nextAction = priceOutcome.status === 'ineligible' ? priceOutcome.reason : 'Confirm unit price before quoting';
+          }
+
           commercialSummary = {
             ...commercialSummary,
             unitPrice: chosenAmount,
@@ -2387,22 +2488,27 @@ export class RfqService {
             scope: chosenPrice?.priceListScope ?? null,
             quantity: nextQty,
             lineTotal,
+            stockQuantity: stockObs?.quantity ?? null,
+            availableForLine: stockEval.availableForLine,
+            cumulativeDemand: stockEval.cumulativeDemand,
+            shortfallQuantity: stockEval.shortfall,
+            stockStatus: isService ? 'service_not_applicable' : nextQty ? stockEval.status : 'unknown',
             excluded: false,
             note: input.note ?? null,
+            ...(input.selectedEntityId
+              ? {
+                  acceptedBy: userId,
+                  acceptedAt: new Date().toISOString(),
+                  requestedCode: line.extracted_code,
+                  suggestedAlternative: false,
+                }
+              : {}),
           };
           evidenceRefs = [
             ...(chosenPrice?.evidenceId ? [{ evidenceId: chosenPrice.evidenceId, field: 'price' }] : []),
+            ...(stockObs?.evidenceId ? [{ evidenceId: stockObs.evidenceId, field: 'stock' }] : []),
             ...(snap.entity.evidence_id ? [{ evidenceId: snap.entity.evidence_id, field: 'entity' }] : []),
           ];
-        } else if (input.quantity !== undefined && commercialSummary.unitPrice) {
-          const unitPrice = String(commercialSummary.unitPrice);
-          commercialSummary = {
-            ...commercialSummary,
-            quantity: nextQty,
-            lineTotal: nextQty
-              ? new Decimal(unitPrice).times(new Decimal(nextQty)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2)
-              : null,
-          };
         }
 
         await tx.execute(sql`
@@ -2414,7 +2520,8 @@ export class RfqService {
             ${ws}, ${rfqJobId}, ${lineId}, 'primary', ${nextRev}, ${status}, 'human_override',
             ${entityId}, ${entityCode}, ${entityTitle}, ${JSON.stringify(latest?.candidates ?? [])}::jsonb,
             ${JSON.stringify(commercialSummary)}::jsonb, ${verdict},
-            ${sql`ARRAY[${missingData.size ? sql.join([...missingData].map((m) => sql`${m}`), sql`, `) : sql``}]::text[]`}, ${status === 'verified' ? null : 'Confirm missing commercial fields'},
+            ${sql`ARRAY[${missingData.size ? sql.join([...missingData].map((m) => sql`${m}`), sql`, `) : sql``}]::text[]`},
+            ${nextAction ?? (status === 'verified' ? null : 'Confirm missing commercial fields')},
             ${JSON.stringify(evidenceRefs)}::jsonb
           )`);
 

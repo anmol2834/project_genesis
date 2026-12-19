@@ -25,7 +25,59 @@ import { signatureMatches } from '../../knowledge/services/knowledge-upload.serv
 import { assertConversationThreadAccess } from '../thread-access.js';
 
 const GRANT_TTL_MINUTES = 15;
-const ALLOWED_ATTACHMENT_FORMATS = new Set<SourceFormat>(['xlsx', 'csv', 'pdf', 'docx', 'txt', 'md']);
+export const ATTACHMENT_FORMATS = ['xlsx', 'csv', 'pdf', 'docx', 'txt', 'md', 'jpg', 'jpeg', 'png'] as const;
+export type AttachmentFormat = (typeof ATTACHMENT_FORMATS)[number];
+const ALLOWED_ATTACHMENT_FORMATS = new Set<AttachmentFormat>(ATTACHMENT_FORMATS);
+const LEGACY_CONVERTIBLE_FORMATS = new Set(['xls', 'doc']);
+const MAX_IMAGE_DIMENSION = 12_000;
+
+export function attachmentFormatFromFileName(fileName: string): AttachmentFormat | null {
+  const match = /\.([A-Za-z0-9]+)$/.exec(fileName.trim());
+  const ext = match?.[1]?.toLowerCase();
+  if (!ext) return null;
+  return (ATTACHMENT_FORMATS as readonly string[]).includes(ext) ? (ext as AttachmentFormat) : null;
+}
+
+export function validateImageBuffer(
+  format: 'jpg' | 'jpeg' | 'png',
+  buffer: Buffer,
+): { valid: boolean; width?: number; height?: number; reason?: string } {
+  if (format === 'png') {
+    const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    if (buffer.byteLength < 24 || !buffer.subarray(0, 8).equals(pngSig)) {
+      return { valid: false, reason: 'Invalid PNG file signature.' };
+    }
+    const width = buffer.readUInt32BE(16);
+    const height = buffer.readUInt32BE(20);
+    if (width <= 0 || height <= 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION) {
+      return { valid: false, reason: `PNG dimensions (${width}x${height}) are outside safe bounds.` };
+    }
+    return { valid: true, width, height };
+  }
+  // JPEG SOI marker FF D8 FF
+  if (buffer.byteLength < 4 || buffer[0] !== 0xff || buffer[1] !== 0xd8 || buffer[2] !== 0xff) {
+    return { valid: false, reason: 'Invalid JPEG file signature.' };
+  }
+  // Walk JPEG SOF markers to extract dimensions safely without pixel decode
+  let offset = 2;
+  while (offset + 4 < buffer.byteLength) {
+    if (buffer[offset] !== 0xff) break;
+    const marker = buffer[offset + 1];
+    if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS
+    const segLen = buffer.readUInt16BE(offset + 2);
+    if (segLen < 2 || offset + 2 + segLen > buffer.byteLength) break;
+    if (marker >= 0xc0 && marker <= 0xc3 && segLen >= 7) {
+      const height = buffer.readUInt16BE(offset + 5);
+      const width = buffer.readUInt16BE(offset + 7);
+      if (width <= 0 || height <= 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION) {
+        return { valid: false, reason: `JPEG dimensions (${width}x${height}) are outside safe bounds.` };
+      }
+      return { valid: true, width, height };
+    }
+    offset += 2 + segLen;
+  }
+  return { valid: true };
+}
 
 const sha256 = (value: Buffer | string) => createHash('sha256').update(value).digest('hex');
 
@@ -34,7 +86,7 @@ export interface AttachmentRecord {
   workspaceId: string;
   threadId: string | null;
   fileName: string;
-  format: SourceFormat;
+  format: AttachmentFormat;
   contentType: string;
   objectKey: string;
   declaredSize: number;
@@ -85,7 +137,15 @@ export class ConversationAttachmentService {
         'write',
       );
     }
-    const format = formatFromFileName(input.fileName);
+    const rawExt = /\.([A-Za-z0-9]+)$/.exec(input.fileName.trim())?.[1]?.toLowerCase() ?? '';
+    if (LEGACY_CONVERTIBLE_FORMATS.has(rawExt)) {
+      throw apiError(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'legacy_format_conversion_required',
+        `Legacy .${rawExt} files are not processed directly for security. Please export or save as .${rawExt === 'xls' ? 'xlsx' : 'docx'} (or .pdf) and upload again.`,
+      );
+    }
+    const format = attachmentFormatFromFileName(input.fileName) ?? (formatFromFileName(input.fileName) as AttachmentFormat | null);
     if (!format || !ALLOWED_ATTACHMENT_FORMATS.has(format)) {
       throw apiError(
         HttpStatus.UNPROCESSABLE_ENTITY,
@@ -188,7 +248,7 @@ export class ConversationAttachmentService {
       one<{
         id: string;
         uploaded_by: string | null;
-        format: SourceFormat;
+        format: AttachmentFormat;
         content_type: string;
         object_key: string;
         declared_size: string;
@@ -239,7 +299,16 @@ export class ConversationAttachmentService {
           `Received ${fullBuffer.byteLength} bytes, expected ${row.declared_size} bytes.`,
         );
       }
-      if (!signatureMatches(row.format, fullBuffer)) {
+      if (row.format === 'jpg' || row.format === 'jpeg' || row.format === 'png') {
+        const imgCheck = validateImageBuffer(row.format, fullBuffer);
+        if (!imgCheck.valid) {
+          throw apiError(
+            HttpStatus.UNPROCESSABLE_ENTITY,
+            'signature_mismatch',
+            imgCheck.reason ?? `File bytes do not match declared .${row.format} image format.`,
+          );
+        }
+      } else if (!signatureMatches(row.format, fullBuffer)) {
         throw apiError(
           HttpStatus.UNPROCESSABLE_ENTITY,
           'signature_mismatch',
@@ -279,7 +348,7 @@ export class ConversationAttachmentService {
           thread_id: string | null;
           uploaded_by: string | null;
           file_name: string;
-          format: SourceFormat;
+          format: AttachmentFormat;
           content_type: string;
           object_key: string;
           declared_size: string;
@@ -340,7 +409,7 @@ export class ConversationAttachmentService {
         workspace_id: string;
         thread_id: string | null;
         file_name: string;
-        format: SourceFormat;
+        format: AttachmentFormat;
         content_type: string;
         object_key: string;
         declared_size: string;
@@ -386,7 +455,7 @@ export class ConversationAttachmentService {
     workspace_id: string;
     thread_id: string | null;
     file_name: string;
-    format: SourceFormat;
+    format: AttachmentFormat;
     content_type: string;
     object_key: string;
     declared_size: string;

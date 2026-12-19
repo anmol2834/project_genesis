@@ -126,15 +126,24 @@ export interface QuoteCanonicalTotals {
   taxAmount: string | null;
   grandTotal: string | null;
   unconfirmedReasons: string[];
+  freightMode?: 'included' | 'chargeable' | 'waived' | 'inapplicable' | 'unresolved' | null;
+  freightAmount?: string | null;
+  freightLabel?: string | null;
+  taxBreakdown?: Array<{ label: string; ratePct: string; amount: string }>;
   /** Optional separately-labeled refundable deposit (never folded into rental charge). */
   refundableDepositTotal?: string | null;
 }
+
+export type QuoteDocumentLifecycleState = 'preview' | 'draft' | 'pending_approval' | 'approved' | 'issued';
 
 export interface QuoteDocument {
   /** Official draft code (omitted / marked PREVIEW during unconfirmed internal preview). */
   draftCode: string;
   versionNumber: number;
   isPreview: boolean;
+  /** Truthful lifecycle state governing DRAFT watermark & issued timestamp rendering. */
+  lifecycleState?: QuoteDocumentLifecycleState;
+  issuedAt?: string | null;
   createdAt: string;
   validUntil?: string | null;
   timezone: string;
@@ -231,6 +240,15 @@ export function normalizeCanonicalTotals(
     taxAmount: typeof obj.taxAmount === 'string' ? obj.taxAmount : null,
     grandTotal: typeof obj.grandTotal === 'string' ? obj.grandTotal : null,
     unconfirmedReasons: Array.isArray(obj.unconfirmedReasons) ? obj.unconfirmedReasons.map(String) : [],
+    freightMode:
+      typeof obj.freightMode === 'string'
+        ? (obj.freightMode as QuoteCanonicalTotals['freightMode'])
+        : null,
+    freightAmount: typeof obj.freightAmount === 'string' ? obj.freightAmount : null,
+    freightLabel: typeof obj.freightLabel === 'string' ? obj.freightLabel : null,
+    taxBreakdown: Array.isArray(obj.taxBreakdown)
+      ? (obj.taxBreakdown as Array<{ label: string; ratePct: string; amount: string }>)
+      : undefined,
     refundableDepositTotal: typeof obj.refundableDepositTotal === 'string' ? obj.refundableDepositTotal : null,
   };
 }

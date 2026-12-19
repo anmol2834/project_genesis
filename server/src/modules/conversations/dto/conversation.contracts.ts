@@ -23,6 +23,7 @@ export type RequirementIntent =
   | 'edit_draft'
   | 'compare_options'
   | 'quote_workflow'
+  | 'quote_document_action'
   | 'extreme_price_lookup'
   | 'category_followup'
   | 'price_lookup'
@@ -53,6 +54,7 @@ export type TurnTask =
   | 'catalog_browse'
   | 'exact_lookup'
   | 'start_or_resume_quote'
+  | 'quote_document_action'
   | 'attachment_summary'
   | 'attachment_rfq'
   | 'pagination'
@@ -251,6 +253,52 @@ export interface HardPredicate {
   explicit: boolean;
 }
 
+export interface WholeMessageCommercialFacts {
+  buyerName?: string | null;
+  buyerAddress?: string | null;
+  buyerTaxId?: string | null;
+  buyerTaxIdPlaceholder?: string | null;
+  freightMode?: 'included' | 'chargeable' | 'waived' | 'inapplicable' | 'unresolved' | null;
+  freightAmount?: string | null;
+  freightCurrency?: string | null;
+  discountPct?: number | null;
+  paymentTerms?: string | null;
+  deliveryTerms?: string | null;
+}
+
+export interface QuoteDocumentActionRef {
+  action:
+    | 'show'
+    | 'open'
+    | 'download_latest'
+    | 'download_previous_approved'
+    | 'compare_previous'
+    | 'approve'
+    | 'issue'
+    | 'revise';
+  quoteCode?: string | null;
+  versionNumber?: number | null;
+}
+
+export interface QuoteEditCommandIntent {
+  kind:
+    | 'update_quantity'
+    | 'apply_discount'
+    | 'replace_item'
+    | 'update_payment_terms'
+    | 'update_freight';
+  targetOrdinal?: number | null;
+  targetCode?: string | null;
+  replacementCode?: string | null;
+  newQuantity?: string | null;
+  unit?: string | null;
+  discountPct?: number | null;
+  paymentTerms?: string | null;
+  freightMode?: 'included' | 'chargeable' | 'waived' | 'inapplicable' | 'unresolved' | null;
+  freightAmount?: string | null;
+  freightCurrency?: string | null;
+}
+
 export interface Requirement {
   id: string;
   originalSpans: TextSpan[];
@@ -274,6 +322,13 @@ export interface Requirement {
   quantity?: string | null;
   unit?: string | null;
   shippingCharges?: string | null;
+  buyerName?: string | null;
+  buyerAddress?: string | null;
+  buyerTaxId?: string | null;
+  buyerTaxIdPlaceholder?: string | null;
+  commercialFacts?: WholeMessageCommercialFacts | null;
+  quoteDocumentRef?: QuoteDocumentActionRef | null;
+  quoteEditCommand?: QuoteEditCommandIntent | null;
   extremeDirection?: 'min' | 'max' | null;
   ambiguousReference?: string | null;
   structuredSelection?: boolean;

@@ -4,6 +4,7 @@
  * static SVG thumbnail metadata (never triggers 20 live PDF renders per request).
  */
 import type { QuoteDocument, QuoteTemplateId } from './quote-document.model.js';
+import { isIssuedCommercialDocument } from './template-primitives.js';
 import {
   render01ExecutiveLetter,
   render02PrecisionLedger,
@@ -563,13 +564,23 @@ export function renderQuoteDocumentHtml(doc: QuoteDocument): {
 } {
   const template = getQuoteTemplate(doc.templateId);
   let html = template.render(doc);
-  if (!doc.isPreview) {
-    // Confirmed final quotation: remove diagonal watermark element and style rule completely
+  if (doc.isPreview || doc.lifecycleState === 'preview') {
+    html = html.replace(/<div class="draft-watermark">[\s\S]*?<\/div>/gi, '<div class="draft-watermark">PREVIEW</div>');
+  } else if (isIssuedCommercialDocument(doc)) {
+    // Explicitly issued quotation (approved / not required): remove diagonal watermark cleanly
     html = html
       .replace(/<div class="draft-watermark">[\s\S]*?<\/div>/gi, '')
       .replace(/\.draft-watermark\s*\{[^}]*\}/gi, '');
   } else {
-    html = html.replace(/<div class="draft-watermark">[\s\S]*?<\/div>/gi, '<div class="draft-watermark">PREVIEW</div>');
+    // All unissued drafts (including pending approval & approved-not-yet-issued) keep a clear DRAFT watermark on every page!
+    const watermarkText =
+      doc.approvalStatus === 'pending_approval' || doc.lifecycleState === 'pending_approval'
+        ? 'DRAFT · PENDING APPROVAL'
+        : 'DRAFT';
+    html = html.replace(
+      /<div class="draft-watermark">[\s\S]*?<\/div>/gi,
+      `<div class="draft-watermark">${watermarkText}</div>`,
+    );
   }
   return {
     html,

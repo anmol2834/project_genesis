@@ -47,11 +47,49 @@ export const buyerDetailsSchema = z
   })
   .optional();
 
+export const freightChargeSchema = z
+  .object({
+    mode: z.enum(['included', 'chargeable', 'waived', 'inapplicable', 'unresolved']).default('inapplicable'),
+    amount: nonNegDecimal.nullable().optional(),
+    currency: z.string().trim().min(3).max(8).nullable().optional(),
+    taxable: z.boolean().default(false),
+    payer: z.enum(['buyer', 'seller', 'shared']).optional(),
+    scope: z.string().trim().max(240).nullable().optional(),
+    reason: z.string().trim().max(400).nullable().optional(),
+    evidenceId: uuid.nullable().optional(),
+  })
+  .optional();
+
+export const proposedCandidateSchema = z.object({
+  entityId: uuid,
+  code: z.string().trim().max(160),
+  title: z.string().trim().max(300),
+  score: z.number().optional(),
+  route: z.string().trim().max(80).optional(),
+  reason: z.string().trim().max(400).optional(),
+});
+
+export const substitutionAcceptanceSchema = z.object({
+  proposedEntityId: uuid,
+  reason: z.string().trim().max(400).optional(),
+  sourceLineRevision: z.number().int().min(1).optional(),
+});
+
+export const requiredSpecConstraintSchema = z.object({
+  fieldKey: z.string().trim().min(1).max(120),
+  label: z.string().trim().max(160).optional(),
+  operator: z.enum(['>=', '<=', '=', 'contains']).default('>='),
+  valueNumeric: z.number().optional(),
+  valueText: z.string().trim().max(200).optional(),
+  unit: z.string().trim().max(40).nullable().optional(),
+});
+
 export const quoteReviewLineInputSchema = z.object({
   id: uuid.optional(),
   requirementText: z.string().trim().min(1).max(1000),
   rfqLineId: uuid.nullable().optional(),
   entityId: uuid.nullable().optional(),
+  requestedCode: z.string().trim().max(160).nullable().optional(),
   itemCode: z.string().trim().max(160).nullable().optional(),
   itemTitle: z.string().trim().max(300).nullable().optional(),
   itemKind: z.enum(['product_variant', 'service_offering', 'custom_item']).default('product_variant'),
@@ -66,11 +104,16 @@ export const quoteReviewLineInputSchema = z.object({
   excludedAcknowledged: z.boolean().default(false),
   shortfallResolution: z.enum(['partial', 'alternative', 'other_location', 'lead_time', 'defer']).nullable().optional(),
   overrideReason: z.string().trim().max(400).nullable().optional(),
+  proposedCandidates: z.array(proposedCandidateSchema).max(10).optional(),
+  acceptSubstitution: substitutionAcceptanceSchema.optional(),
+  requiredSpecs: z.array(requiredSpecConstraintSchema).max(10).optional(),
+  acknowledgeSpecVariance: z.boolean().optional(),
 });
 
 export const createQuoteReviewSchema = z.object({
   threadId: uuid.nullable().optional(),
   rfqJobId: uuid.nullable().optional(),
+  customerId: uuid.nullable().optional(),
   buyerName: z.string().trim().max(240).nullable().optional(),
   buyerScope: z.string().trim().max(120).nullable().optional(),
   buyerDetails: buyerDetailsSchema,
@@ -78,6 +121,8 @@ export const createQuoteReviewSchema = z.object({
   currency: z.string().trim().min(3).max(8).nullable().optional(),
   templateId: quoteTemplateIdSchema.optional(),
   locale: z.string().trim().max(20).optional(),
+  freightCharge: freightChargeSchema,
+  idempotencyKey: z.string().trim().min(4).max(128).optional(),
   terms: z
     .object({
       validityDays: z.number().int().min(1).max(365).optional(),
@@ -93,6 +138,8 @@ export const createQuoteReviewSchema = z.object({
 export const patchQuoteReviewSchema = z.object({
   expectedRevision: z.number().int().min(1),
   audience: audienceSchema,
+  idempotencyKey: z.string().trim().min(4).max(128).optional(),
+  customerId: uuid.nullable().optional(),
   buyerName: z.string().trim().max(240).nullable().optional(),
   buyerScope: z.string().trim().max(120).nullable().optional(),
   buyerDetails: buyerDetailsSchema,
@@ -101,6 +148,7 @@ export const patchQuoteReviewSchema = z.object({
   sellerLogoSkipped: z.boolean().optional(),
   sellerLogoAssetId: uuid.nullable().optional(),
   locale: z.string().trim().max(20).optional(),
+  freightCharge: freightChargeSchema,
   cancel: z.boolean().optional(),
   terms: z
     .object({
@@ -125,6 +173,8 @@ export const patchQuoteReviewSchema = z.object({
         excludedAcknowledged: z.boolean().optional(),
         shortfallResolution: z.enum(['partial', 'alternative', 'other_location', 'lead_time', 'defer']).nullable().optional(),
         overrideReason: z.string().trim().max(400).nullable().optional(),
+        acceptSubstitution: substitutionAcceptanceSchema.optional(),
+        acknowledgeSpecVariance: z.boolean().optional(),
       }),
     )
     .max(1000)
@@ -192,3 +242,95 @@ export function computeSnapshotDigest(payload: unknown): string {
   const canonical = JSON.stringify(canonicalize(payload));
   return createHash('sha256').update(canonical).digest('hex');
 }
+
+export const quoteTypedCommandSchema = z.object({
+  expectedRevision: z.number().int().min(1),
+  audience: audienceSchema,
+  idempotencyKey: z.string().trim().min(6).max(160).optional(),
+  command: z.discriminatedUnion('kind', [
+    z.object({
+      kind: z.literal('update_quantity'),
+      lineId: uuid.optional(),
+      ordinal: z.number().int().min(1).optional(),
+      quotedQuantity: z.string().regex(/^\d+(\.\d+)?$/),
+      unit: z.string().trim().max(40).nullable().optional(),
+    }),
+    z.object({
+      kind: z.literal('apply_discount'),
+      lineId: uuid.optional(),
+      discountPct: z.number().min(0).max(100),
+    }),
+    z.object({
+      kind: z.literal('replace_item'),
+      lineId: uuid,
+      entityId: uuid,
+      itemCode: z.string().trim().max(160).nullable().optional(),
+      itemTitle: z.string().trim().max(300).nullable().optional(),
+      requestedCode: z.string().trim().max(160).nullable().optional(),
+      reason: z.string().trim().max(300).optional(),
+    }),
+    z.object({
+      kind: z.literal('update_terms'),
+      validityDays: z.number().int().min(1).max(365).optional(),
+      paymentTerms: z.string().trim().max(400).optional(),
+      deliveryTerms: z.string().trim().max(400).optional(),
+      warrantyTerms: z.string().trim().max(400).optional(),
+      notes: z.string().trim().max(1000).optional(),
+    }),
+    z.object({
+      kind: z.literal('update_freight'),
+      freightCharge: freightChargeSchema,
+    }),
+    z.object({
+      kind: z.literal('update_buyer'),
+      customerId: uuid.nullable().optional(),
+      buyerName: z.string().trim().max(240).nullable().optional(),
+      buyerDetails: buyerDetailsSchema.optional(),
+    }),
+    z.object({
+      kind: z.literal('update_template'),
+      templateId: quoteTemplateIdSchema,
+    }),
+    z.object({
+      kind: z.literal('exclude_line'),
+      lineId: uuid,
+      excluded: z.boolean(),
+      reason: z.string().trim().max(300).optional(),
+    }),
+  ]),
+});
+
+export const issueDraftSchema = z.object({
+  audience: audienceSchema,
+  idempotencyKey: z.string().trim().min(6).max(160).optional(),
+  approveAndIssue: z.boolean().optional().default(false),
+});
+
+export const reviseQuoteSchema = z.object({
+  audience: audienceSchema,
+  reason: z.string().trim().max(400).optional(),
+});
+
+export const createQuoteNoteSchema = z.object({
+  body: z.string().trim().min(1).max(2000),
+  visibility: z.enum(['internal_only', 'team']).default('internal_only'),
+  draftId: uuid.nullable().optional(),
+});
+
+export const createLinkedDocumentSchema = z.object({
+  documentRole: z.enum([
+    'rfq_source',
+    'quote_draft_pdf',
+    'quote_issued_pdf',
+    'purchase_order',
+    'proforma',
+    'invoice',
+    'supporting',
+  ]),
+  title: z.string().trim().min(1).max(240),
+  fileName: z.string().trim().max(240).nullable().optional(),
+  versionLabel: z.string().trim().max(60).nullable().optional(),
+  audience: z.enum(['buyer', 'internal']).default('internal'),
+  sourceRefId: uuid.nullable().optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+});

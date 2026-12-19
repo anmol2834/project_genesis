@@ -12,10 +12,15 @@ import { actorScopeFromAccess } from '../../conversations/thread-access.js';
 import {
   audienceSchema,
   confirmDraftGenerationSchema,
+  createLinkedDocumentSchema,
+  createQuoteNoteSchema,
   createQuoteReviewSchema,
+  issueDraftSchema,
   patchQuoteReviewSchema,
   prepareConfirmationSchema,
   quoteTemplateIdSchema,
+  quoteTypedCommandSchema,
+  reviseQuoteSchema,
 } from '../dto/quotations.contracts.js';
 import { BrandAssetsService } from '../services/brand-assets.service.js';
 import { QuotationsService } from '../services/quotations.service.js';
@@ -345,5 +350,149 @@ export class QuotationsController {
       .header('Content-Type', 'application/pdf')
       .header('Content-Disposition', `attachment; filename="${fileName}"`)
       .send(pdf);
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Post('reviews/:reviewId/command')
+  @HttpCode(200)
+  applyCommand(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('reviewId', { schema: uuid }) reviewId: string,
+    @Body({ schema: quoteTypedCommandSchema }) body: z.infer<typeof quoteTypedCommandSchema>,
+  ) {
+    return this.quotations.applyTypedCommand(
+      access.workspaceId,
+      user.userId,
+      resolveAudience(access, body.audience),
+      reviewId,
+      body,
+      access.capabilities.includes('conversations.view_all'),
+    );
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Post('reviews/:reviewId/revise')
+  @HttpCode(201)
+  reviseReview(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('reviewId', { schema: uuid }) reviewId: string,
+    @Body({ schema: reviseQuoteSchema }) body: z.infer<typeof reviseQuoteSchema>,
+  ) {
+    return this.quotations.reviseReview(
+      access.workspaceId,
+      user.userId,
+      resolveAudience(access, body.audience),
+      reviewId,
+      body,
+      access.capabilities.includes('conversations.view_all'),
+    );
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Get('reviews/:reviewId/compare')
+  compareVersions(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('reviewId', { schema: uuid }) reviewId: string,
+    @Query({ schema: z.object({ audience: audienceSchema }) }) query: { audience: Projection },
+  ) {
+    return this.quotations.compareVersions(
+      access.workspaceId,
+      reviewId,
+      resolveAudience(access, query.audience),
+      actorScopeFromAccess(user.userId, access),
+    );
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Get('reviews/:reviewId/notes')
+  listNotes(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('reviewId', { schema: uuid }) reviewId: string,
+    @Query({ schema: z.object({ audience: audienceSchema }) }) query: { audience: Projection },
+  ) {
+    return this.quotations.listNotes(
+      access.workspaceId,
+      reviewId,
+      resolveAudience(access, query.audience),
+      actorScopeFromAccess(user.userId, access),
+    );
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Post('reviews/:reviewId/notes')
+  @HttpCode(201)
+  addNote(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('reviewId', { schema: uuid }) reviewId: string,
+    @Body({ schema: createQuoteNoteSchema }) body: z.infer<typeof createQuoteNoteSchema>,
+  ) {
+    return this.quotations.addNote(
+      access.workspaceId,
+      user.userId,
+      reviewId,
+      body,
+      access.capabilities.includes('conversations.view_all'),
+    );
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Get('reviews/:reviewId/documents')
+  listLinkedDocuments(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('reviewId', { schema: uuid }) reviewId: string,
+    @Query({ schema: z.object({ audience: audienceSchema }) }) query: { audience: Projection },
+  ) {
+    return this.quotations.listLinkedDocuments(
+      access.workspaceId,
+      reviewId,
+      resolveAudience(access, query.audience),
+      actorScopeFromAccess(user.userId, access),
+    );
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Post('reviews/:reviewId/documents')
+  @HttpCode(201)
+  addLinkedDocument(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('reviewId', { schema: uuid }) reviewId: string,
+    @Body({ schema: createLinkedDocumentSchema }) body: z.infer<typeof createLinkedDocumentSchema>,
+  ) {
+    return this.quotations.addLinkedDocument(
+      access.workspaceId,
+      user.userId,
+      reviewId,
+      body,
+      access.capabilities.includes('conversations.view_all'),
+    );
+  }
+
+  @RequireWorkspace('quotes.generate_draft')
+  @Post('drafts/:draftId/issue')
+  @HttpCode(200)
+  issueDraft(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('draftId', { schema: uuid }) draftId: string,
+    @Body({ schema: issueDraftSchema }) body: z.infer<typeof issueDraftSchema>,
+  ) {
+    return this.quotations.issueDraft(
+      access.workspaceId,
+      user.userId,
+      resolveAudience(access, body.audience),
+      draftId,
+      body,
+      {
+        canApproveQuotes: access.capabilities.includes('quotes.approve'),
+        canViewAll: access.capabilities.includes('conversations.view_all'),
+      },
+    );
   }
 }

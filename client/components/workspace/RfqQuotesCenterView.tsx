@@ -833,6 +833,7 @@ export function RfqQuotesCenterView() {
                       draft={draft}
                       workspaceId={workspaceId}
                       audience={audience}
+                      quoteWorkspaceHref={`/w/${encodeURIComponent(access.workspace.slug)}/quotes/${encodeURIComponent(draft.reviewId)}`}
                       threadHref={draft.threadId ? threadHref(draft.threadId) : null}
                       onOpenSourceRfq={() => {
                         if (draft.rfqJobId) setInspectRfqId(draft.rfqJobId);
@@ -1261,6 +1262,7 @@ function DraftQuotationCard({
   draft,
   workspaceId,
   audience,
+  quoteWorkspaceHref,
   threadHref,
   onOpenSourceRfq,
   onOpenReview,
@@ -1268,6 +1270,7 @@ function DraftQuotationCard({
   draft: QuotationDraftLibraryItem;
   workspaceId: string;
   audience: Audience;
+  quoteWorkspaceHref: string;
   threadHref: string | null;
   onOpenSourceRfq: () => void;
   onOpenReview: () => void;
@@ -1292,7 +1295,11 @@ function DraftQuotationCard({
               </span>
             </div>
             <div className={styles.recordSubMeta}>
-              <span>Issued {formatDisplayDate(draft.createdAt)}</span>
+              <span>
+                {draft.lifecycleState === "issued" && draft.issuedAt
+                  ? `Issued ${formatDisplayDate(draft.issuedAt)}`
+                  : `Draft · ${formatDisplayDate(draft.createdAt)}`}
+              </span>
               <span>·</span>
               <span>{draft.lineCount} item{draft.lineCount === 1 ? "" : "s"}</span>
               {grandTotal ? (
@@ -1384,6 +1391,10 @@ function DraftQuotationCard({
             <Download size={12} aria-hidden="true" />
             <span>Download PDF</span>
           </a>
+          <Link href={quoteWorkspaceHref} className={styles.smallActionBtn}>
+            <FileText size={12} aria-hidden="true" />
+            <span>Open Workspace</span>
+          </Link>
           <button type="button" onClick={onOpenReview} className={styles.smallActionBtn}>
             <ExternalLink size={12} aria-hidden="true" />
             <span>Inspect Snapshot</span>
@@ -2060,7 +2071,7 @@ function UploadRfqOverlay({
           <input
             type="file"
             multiple
-            accept=".pdf,.xlsx,.xls,.csv,.docx,.png,.jpg,.jpeg,.webp"
+            accept=".xlsx,.csv,.pdf,.docx,.txt,.md,.jpg,.jpeg,.png"
             disabled={submitting}
             onChange={(e) => setFiles(Array.from(e.target.files ?? []))}
             style={{ display: "none" }}

@@ -75,6 +75,7 @@ import {
   getConversationThread,
   retryConversationTurn,
   submitConversationTurn,
+  subscribeTurnEvents,
   uploadConversationAttachment,
 } from "@/lib/conversations/api";
 import { getThreadWorkflow } from "@/lib/commercial/api";
@@ -664,9 +665,16 @@ export function WorkspaceClientView({
     initialHandoff ? initialHandoff.messages : createInitialMessages(companyName, business)
   );
   const messagesRef = React.useRef<WorkspaceMessage[]>(messages);
+  const turnEventUnsubRef = React.useRef<(() => void) | null>(null);
   React.useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
+  React.useEffect(() => {
+    return () => {
+      turnEventUnsubRef.current?.();
+      turnEventUnsubRef.current = null;
+    };
+  }, []);
   const [selectedReviewId, setSelectedReviewId] = React.useState<string | null>(
     () => initialHandoff?.workflow?.reviewId ?? null
   );
@@ -989,6 +997,38 @@ export function WorkspaceClientView({
           ...renderedPair,
         ];
         setMessages(nextMessages);
+
+        // Phase 7: Connect live SSE stream with automatic bounded polling fallback for in-flight turns
+        if (persisted.status === "queued" || persisted.status === "running") {
+          turnEventUnsubRef.current?.();
+          turnEventUnsubRef.current = subscribeTurnEvents(
+            workspaceId,
+            persisted.id,
+            effectiveAud,
+            {
+              onEvent: (evt) => {
+                if (!evt.label) return;
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.turnId === persisted.id && m.role === "assistant"
+                      ? { ...m, streamPhase: "thinking", progressLabel: evt.label }
+                      : m,
+                  ),
+                );
+              },
+              onDone: () => {
+                turnEventUnsubRef.current = null;
+                void getConversationThread(workspaceId, persisted.threadId, effectiveAud)
+                  .then((threadDetail) => {
+                    const refreshed = threadDetail.turns.flatMap(persistedTurnToMessages);
+                    setMessages(refreshed);
+                    void refreshThreadWorkflow(persisted.threadId, effectiveAud);
+                  })
+                  .catch(() => undefined);
+              },
+            },
+          );
+        }
 
         if (isCreatingThread) {
           saveWarmThreadHandoff({
@@ -2176,7 +2216,7 @@ export function WorkspaceClientView({
             <input
               ref={fileInputRef}
               type="file"
-              accept=".pdf,.xlsx,.xls,.csv,.doc,.docx"
+              accept=".xlsx,.csv,.pdf,.docx,.txt,.md,.jpg,.jpeg,.png"
               multiple
               hidden
               onChange={handleFileUpload}

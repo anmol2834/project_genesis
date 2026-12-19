@@ -220,8 +220,9 @@ describe('Section 8: 20 Distinct Templates & Deterministic Selector', () => {
     const line = makeLine({ ordinal: 1, itemCode: 'DSCN0012', itemTitle: 'Sign Plate', quotedQuantity: '2', unitPrice: '100', discountPct: '10' });
     const signatures = new Set<string>();
     for (const tpl of QUOTE_TEMPLATE_REGISTRY) {
-      const doc = makeBaseDoc([line], {
+      const draftDoc = makeBaseDoc([line], {
         templateId: tpl.id,
+        lifecycleState: 'draft',
         referenceNumber: 'RFQ-9988',
         projectTitle: 'Tower B Rollout',
         shipTo: { legalName: 'Pune Logistics Park', address: 'Chakan MIDC Phase II' },
@@ -234,8 +235,14 @@ describe('Section 8: 20 Distinct Templates & Deterministic Selector', () => {
         },
         signatory: { name: 'Anmol Ratan Sinha', title: 'Director Sales' },
       });
-      const { html } = renderQuoteDocumentHtml(doc);
-      // Confirmed final quotation has NO draft watermark or DRAFT banner
+      // Phase 6 truthful lifecycle: unissued drafts MUST keep a clear DRAFT watermark across all 20 templates
+      const { html: draftHtml } = renderQuoteDocumentHtml(draftDoc);
+      expect(draftHtml).toContain('class="draft-watermark"');
+      expect(draftHtml).toContain('DRAFT');
+
+      // Explicitly issued quotation (lifecycleState: 'issued', approvalStatus: 'approved'/'not_required') removes DRAFT watermark cleanly
+      const issuedDoc = { ...draftDoc, lifecycleState: 'issued' as const, issuedAt: '2026-12-19T10:00:00.000Z' };
+      const { html } = renderQuoteDocumentHtml(issuedDoc);
       expect(html).not.toContain('draft-watermark');
       expect(html).not.toContain('DRAFT DOCUMENT');
       const shellIdx = html.indexOf('<div class="doc-shell">');

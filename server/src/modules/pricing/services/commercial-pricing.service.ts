@@ -8,7 +8,7 @@ import { Decimal } from 'decimal.js';
 import { sql } from 'drizzle-orm';
 import { apiError } from '../../../common/utils/api-error.js';
 import { DatabaseService } from '../../../infrastructure/database/database.service.js';
-import { audit, jsonb, one, q } from '../../knowledge/knowledge.db.js';
+import { audit, jsonb, one, q, uuidArray } from '../../knowledge/knowledge.db.js';
 import type { Projection } from '../../knowledge/services/knowledge-retrieval.service.js';
 import {
   type PriceObservationCandidate,
@@ -158,6 +158,138 @@ export class CommercialPricingService {
         },
       };
     });
+  }
+
+  /**
+   * Set-based batch price resolution for multi-line quotes & RFQs (eliminates N+1 per-line DB queries
+   * while preserving identical tenant, projection, quantity-tier, buyer-scope, and freshness semantics).
+   */
+  async resolveEntityPricesBulk(
+    ws: string,
+    input: {
+      projection: Projection;
+      asOf?: string;
+      items: Array<{
+        key: string;
+        entityId: string;
+        quantity?: string | null;
+        buyerScope?: string | null;
+        currency?: string | null;
+        basis?: string | null;
+      }>;
+    },
+  ): Promise<
+    Map<
+      string,
+      PriceSelectionOutcome & {
+        entity: { entityId: string; code: string; title: string; kind: string; sourceVersionId: string } | null;
+      }
+    >
+  > {
+    const out = new Map<
+      string,
+      PriceSelectionOutcome & {
+        entity: { entityId: string; code: string; title: string; kind: string; sourceVersionId: string } | null;
+      }
+    >();
+    if (!input.items.length) return out;
+    const asOfMs = input.asOf ? new Date(input.asOf).getTime() : Date.now();
+    const uniqueIds = [...new Set(input.items.map((i) => i.entityId))];
+
+    const { entityMap, obsByEntity } = await this.database.withTenant(ws, async (tx) => {
+      const entities = await q<{
+        id: string;
+        entity_key: string;
+        title: string;
+        entity_kind: string;
+        source_version_id: string;
+      }>(
+        tx,
+        sql`SELECT e.id, e.entity_key, e.title, e.entity_kind, e.source_version_id
+            FROM knowledge_entities e
+            JOIN knowledge_sources s ON s.workspace_id = e.workspace_id AND s.id = e.owner_source_id
+            WHERE e.workspace_id = ${ws} AND e.id = ANY(${uuidArray(uniqueIds)})
+              AND e.status = 'active' AND s.deleted_at IS NULL
+              ${input.projection === 'buyer' ? sql`AND e.visibility <> 'internal_only'` : sql``}`,
+      );
+      const eMap = new Map(entities.map((e) => [e.id, e]));
+      const liveIds = entities.map((e) => e.id);
+      const rows = liveIds.length
+        ? await q<{
+            entity_id: string;
+            value_state: string;
+            amount: string | null;
+            currency: string | null;
+            basis: string | null;
+            price_list_scope: string | null;
+            min_quantity: string | null;
+            valid_from: string | null;
+            valid_to: string | null;
+            observed_at: string | null;
+            evidence_id: string;
+            source_version_id: string;
+          }>(
+            tx,
+            sql`SELECT entity_id, value_state, amount::text, currency, basis, price_list_scope, min_quantity::text,
+                       valid_from, valid_to, observed_at, evidence_id, source_version_id
+                FROM knowledge_commercial_observations o
+                WHERE o.workspace_id = ${ws} AND o.entity_id = ANY(${uuidArray(liveIds)})
+                  AND o.observation_kind = 'price' AND o.is_current
+                  ${input.projection === 'buyer' ? sql`AND o.visibility <> 'internal_only'` : sql``}
+                ORDER BY o.observed_at DESC`,
+          )
+        : [];
+      const oMap = new Map<string, PriceObservationCandidate[]>();
+      for (const r of rows) {
+        const list = oMap.get(r.entity_id) ?? [];
+        list.push({
+          valueState: r.value_state,
+          amount: r.amount,
+          currency: r.currency,
+          basis: r.basis,
+          priceListScope: r.price_list_scope,
+          minQuantity: r.min_quantity,
+          validFrom: r.valid_from,
+          validTo: r.valid_to,
+          observedAt: r.observed_at,
+          evidenceId: r.evidence_id,
+          sourceVersionId: r.source_version_id,
+        });
+        oMap.set(r.entity_id, list);
+      }
+      return { entityMap: eMap, obsByEntity: oMap };
+    });
+
+    for (const item of input.items) {
+      const entity = entityMap.get(item.entityId);
+      if (!entity) {
+        out.set(item.key, {
+          status: 'missing',
+          reason: 'Item does not exist or is not visible in the current projection.',
+          entity: null,
+        });
+        continue;
+      }
+      const requestedQty = item.quantity ? new Decimal(item.quantity) : null;
+      const outcome = selectEligiblePriceObservations(obsByEntity.get(entity.id) ?? [], {
+        asOfMs,
+        requestedQty,
+        buyerScope: item.buyerScope ?? null,
+        requestedCurrency: item.currency ?? null,
+        requestedBasis: item.basis ?? null,
+      });
+      out.set(item.key, {
+        ...outcome,
+        entity: {
+          entityId: entity.id,
+          code: entity.entity_key,
+          title: entity.title,
+          kind: entity.entity_kind,
+          sourceVersionId: entity.source_version_id,
+        },
+      });
+    }
+    return out;
   }
 
   /* ------------------------------------ Reusable Human Stock Checks ---- */

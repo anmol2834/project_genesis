@@ -24,12 +24,312 @@ import { normalizeIdentifierCode } from '../../knowledge/services/knowledge-retr
 import type {
   AnswerLanguage,
   HardPredicate,
+  QuoteDocumentActionRef,
+  QuoteEditCommandIntent,
   Requirement,
   RequirementIntent,
   ResponseFormatSpec,
   ThreadMemoryState,
   TurnTask,
+  WholeMessageCommercialFacts,
 } from '../dto/conversation.contracts.js';
+
+/** Detects non-authoritative / placeholder tax IDs like XXXXXXXX, 00000000, TBD, N/A. */
+export function isPlaceholderTaxId(value: string | null | undefined): boolean {
+  if (!value) return false;
+  const cleaned = value.trim().replace(/[\s\-_]/g, '').toUpperCase();
+  if (!cleaned) return false;
+  if (/^(?:TBD|NA|N\/A|NONE|NULL|UNKNOWN|PENDING|DUMMY|SAMPLE|TEST\d*|TEMP\d*|PLACEHOLDER)$/.test(cleaned)) {
+    return true;
+  }
+  if (/^(.)\1{3,}$/.test(cleaned)) return true; // XXXXXXXX, 00000000, 99999999
+  if (/X{4,}/.test(cleaned)) return true; // 24XXXXX1234X1Z5 or XXXXXXXX
+  if (/^0{6,}$/.test(cleaned)) return true;
+  if (/^1234567/.test(cleaned)) return true;
+  return false;
+}
+
+const INDIAN_GSTIN_RE = /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/i;
+const QUOTE_DOC_CODE_RE = /\b(QTN?-[A-Z0-9][A-Z0-9-]{1,32})\b/i;
+
+/**
+ * Extracts whole-message commercial facts (buyer name, verified vs placeholder tax ID,
+ * billing/shipping address, typed freight charge, discount %, payment terms) BEFORE
+ * splitting into line items so context on either side of an SKU is never lost.
+ */
+export function extractWholeMessageCommercialFacts(text: string): WholeMessageCommercialFacts {
+  const norm = text.normalize('NFKC').trim();
+  const facts: WholeMessageCommercialFacts = {};
+
+  // 1) Buyer / Customer / Client name
+  const explicitBuyer =
+    /\b(?:buyer|customer|client|bill\s+to|billed\s+to|party)\s*(?:name)?\s*[:=-]\s*([^\n,;]+?)(?=\s*(?:[,;\n]|$|\b(?:gstin|gst\b|tax\s*id|vat\b|billing|shipping|address|email|phone|mobile)\b))/i.exec(
+      norm,
+    );
+  if (explicitBuyer?.[1]) {
+    const candidate = explicitBuyer[1].trim().replace(/[.]+$/, '').trim();
+    if (candidate.length >= 2 && !/^\d/.test(candidate)) {
+      facts.buyerName = candidate;
+    }
+  } else {
+    const quoteForBuyer =
+      /\b(?:quot(?:e|ation)|qout(?:e|ation)|estimate|proforma)\s+(?:for|to)\s+([A-Z][A-Za-z0-9&.'\- ]{1,100}?)(?=\s*(?:[,;\n]|(?:\.\s)|$|\b(?:gstin|gst\b|tax\s*id|vat\b|billing\s+address|shipping\s+address|address|email|phone|they\s+need|who\s+need|for\s+\d)\b))/i.exec(
+        norm,
+      );
+    if (quoteForBuyer?.[1]) {
+      const candidate = quoteForBuyer[1].trim().replace(/[.]+$/, '').trim();
+      const looksLikeSkuOrProductOnly =
+        /^\d/.test(candidate) ||
+        extractSkuRefs(candidate).length > 0 ||
+        /\b(?:qty|quantity|units?|pcs|pieces?|shipping|freight|delivery|charges?|models?|metre|meter|mm|cm|ft|air\s+curtains?|hand\s+dryers?)\b/i.test(
+          candidate,
+        );
+      if (candidate.length >= 2 && !looksLikeSkuOrProductOnly) {
+        facts.buyerName = candidate;
+      }
+    }
+  }
+
+  // 2) Tax ID / GSTIN (distinguish verified format from placeholder like XXXXXXXX)
+  const taxMatch = /\b(?:gstin|gst\s*(?:no\.?|number|id)?|tax\s*id|vat(?:\s*(?:no\.?|number|id))?|tin)\s*[:=#-]?\s*([A-Za-z0-9\-]{4,24})\b/i.exec(
+    norm,
+  );
+  if (taxMatch?.[1]) {
+    const rawTax = taxMatch[1].trim();
+    if (isPlaceholderTaxId(rawTax)) {
+      facts.buyerTaxId = null;
+      facts.buyerTaxIdPlaceholder = rawTax;
+    } else {
+      facts.buyerTaxId = rawTax.toUpperCase();
+      facts.buyerTaxIdPlaceholder = null;
+    }
+  }
+
+  // 3) Billing / Shipping address
+  const addrMatch =
+    /\b(?:billing\s+address|shipping\s+address|delivery\s+address|address)\s*[:=-]?\s*([^\n?!]+?)(?=\s*(?:\.\s+(?:They|We|He|She|Please|Add|Note|Need|Items?|Include|Delivery|Shipping|Freight|Give|Apply|Payment)\b|\.$|;|\n|$|\b(?:gstin|tax\s*id|email|phone|mobile|contact)\b))/i.exec(
+      norm,
+    );
+  if (addrMatch?.[1]) {
+    const addr = addrMatch[1].trim().replace(/[.,;]+$/, '').trim();
+    if (addr.length >= 4) {
+      facts.buyerAddress = addr;
+    }
+  }
+
+  // 4) Typed freight charge (included / waived / chargeable / unresolved)
+  const currency = detectCurrencyIn(norm) ?? 'INR';
+  if (
+    /\b(?:free\s+(?:delivery|shipping|freight)|(?:delivery|shipping|freight)\s+(?:charges?\s+)?(?:is\s+|are\s+)?(?:included|free|inclusive))\b/i.test(
+      norm,
+    )
+  ) {
+    facts.freightMode = 'included';
+    facts.freightAmount = '0';
+    facts.freightCurrency = currency;
+  } else if (
+    /\b(?:waive(?:d)?\s+(?:delivery|shipping|freight)|(?:delivery|shipping|freight)\s+(?:charges?\s+)?(?:is\s+|are\s+)?waived)\b/i.test(
+      norm,
+    )
+  ) {
+    facts.freightMode = 'waived';
+    facts.freightAmount = '0';
+    facts.freightCurrency = currency;
+  } else {
+    const amt = extractShippingCharges(norm);
+    if (amt) {
+      facts.freightMode = 'chargeable';
+      facts.freightAmount = amt;
+      facts.freightCurrency = currency;
+    }
+  }
+
+  // 5) Discount percentage
+  const discMatch =
+    /\b(?:give|apply|add|offer|with|allow)?\s*(\d+(?:\.\d+)?)\s*%\s*(?:off|discount)\b|\bdiscount\s*(?:of|:|=)?\s*(\d+(?:\.\d+)?)\s*%/i.exec(
+      norm,
+    );
+  const rawDisc = discMatch?.[1] ?? discMatch?.[2];
+  if (rawDisc) {
+    const pct = Number(rawDisc);
+    if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+      facts.discountPct = pct;
+    }
+  }
+
+  // 6) Payment terms ("50% advance", "Net 30 days", "payment terms: ...")
+  const explicitPay = /\bpayment\s+terms?\s*[:=-]\s*([^\n;.]+)/i.exec(norm);
+  if (explicitPay?.[1]) {
+    facts.paymentTerms = explicitPay[1].trim();
+  } else {
+    const advanceMatch =
+      /\b(\d{1,3}\s*%\s*advance(?:\s*(?:,|and|&)?\s*(?:balance\s+)?[^.\n;]{0,60})?)\b/i.exec(norm) ??
+      /\b(net\s+\d+\s+days?|cash\s+on\s+delivery|100%\s+against\s+delivery)\b/i.exec(norm);
+    if (advanceMatch?.[1]) {
+      facts.paymentTerms = advanceMatch[1].trim();
+    }
+  }
+
+  return facts;
+}
+
+/**
+ * Resolves explicit or anaphoric quote document requests ("Show QT-1001 again",
+ * "Download the quotation", "Download the previous approved version",
+ * "Compare this with the previous version") in the authorized quote namespace
+ * BEFORE product SKU lookup.
+ */
+export function extractQuoteDocumentRef(text: string): QuoteDocumentActionRef | null {
+  const norm = text.normalize('NFKC').trim();
+  if (!norm || isEmailComposeRequest(norm)) return null;
+
+  const codeMatch = QUOTE_DOC_CODE_RE.exec(norm);
+  const quoteCode = codeMatch?.[1]?.toUpperCase() ?? null;
+
+  const asksDownload = /\b(?:download|get\s+pdf|export\s+pdf|pdf\s+link|pdf\s+file)\b/i.test(norm);
+  const asksPrevApproved =
+    /\b(?:previous|earlier|last|prior)\s+(?:approved|issued|final)\b/i.test(norm) ||
+    /\bapproved\s+(?:previous|earlier|prior)\s+version\b/i.test(norm);
+  const asksCompare =
+    /\b(?:compare|diff|differences?|changes?)\b/i.test(norm) &&
+    /\b(?:previous|earlier|prior|last|v\d+|version|revision|qt-)/i.test(norm);
+  const asksApprove = /^\s*(?:please\s+)?approve\s+(?:this\s+|the\s+)?(?:quot(?:e|ation)|qt-)/i.test(norm);
+  const asksIssue = /^\s*(?:please\s+)?issue\s+(?:this\s+|the\s+)?(?:quot(?:e|ation)|qt-)/i.test(norm);
+  const asksRevise = /\b(?:revise|create\s+(?:a\s+)?(?:new\s+)?revision|fork\s+(?:a\s+)?revision)\b/i.test(norm);
+  const asksOpen = /\b(?:open|view|show|display|bring\s+up|pull\s+up|find)\b/i.test(norm);
+
+  if (quoteCode) {
+    if (asksDownload && asksPrevApproved) return { action: 'download_previous_approved', quoteCode };
+    if (asksDownload) return { action: 'download_latest', quoteCode };
+    if (asksCompare) return { action: 'compare_previous', quoteCode };
+    if (asksApprove) return { action: 'approve', quoteCode };
+    if (asksIssue) return { action: 'issue', quoteCode };
+    if (asksRevise) return { action: 'revise', quoteCode };
+    if (asksOpen) return { action: 'show', quoteCode };
+    return { action: 'show', quoteCode };
+  }
+
+  // Anaphoric quote/version actions without explicit QT- code (must NOT be creating a new quote!)
+  const mentionsQuoteOrVersion =
+    /\b(?:the\s+quot(?:e|ation)|this\s+quot(?:e|ation)|latest\s+quot(?:e|ation)|previous\s+(?:approved\s+)?version|previous\s+revision)\b/i.test(
+      norm,
+    );
+  const createsNewQuote = /\b(?:create|make|prepare|draft|new)\s+(?:a\s+|an\s+)?(?:quot(?:e|ation)|estimate)\b/i.test(norm);
+  if (mentionsQuoteOrVersion && !createsNewQuote) {
+    if (asksDownload && asksPrevApproved) return { action: 'download_previous_approved', quoteCode: null };
+    if (asksDownload) return { action: 'download_latest', quoteCode: null };
+    if (asksCompare) return { action: 'compare_previous', quoteCode: null };
+    if (asksOpen && /\b(?:open|show)\s+(?:this|the|my|latest)\s+quot(?:e|ation)\b/i.test(norm)) {
+      return { action: 'open', quoteCode: null };
+    }
+  }
+  if (
+    asksCompare &&
+    /\b(?:this|current)\b/i.test(norm) &&
+    /\b(?:previous|earlier|last)\s+(?:version|revision|quote|quotation)\b/i.test(norm)
+  ) {
+    return { action: 'compare_previous', quoteCode: null };
+  }
+
+  return null;
+}
+
+/**
+ * Extracts structured typed quote edit commands ("Increase first product quantity to 15",
+ * "Give 5% discount", "Replace AC-2000 with AC-1500", "50% advance", "Add ₹3,000 delivery charges").
+ */
+export function extractQuoteEditCommand(text: string): QuoteEditCommandIntent | null {
+  const norm = text.normalize('NFKC').trim();
+  if (!norm || hasNegatedQuoteIntent(norm) || isEmailComposeRequest(norm)) return null;
+
+  // 1) Replace item: "Replace AC-2000 with AC-1500", "Swap HD-111 for HD-222"
+  const replaceMatch =
+    /\b(?:replace|swap|substitute|change)\s+([A-Za-z0-9][A-Za-z0-9\-_/]{1,40})\s+(?:with|for|to|by)\s+([A-Za-z0-9][A-Za-z0-9\-_/]{1,40})\b/i.exec(
+      norm,
+    );
+  if (replaceMatch?.[1] && replaceMatch?.[2]) {
+    const left = replaceMatch[1].trim();
+    const right = replaceMatch[2].trim();
+    const leftSkus = extractSkuRefs(left);
+    const rightSkus = extractSkuRefs(right);
+    if (leftSkus.length === 1 && rightSkus.length === 1) {
+      return {
+        kind: 'replace_item',
+        targetCode: leftSkus[0],
+        replacementCode: rightSkus[0],
+      };
+    }
+  }
+
+  // 2) Quantity edit on ordinal or specific SKU: "Increase first product quantity to 15", "Change the first to four"
+  const ordEdit = extractOrdinalEdit(norm);
+  if (ordEdit) {
+    return {
+      kind: 'update_quantity',
+      targetOrdinal: ordEdit.ordinal,
+      newQuantity: ordEdit.newQuantity,
+      unit: ordEdit.unit,
+    };
+  }
+  const skuQtyEdit =
+    /\b(?:increase|decrease|change|update|set|make|edit|modify)\s+(?:the\s+)?(?:quantity|qty)\s+(?:of|for)\s+([A-Za-z0-9\-_/]{3,40})\s+(?:to|as|=)\s+(\d[\d,]*(?:\.\d+)?|[a-z]+)\b|\b(?:increase|decrease|change|update|set|make|edit|modify)\s+([A-Za-z0-9\-_/]{3,40})\s+(?:quantity|qty)\s+(?:to|as|=)\s+(\d[\d,]*(?:\.\d+)?|[a-z]+)\b/i.exec(
+      norm,
+    );
+  if (skuQtyEdit) {
+    const rawCode = skuQtyEdit[1] ?? skuQtyEdit[3];
+    const rawVal = (skuQtyEdit[2] ?? skuQtyEdit[4] ?? '').toLowerCase();
+    const mapped = NUMBER_WORDS[rawVal] ?? parseIndianNumberExpression(rawVal);
+    if (rawCode && mapped && extractSkuRefs(rawCode).length === 1) {
+      return {
+        kind: 'update_quantity',
+        targetCode: extractSkuRefs(rawCode)[0],
+        newQuantity: mapped,
+      };
+    }
+  }
+
+  // 3) Discount command: "Give 5% discount", "Apply 5% discount"
+  const discMatch =
+    /^(?:please\s+|pls\s+)?(?:give|apply|add|set|offer|allow)\s+(?:a\s+)?(\d+(?:\.\d+)?)\s*%\s*(?:off|discount)(?:\s+(?:on\s+(?:this\s+|the\s+)?(?:quote|quotation|all\s+lines?|order)))?[.!?\s]*$/i.exec(
+      norm,
+    ) ??
+    /^(?:please\s+|pls\s+)?discount\s*[:=]?\s*(\d+(?:\.\d+)?)\s*%[.!?\s]*$/i.exec(norm);
+  if (discMatch?.[1]) {
+    const pct = Number(discMatch[1]);
+    if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+      return { kind: 'apply_discount', discountPct: pct };
+    }
+  }
+
+  // 4) Payment terms edit: "50% advance", "Set payment terms to 50% advance", "Net 30 days"
+  const payCmd =
+    /^(?:please\s+|pls\s+)?(?:(?:set|update|change|make|use)\s+(?:the\s+)?payment\s+terms?\s+(?:to|as|:|=)?\s*)?(\d{1,3}\s*%\s*advance(?:\s*(?:,|and|&)?\s*[^.\n;]{0,60})?|net\s+\d+\s+days?|100%\s+advance|cash\s+on\s+delivery)[.!?\s]*$/i.exec(
+      norm,
+    );
+  if (payCmd?.[1]) {
+    return { kind: 'update_payment_terms', paymentTerms: payCmd[1].trim() };
+  }
+
+  // 5) Freight update on active quote (only when short/standalone freight command without new SKU creation)
+  if (
+    extractSkuRefs(norm).length === 0 &&
+    !isQuoteWorkflowRequest(norm) &&
+    /\b(?:freight|shipping|delivery)\b/i.test(norm) &&
+    /\b(?:add|set|include|included|waive|waived|free|remove|charge|charges?)\b/i.test(norm)
+  ) {
+    const facts = extractWholeMessageCommercialFacts(norm);
+    if (facts.freightMode) {
+      return {
+        kind: 'update_freight',
+        freightMode: facts.freightMode,
+        freightAmount: facts.freightAmount ?? '0',
+        freightCurrency: facts.freightCurrency ?? 'INR',
+      };
+    }
+  }
+
+  return null;
+}
 
 const ACK_PHRASE =
   '(?:ok|okay|k|thanks|thank\\s+you|thx|ty|got\\s+it|noted|great|perfect|fine|cool|alright|sure|done|theek\\s+hai|thik\\s+hai|shukriya|dhanyavaad|dhanyawad|accha|achha|sahi\\s+hai)';
@@ -104,7 +404,11 @@ export function extractStructuredLineItems(text: string): StructuredLineToken[] 
     const low = token.toLowerCase();
     const startIdx = m.index ?? 0;
     if (/^\d{4}-\d{2}-\d{2}$/.test(token)) continue;
-    if (/^(?:po|inv|ord|qtn|ref)-/i.test(token)) continue;
+    if (/^(?:po|inv|ord|qt|qtn|ref)-/i.test(token)) continue;
+    if (INDIAN_GSTIN_RE.test(token)) continue;
+    if (isPlaceholderTaxId(token)) continue;
+    // Skip ordinary hyphenated words with zero digits ("tax-inclusive", "Lower-priced", "non-stop", "two-metre")
+    if (!/\d/.test(token) && !/^[A-Z]{2,}(?:[-_/][A-Z]{2,})+$/.test(token)) continue;
     if (docRefs.has(low)) continue;
     // Never mistake a leading-zero quantity ("Qty: 0042") or currency amount ("₹2025") for a numeric SKU
     if (/^\d+$/.test(token)) {
@@ -121,28 +425,30 @@ export function extractStructuredLineItems(text: string): StructuredLineToken[] 
   if (skuMatches.length === 0) return [];
 
   const tokens: StructuredLineToken[] = [];
+  let consumedUpTo = 0;
   for (let i = 0; i < skuMatches.length; i += 1) {
     const cur = skuMatches[i];
-    const prevEnd = i === 0 ? 0 : skuMatches[i - 1].end;
+    const prevEnd = Math.max(consumedUpTo, i === 0 ? 0 : skuMatches[i - 1].end);
     const nextStart = i + 1 < skuMatches.length ? skuMatches[i + 1].start : normalized.length;
 
-    // Right window runs from the end of this SKU up to the start of the next SKU (or line/comma boundary)
+    // Right window runs from the end of this SKU up to the start of the next SKU (or line boundary)
     let rightSlice = normalized.slice(cur.end, nextStart);
-    // Stop at newline if the next item is on a different line, keeping current line intact
     const nlIdx = rightSlice.indexOf('\n');
     if (nlIdx !== -1) rightSlice = rightSlice.slice(0, nlIdx);
 
-    // Left window handles "3 x DQMG0019" or "Qty 5: DQMG0019" or bullet table columns
+    // Left window handles "10 AC-2000", "10 × AC-2000", "3 x DQMG0019", "Qty 5: DQMG0019"
+    // bounded strictly after `consumedUpTo` so a previous SKU's right-side quantity can NEVER be stolen.
     let leftSlice = normalized.slice(prevEnd, cur.start);
     const lastSep = Math.max(leftSlice.lastIndexOf('\n'), leftSlice.lastIndexOf(','), leftSlice.lastIndexOf(';'));
     if (lastSep !== -1) leftSlice = leftSlice.slice(lastSep + 1);
 
     let quantity: string | null = null;
     let unit: string | null = null;
+    let rightClaimedEnd = cur.end;
 
-    // 1) Explicit labeled quantity on right: "— Qty: 3", ": qty 6 pcs", "= 1,000 units", "x 5", "| 12 | pcs"
+    // 1) Explicit labeled quantity on right: "— Qty: 3", ": qty 6 pcs", "= 1,000 units", "x 5", "| 12 | pcs", "qty ten"
     const rightPatterns: RegExp[] = [
-      /(?:^|[\s—–\-:|,("'])(?:qty|quantity|qnty|nos?\.?)\s*[:=\-]?\s*(\d+(?:,\d+)*(?:\.\d+)?)\s*([a-zA-Z.]+)?/i,
+      /(?:^|[\s—–\-:|,("'])(?:qty|quantity|qnty|nos?\.?)\s*[:=\-]?\s*(\d+(?:,\d+)*(?:\.\d+)?|[a-z]+)\s*([a-zA-Z.]+)?/i,
       /^\s*(?:[—–\-:=|]\s*|[x×]\s*)(\d+(?:,\d+)*(?:\.\d+)?)\s*([a-zA-Z.]+)?/i,
       /\b(\d+(?:,\d+)*(?:\.\d+)?)\s*(units?|pcs?|pieces?|nos?|items?|sets?|boxes?|packs?|nag|rft|sqft|mtrs?|meters?|metres?|ft|feet|hours?|hrs?|hr|days?|months?|visits?|kits?|pairs?|rolls?|kg|kgs)\b/i,
       /\(\s*(?:qty\s*[:=]?\s*)?(\d+(?:,\d+)*(?:\.\d+)?)\s*([a-zA-Z.]+)?\s*\)/i,
@@ -151,30 +457,51 @@ export function extractStructuredLineItems(text: string): StructuredLineToken[] 
     for (const re of rightPatterns) {
       const m = re.exec(rightSlice);
       if (!m?.[1]) continue;
-      // Avoid mistaking a currency price ("₹2,025" / "INR 950") for a quantity
-      const beforeMatch = rightSlice.slice(Math.max(0, (m.index ?? 0) - 6), m.index ?? 0);
+      // Avoid mistaking a currency price ("₹2,025" / "INR 950") or delivery charge ("₹3,000 delivery") for a quantity
+      const beforeMatch = rightSlice.slice(Math.max(0, (m.index ?? 0) - 10), m.index ?? 0);
       if (/(?:₹|rs\.?|inr|usd|\$|€|£)\s*$/i.test(beforeMatch)) continue;
-      const parsed = parseIndianNumberExpression(m[1]);
+      const afterMatch = rightSlice.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 24);
+      // Never treat a product dimension filter ("2 metre models", "1.2 m wide") as an order quantity
+      if (
+        m[2] &&
+        /^(?:mtrs?|meters?|metres?|ft|feet)$/i.test(m[2]) &&
+        /^\s*(?:models?|variants?|air\s+curtains?|hand\s+dryers?|units?|wide|width|high|height|opening|door)\b/i.test(
+          afterMatch,
+        )
+      ) {
+        continue;
+      }
+      const rawRightVal = m[1].toLowerCase();
+      const parsed = /^\d/.test(rawRightVal) ? parseIndianNumberExpression(rawRightVal) : (NUMBER_WORDS[rawRightVal] ?? null);
       if (parsed && new Decimal(parsed).greaterThanOrEqualTo(0)) {
         quantity = parsed;
         if (m[2] && UNIT_TOKEN_RE.test(m[2])) {
           unit = m[2].toLowerCase();
         }
+        rightClaimedEnd = cur.end + (m.index ?? 0) + m[0].length;
         break;
       }
     }
 
-    // 2) Fallback: quantity directly BEFORE the SKU ("6 x DSCN0012", "5 units DQMG0031")
+    // 2) Fallback: quantity directly BEFORE the SKU ("10 AC-2000", "10 × AC-2000", "6 x DSCN0012", "5 units DQMG0031")
     if (quantity === null) {
       const leftPatterns: RegExp[] = [
-        /(?:qty|quantity)\s*[:=]?\s*(\d+(?:,\d+)*(?:\.\d+)?)\s*([a-zA-Z.]+)?\s*(?:of|x|×|:|-|—)?\s*$/i,
+        /(?:qty|quantity)\s*[:=]?\s*(\d+(?:,\d+)*(?:\.\d+)?|[a-z]+)\s*([a-zA-Z.]+)?\s*(?:of|x|×|:|-|—)?\s*$/i,
         /\b(\d+(?:,\d+)*(?:\.\d+)?)\s*(units?|pcs?|pieces?|nos?|sets?|boxes?|packs?|rft|hours?|hrs?|visits?)?\s*(?:x|×|of)\s*$/i,
         /\b(\d+(?:,\d+)*(?:\.\d+)?)\s*(units?|pcs?|pieces?|nos?|sets?|boxes?|packs?|rft|hours?|hrs?|visits?)\s+$/i,
+        /(?:^|[\s,;(]|need|want|require|for|of|quote|order|supply|chahiye)\s*(\d+(?:,\d+)*(?:\.\d+)?|[a-z]+)\s+$/i,
       ];
-      for (const re of leftPatterns) {
+      for (let li = 0; li < leftPatterns.length; li += 1) {
+        const re = leftPatterns[li];
         const m = re.exec(leftSlice);
         if (!m?.[1]) continue;
-        const parsed = parseIndianNumberExpression(m[1]);
+        const beforeMatch = leftSlice.slice(Math.max(0, (m.index ?? 0) - 16), m.index ?? 0);
+        // Skip currency amounts, address street numbers, or percentages
+        if (/(?:₹|rs\.?|inr|usd|\$|€|£|plot|sector|road|street|block|phase|floor|flat|shop|suite|address|no\.?)\s*$/i.test(beforeMatch)) {
+          continue;
+        }
+        const rawLeftVal = m[1].toLowerCase();
+        const parsed = /^\d/.test(rawLeftVal) ? parseIndianNumberExpression(rawLeftVal) : (NUMBER_WORDS[rawLeftVal] ?? null);
         if (parsed && new Decimal(parsed).greaterThanOrEqualTo(0)) {
           quantity = parsed;
           if (m[2] && UNIT_TOKEN_RE.test(m[2])) {
@@ -184,6 +511,8 @@ export function extractStructuredLineItems(text: string): StructuredLineToken[] 
         }
       }
     }
+
+    consumedUpTo = Math.max(consumedUpTo, rightClaimedEnd);
 
     const segEnd = cur.end + rightSlice.length;
     tokens.push({
@@ -320,18 +649,30 @@ export function isCompareRequest(text: string): boolean {
   );
 }
 
-/** Detects explicit summary-only attachment requests ("summarize this file in 3 lines"). */
+/**
+ * Detects read-only attachment analysis requests (summaries, invoice due dates, agreement/clause
+ * Q&A, complaint replies, document comparisons) independently of whether the file itself is an RFQ.
+ * Never launches an RFQ batch job when the user asked a read-only question!
+ */
 export function isAttachmentSummaryRequest(text: string): boolean {
   const norm = text.trim().toLowerCase();
-  const asksSummary =
-    /\b(?:summarize|summarise|summary|tldr|tl;dr|overview\s+of\s+(?:this|the)\s+(?:file|doc|document|pdf)|what\s+(?:is\s+in|does)\s+(?:this|the)\s+(?:file|doc|document|pdf)|in\s+\d+\s+lines?|read\s+this|explain\s+this|saransh|kya\s+likha\s+hai)\b/i.test(
+  if (!norm) return false;
+  const asksReadOnlySummary =
+    /\b(?:summarize|summarise|summary|tldr|tl;dr|overview\s+of\s+(?:this|the)\s+(?:file|doc|document|pdf|rfq|sheet|attachment)|what\s+(?:is\s+in|does)\s+(?:this|the)\s+(?:file|doc|document|pdf|rfq)|in\s+\d+\s+lines?|read\s+this|explain\s+(?:this|clause|section|terms)|saransh|kya\s+likha\s+hai)\b/i.test(
       norm,
     );
-  const asksRfqOrQuote =
-    /\b(?:rfq|boq|quot(?:e|ation)|qout(?:e|ation)|match\s+(?:with\s+)?(?:catalog|items|skus)|process\s+(?:this\s+)?rfq|line\s+items?\s+price)\b/i.test(
+  const asksDocQuestionOrDraft =
+    /\b(?:due\s+date|invoice\s+(?:date|due|number|amount|total)|agreement|contract\s+clause|clause\s+\d+|termination|liability|indemnity|complaint|draft\s+(?:a\s+)?(?:response|reply)|reply\s+to\s+this|compare\s+(?:these(?:\s+two|\s+\d+)?|both|the\s+two)\s+(?:files?|docs?|documents?|pdfs?|quotes?))\b/i.test(
       norm,
     );
-  return asksSummary && !asksRfqOrQuote;
+  const asksExplicitRfqProcessing =
+    /\b(?:process\s+(?:this\s+|the\s+)?(?:rfq|boq|file|sheet)|match\s+(?:with\s+)?(?:catalog|items|skus)|create\s+(?:a\s+)?quot(?:e|ation)\s+from|price\s+(?:these|all)\s+(?:items|lines)|quote\s+these\s+(?:items|lines)|run\s+rfq)\b/i.test(
+      norm,
+    );
+  // Explicit summary/clause/due-date/complaint-reply ALWAYS stays read-only even if the file is an RFQ!
+  if (asksReadOnlySummary && !asksExplicitRfqProcessing) return true;
+  if (asksDocQuestionOrDraft && !asksExplicitRfqProcessing) return true;
+  return false;
 }
 
 /** Detects ALL ordinal numbers mentioned in text ("second and third options", "1st and 2nd"). */
@@ -557,9 +898,11 @@ function isQuoteWorkflowRequest(text: string): boolean {
   return false;
 }
 
-/** Detects ordinal quantity edit ("change the first to four", "change 1st to 4", "update second to 10"). */
+/** Detects ordinal quantity edit ("change the first to four", "increase first product quantity to 15", "update second to 10"). */
 function extractOrdinalEdit(text: string): { ordinal: number; newQuantity: string; unit: string | null } | null {
-  if (!/\b(change|update|set|make|edit|modify|badal|kar\s+do|kardo)\b/i.test(text)) return null;
+  if (!/\b(change|update|set|make|edit|modify|increase|decrease|raise|reduce|bump|badal|kar\s+do|kardo)\b/i.test(text)) {
+    return null;
+  }
   let ordinal: number | null = null;
   for (const [pattern, idx] of ORDINAL_PATTERNS) {
     if (pattern.test(text)) {
@@ -700,9 +1043,13 @@ export function extractSkuRefs(text: string): string[] {
   for (const m of normalized.matchAll(SKU_TOKEN_RE)) {
     const token = m[0].trim();
     const low = token.toLowerCase();
-    // Skip units like 12-mm, 5-hr, date-like 2026-12-08, or PO/invoice numbers
+    // Skip units like 12-mm, 5-hr, date-like 2026-12-08, PO/invoice/quote numbers, GSTINs, or placeholder tax IDs
     if (/^\d{4}-\d{2}-\d{2}$/.test(token)) continue;
-    if (/^(?:po|inv|ord|qtn|ref)-/i.test(token)) continue;
+    if (/^(?:po|inv|ord|qt|qtn|ref)-/i.test(token)) continue;
+    if (INDIAN_GSTIN_RE.test(token)) continue;
+    if (isPlaceholderTaxId(token)) continue;
+    // Skip ordinary hyphenated words with zero digits ("tax-inclusive", "Lower-priced", "non-stop", "two-metre")
+    if (!/\d/.test(token) && !/^[A-Z]{2,}(?:[-_/][A-Z]{2,})+$/.test(token)) continue;
     if (docRefs.has(low)) continue;
     if (!seen.has(low)) {
       seen.add(low);
@@ -750,19 +1097,46 @@ export function extractPriceRange(text: string): { min: string; max: string; cur
   return { min: lo, max: hi, currency };
 }
 
-/** Extracts explicit quantity ("1,000 units", "50 pcs", "qty 25", "100 pieces"). */
+/**
+ * Extracts explicit quantity ("1,000 units", "50 pcs", "qty 25", "10 AC-2000", "10 × AC-2000",
+ * "for 10 air curtains, 2 metre models") while distinguishing counts from dimensions (2 metre),
+ * street/address numbers (25 Industrial Estate), currency amounts (₹3,000), and percentages (5%).
+ */
 export function extractQuantity(text: string): string | null {
-  const patterns = [
-    /\b(?:qty|quantity|nos|units?|pcs|pieces?)\s*[:=]?\s*(\d[\d,]*)\b/i,
-    /\b(\d[\d,]*)\s*(?:units?|pcs|pieces?|nos|items?|sets?|boxes?|packs?|nag)\b/i,
+  const norm = text.normalize('NFKC');
+  const patterns: RegExp[] = [
+    /\b(?:qty|quantity|nos|units?|pcs|pieces?)\s*[:=]?\s*(\d[\d,]*|[a-z]+)\b/i,
+    /\b(\d[\d,]*|[a-z]+)\s*(?:units?|pcs|pieces?|nos|items?|sets?|boxes?|packs?|nag)\b/i,
+    /\b(\d[\d,]*)\s*(?:x|×)\s*[A-Za-z][A-Za-z0-9\-_/]{1,}/i,
   ];
-  for (const re of patterns) {
-    const m = re.exec(text);
-    if (m?.[1]) {
-      const parsed = parseIndianNumberExpression(m[1]);
-      if (parsed && new Decimal(parsed).greaterThan(0)) return parsed;
-    }
+  for (let pi = 0; pi < patterns.length; pi += 1) {
+    const re = patterns[pi];
+    const m = re.exec(norm);
+    if (!m?.[1]) continue;
+    const before = norm.slice(Math.max(0, (m.index ?? 0) - 8), m.index ?? 0);
+    if (/(?:₹|rs\.?|inr|usd|\$|€|£)\s*$/i.test(before)) continue;
+    const raw = m[1].toLowerCase();
+    const parsed = /^\d/.test(raw) ? parseIndianNumberExpression(raw) : (NUMBER_WORDS[raw] ?? null);
+    if (parsed && new Decimal(parsed).greaterThan(0)) return parsed;
   }
+
+  // Fallback 1: bare count directly before a product SKU ("10 AC-2000", "They need 10 AC-2000")
+  const pairs = extractStructuredLineItems(norm);
+  const firstPairWithQty = pairs.find((p) => p.quantity && new Decimal(p.quantity).greaterThan(0));
+  if (firstPairWithQty?.quantity) return firstPairWithQty.quantity;
+
+  // Fallback 2: bare count before a product/service noun in a quote/need clause ("for 10 air curtains, 2 metre models")
+  const nounCountRe =
+    /\b(?:for|need|want|require|quote|order|supply|chahiye)\s+(\d[\d,]*)\s+(?!%)(?!₹)(?!rs\.?\b)(?!inr\b)(?!usd\b)(?!mm\b|cm\b|m\b|mtrs?\b|meters?\b|metres?\b|ft\b|feet\b|foot\b|inch(?:es)?\b|w\b|kw\b|db\b|kg\b|hrs?\b|hours?\b|mins?\b|minutes?\b|days?\b|months?\b|years?\b|industrial\b|estate\b|road\b|street\b|sector\b|plot\b|phase\b|floor\b|block\b|shipping\b|freight\b|delivery\b)([A-Za-z][A-Za-z0-9\-/]+)/gi;
+  for (const m of norm.matchAll(nounCountRe)) {
+    const before = norm.slice(Math.max(0, (m.index ?? 0) - 18), m.index ?? 0);
+    if (/\b(?:address|billing|shipping|gstin|tax\s*id|phone|mobile)\b/i.test(before)) continue;
+    const afterWord = (m[2] ?? '').toLowerCase();
+    if (/^(?:types?|kinds?|options?|varieties?|categories?)$/.test(afterWord)) continue;
+    const parsed = parseIndianNumberExpression(m[1]);
+    if (parsed && new Decimal(parsed).greaterThan(0)) return parsed;
+  }
+
   return null;
 }
 
@@ -776,7 +1150,7 @@ export function extractMeasurePredicates(text: string): HardPredicate[] {
   for (const m of norm.matchAll(durRe)) {
     const val = m[1];
     const unit = m[2];
-    const isAirborne = /(udne|udan|fly|flying|flight|airborne|drone|uav|hover|endurance)/i.test(norm);
+    const isAirborne = /\b(?:udne|ude|udta|udti|ud\s+sake|udan|fly|flying|flight|airborne|drone|uav|hover|endurance)\b/i.test(norm);
     const isSla = /(sla|response\s+time|tat|within)/i.test(norm);
     const isContinuous = /(non-?stop|continuous|bina\s+ruke|single\s+charge|without\s+stop)/i.test(norm);
     out.push({
@@ -1056,11 +1430,98 @@ export class RequestParserService {
       };
     }
 
+    // 1b-iii) Quote document namespace resolution ("Show QT-1001 again", "Download the quotation",
+    //         "Download the previous approved version", "Compare this with the previous version")
+    //         Resolved strictly in the authorized quotation namespace BEFORE product SKU fallback!
+    const quoteDocRef = attachmentIds.length === 0 && !isEmail ? extractQuoteDocumentRef(trimmed) : null;
+    if (quoteDocRef) {
+      return {
+        task: 'quote_document_action',
+        language,
+        responseFormat,
+        requirements: [
+          {
+            id: 'req-quote-doc-1',
+            originalSpans: [{ start: 0, end: trimmed.length, text: trimmed }],
+            rawText: trimmed,
+            intent: 'quote_document_action',
+            queryMode: 'no_retrieval',
+            requestedFields: ['quote_document', quoteDocRef.action],
+            entityRefs: quoteDocRef.quoteCode
+              ? [{ raw: quoteDocRef.quoteCode, kind: 'document_ref' }]
+              : [],
+            hardPredicates: [],
+            preferences: [],
+            alternatives: [],
+            exclusions: [],
+            dependencies: [],
+            quoteDocumentRef: quoteDocRef,
+          },
+        ],
+        updatedConstraints: memory.activeConstraints,
+      };
+    }
+
+    // 1b-iv) Typed quote edit command on active quotation ("Increase first product quantity to 15",
+    //        "Give 5% discount", "Replace AC-2000 with AC-1500", "50% advance", "Add ₹3,000 delivery charges")
+    const hasQuoteOrSelectionContext = Boolean(
+      memory.activeReviewId ||
+        (memory.explicitSelectedItems?.length ?? 0) > 0 ||
+        (memory.displayedLists?.length ?? 0) > 0,
+    );
+    const quoteEditCommand = attachmentIds.length === 0 && !isEmail ? extractQuoteEditCommand(trimmed) : null;
+    if (
+      quoteEditCommand &&
+      (hasQuoteOrSelectionContext ||
+        quoteEditCommand.kind === 'replace_item' ||
+        quoteEditCommand.kind === 'update_quantity')
+    ) {
+      return {
+        task: 'start_or_resume_quote',
+        language,
+        responseFormat,
+        requirements: [
+          {
+            id: 'req-quote-cmd-1',
+            originalSpans: [{ start: 0, end: trimmed.length, text: trimmed }],
+            rawText: trimmed,
+            intent: 'quote_workflow',
+            queryMode: 'no_retrieval',
+            requestedFields: ['quote_edit', quoteEditCommand.kind],
+            entityRefs: quoteEditCommand.replacementCode
+              ? [{ raw: quoteEditCommand.replacementCode, kind: 'sku_or_code' }]
+              : quoteEditCommand.targetCode
+                ? [{ raw: quoteEditCommand.targetCode, kind: 'sku_or_code' }]
+                : [],
+            hardPredicates: [],
+            preferences: [],
+            alternatives: [],
+            exclusions: [],
+            dependencies: [],
+            quantity: quoteEditCommand.newQuantity ?? null,
+            unit: quoteEditCommand.unit ?? null,
+            ordinalEdit:
+              quoteEditCommand.kind === 'update_quantity' && quoteEditCommand.targetOrdinal
+                ? {
+                    ordinal: quoteEditCommand.targetOrdinal,
+                    newQuantity: quoteEditCommand.newQuantity!,
+                    unit: quoteEditCommand.unit ?? null,
+                  }
+                : null,
+            quoteEditCommand,
+          },
+        ],
+        updatedConstraints: memory.activeConstraints,
+      };
+    }
+
     // 1c) Direct single-SKU or multi-SKU quotation request / pasted line list
     //     Handles BOTH multi-SKU lists ("HD-100 qty 2, HD-200 qty 3") AND
-    //     single-SKU quote requests ("Create quotation for dahd0079 3 qty and 1500 shipping charges")!
+    //     single-SKU quote requests ("Create quotation for dahd0079 3 qty and 1500 shipping charges"
+    //     or "Create a quotation for ABC Industrial Supplies Pvt Ltd, GSTIN XXXXXXXX, ... 10 AC-2000 ... Add ₹3,000 delivery charges.")!
+    const wholeFacts = attachmentIds.length === 0 && !isEmail ? extractWholeMessageCommercialFacts(trimmed) : null;
     const structuredPairs = attachmentIds.length === 0 && !isEmail ? extractStructuredLineItems(trimmed) : [];
-    const shippingCharges = extractShippingCharges(trimmed);
+    const shippingCharges = wholeFacts?.freightMode === 'chargeable' ? (wholeFacts.freightAmount ?? null) : extractShippingCharges(trimmed);
     const quoteIntent = attachmentIds.length === 0 && !isEmail && isQuoteWorkflowRequest(trimmed);
     const hasMultipleSkus = structuredPairs.length >= 2;
     const isExplicitMultiLineList =
@@ -1105,6 +1566,11 @@ export class RequestParserService {
         quantity: pair.quantity ?? (effectivePairs.length === 1 ? extractQuantity(trimmed) : null),
         unit: pair.unit,
         shippingCharges: idx === 0 ? shippingCharges : null,
+        buyerName: idx === 0 ? (wholeFacts?.buyerName ?? null) : null,
+        buyerAddress: idx === 0 ? (wholeFacts?.buyerAddress ?? null) : null,
+        buyerTaxId: idx === 0 ? (wholeFacts?.buyerTaxId ?? null) : null,
+        buyerTaxIdPlaceholder: idx === 0 ? (wholeFacts?.buyerTaxIdPlaceholder ?? null) : null,
+        commercialFacts: idx === 0 ? wholeFacts : null,
         structuredSelection: true,
       }));
       return {
@@ -1112,7 +1578,10 @@ export class RequestParserService {
         language,
         responseFormat,
         requirements: pairRequirements,
-        updatedConstraints: memory.activeConstraints,
+        updatedConstraints: {
+          ...memory.activeConstraints,
+          quantity: pairRequirements[0]?.quantity ?? memory.activeConstraints?.quantity ?? null,
+        },
       };
     }
 
@@ -1307,14 +1776,85 @@ export class RequestParserService {
       };
     }
 
-    if (
-      attachmentIds.length === 0 &&
-      isQuoteWorkflowRequest(trimmed) &&
-      structuredPairs.length === 0 &&
-      !extractPriceCeiling(trimmed) &&
-      !extractPriceRange(trimmed) &&
-      extractMeasurePredicates(trimmed).length === 0
-    ) {
+    if (attachmentIds.length === 0 && quoteIntent && structuredPairs.length === 0 && fallbackSingleSku.length === 0) {
+      const quoteMeasures = extractMeasurePredicates(trimmed);
+      const quotePriceRange = extractPriceRange(trimmed);
+      const quotePriceCeiling = quotePriceRange ? null : extractPriceCeiling(trimmed);
+      const quoteQty = extractQuantity(trimmed);
+      const strippedProductDesc = trimmed
+        .replace(/^(?:please\s+|pls\s+)?(?:can\s+you\s+)?(?:create|make|prepare|generate|draft|start|build|open|resume|continue|proceed)\s+(?:a\s+|an\s+|the\s+|my\s+)?(?:quot(?:e|ation)|qout(?:e|ation)|estimate|proforma)(?:\s+(?:for|of|with))?\s*/i, '')
+        .replace(/\b(?:quot(?:e|ation)|qout(?:e|ation)|estimate|proforma)\s*(?:banao|bana\s+do|banado|please|pls)?\s*$/i, '')
+        .replace(/^\d[\d,]*\s+/, '')
+        .trim();
+      const hasDescriptiveOffering =
+        quoteMeasures.length > 0 ||
+        Boolean(quotePriceCeiling) ||
+        Boolean(quotePriceRange) ||
+        (strippedProductDesc.length >= 3 &&
+          !/^(?:please|pls|now|for\s+me|for\s+these|for\s+them|with\s+(?:these|them|same)|same\s+(?:items|list|selection)|further)$/i.test(
+            strippedProductDesc,
+          ) &&
+          !(wholeFacts?.buyerName && strippedProductDesc.toLowerCase() === wholeFacts.buyerName.toLowerCase()));
+
+      if (hasDescriptiveOffering) {
+        const hardPredicates: HardPredicate[] = [...quoteMeasures];
+        if (quotePriceRange) {
+          hardPredicates.push({
+            kind: 'price_range',
+            field: 'price',
+            operator: 'between',
+            value: quotePriceRange.min,
+            maxValue: quotePriceRange.max,
+            currency: quotePriceRange.currency,
+            explicit: true,
+          });
+        } else if (quotePriceCeiling) {
+          hardPredicates.push({
+            kind: 'price_ceiling',
+            field: 'price',
+            operator: '<=',
+            value: quotePriceCeiling.amount,
+            currency: quotePriceCeiling.currency,
+            explicit: quotePriceCeiling.explicit,
+          });
+        }
+        return {
+          task: 'start_or_resume_quote',
+          language,
+          responseFormat,
+          requirements: [
+            {
+              id: 'req-quote-discover-1',
+              originalSpans: [{ start: 0, end: trimmed.length, text: trimmed }],
+              rawText: trimmed,
+              intent: 'quote_workflow',
+              queryMode: 'discovery',
+              requestedFields: ['price', 'availability', 'specifications'],
+              entityRefs: [],
+              hardPredicates,
+              preferences: [],
+              alternatives: [],
+              exclusions: [],
+              dependencies: [],
+              categoryHint: 'products-services',
+              normalizedQuery: strippedProductDesc || trimmed,
+              quantity: quoteQty,
+              shippingCharges,
+              buyerName: wholeFacts?.buyerName ?? null,
+              buyerAddress: wholeFacts?.buyerAddress ?? null,
+              buyerTaxId: wholeFacts?.buyerTaxId ?? null,
+              buyerTaxIdPlaceholder: wholeFacts?.buyerTaxIdPlaceholder ?? null,
+              commercialFacts: wholeFacts,
+            },
+          ],
+          updatedConstraints: {
+            ...memory.activeConstraints,
+            quantity: quoteQty ?? memory.activeConstraints?.quantity ?? null,
+            predicates: hardPredicates.length ? hardPredicates : memory.activeConstraints?.predicates,
+          },
+        };
+      }
+
       return {
         task: 'start_or_resume_quote',
         language,
@@ -1333,7 +1873,13 @@ export class RequestParserService {
             alternatives: [],
             exclusions: [],
             dependencies: [],
-            quantity: extractQuantity(trimmed),
+            quantity: quoteQty,
+            shippingCharges,
+            buyerName: wholeFacts?.buyerName ?? null,
+            buyerAddress: wholeFacts?.buyerAddress ?? null,
+            buyerTaxId: wholeFacts?.buyerTaxId ?? null,
+            buyerTaxIdPlaceholder: wholeFacts?.buyerTaxIdPlaceholder ?? null,
+            commercialFacts: wholeFacts,
           },
         ],
         updatedConstraints: memory.activeConstraints,

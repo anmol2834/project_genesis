@@ -14,7 +14,11 @@
  */
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Decimal } from 'decimal.js';
-import type { MeasurePredicate } from '../../knowledge/domain/measure-registry.js';
+import {
+  BUILTIN_MEASURES,
+  evaluateMeasureFact,
+  type MeasurePredicate,
+} from '../../knowledge/domain/measure-registry.js';
 import type { BillingBasis, Currency } from '../../knowledge/domain/values.js';
 import {
   type DiscoveryCandidate,
@@ -2151,6 +2155,92 @@ export class ClaimVerifierService {
         if (!ok) return { rejected: true, verified: false, claims: [], resolvedPriceAmount };
       } else {
         // Unknown or ineligible price under an explicit ceiling -> conditional, never verified!
+        verified = false;
+      }
+    }
+
+    // Hard measure predicates (Phase 4): verify continuous duration (rejecting battery-swap /
+    // standby / unsupported up-to maximums) and physical dimensions (e.g. 2 metre opening_width)
+    // so failing top candidates are skipped in favor of the next viable verified candidate!
+    const measurePreds = req.hardPredicates.filter((p) => p.kind === 'measure');
+    for (const pred of measurePreds) {
+      const spec = BUILTIN_MEASURES[pred.field];
+      if (!spec) continue;
+      const matchingFacts = cand.facts.filter((f) => {
+        const keyLow = f.fieldKey.toLowerCase();
+        if (keyLow === pred.field.toLowerCase() || keyLow.endsWith(`.${pred.field.toLowerCase()}`)) return true;
+        return spec.fieldAliases.some((re) => re.test(f.fieldKey));
+      });
+
+      const combinedSnippets = `${cand.title ?? ''} ${cand.contentSnippets.join(' ')} ${matchingFacts.map((f) => f.valueText ?? '').join(' ')}`;
+      if (pred.requiresContinuous) {
+        const isBatterySwapOrStandbyOnly =
+          /\b(?:battery\s+swap|spare\s+batter(?:y|ies)|swappable\s+batter(?:y|ies)|standby\s+(?:only|time|duration)|with\s+\d+\s+batter(?:y|ies))\b/i.test(
+            combinedSnippets,
+          ) && !/\b(?:continuous|non-?stop|single\s+charge)\s+(?:flight|airborne|endurance|operation)\b/i.test(combinedSnippets);
+        if (isBatterySwapOrStandbyOnly) {
+          return { rejected: true, verified: false, claims: [], resolvedPriceAmount };
+        }
+      }
+
+      if (matchingFacts.length === 0) {
+        // No measured evidence for a hard measure constraint -> cannot mark verified!
+        verified = false;
+        continue;
+      }
+
+      const measurePredicate: MeasurePredicate = {
+        measureKey: pred.field,
+        operator: pred.operator === 'in' || pred.operator === 'contains' ? '>=' : pred.operator,
+        value: Number(pred.value),
+        unit: pred.unit ?? spec.canonicalUnit,
+        requiresContinuous: pred.requiresContinuous,
+      };
+      let anyVerified = false;
+      let anyConditional = false;
+      let allRejected = true;
+      for (const mf of matchingFacts) {
+        const evalRes = evaluateMeasureFact(
+          {
+            entityId: cand.entityId ?? '',
+            code: cand.code ?? '',
+            title: cand.title ?? '',
+            fieldKey: mf.fieldKey,
+            header: [],
+            raw: mf.valueText ?? mf.valueNumeric ?? null,
+            valueNumeric: mf.valueNumeric,
+            rangeMin: mf.rangeMin,
+            rangeMax: mf.rangeMax,
+            unit: mf.unit,
+            valueState: mf.valueState,
+            qualifier: null,
+            conditions: {},
+            evidenceId: mf.evidenceId,
+          },
+          measurePredicate,
+          spec,
+        );
+        if (evalRes.verdict === 'verified') {
+          anyVerified = true;
+          allRejected = false;
+        } else if (
+          evalRes.verdict === 'upper_bound_only' ||
+          evalRes.verdict === 'lower_bound_only' ||
+          evalRes.verdict === 'typical_only' ||
+          evalRes.verdict === 'partial_range'
+        ) {
+          anyConditional = true;
+          allRejected = false;
+        } else if (evalRes.verdict === 'unknown' || evalRes.verdict === 'different_measure') {
+          allRejected = false;
+        }
+      }
+      if (allRejected) {
+        return { rejected: true, verified: false, claims: [], resolvedPriceAmount };
+      }
+      if (!anyVerified && anyConditional) {
+        verified = false;
+      } else if (!anyVerified) {
         verified = false;
       }
     }

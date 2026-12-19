@@ -228,6 +228,36 @@ export class ConversationWorkflowService {
 
     const activeLines = review.lines.filter((l) => !l.excluded);
 
+    // 1b) Unaccepted substitutions or specification mismatches must be resolved before quantities/confirmation
+    const blockingIdentityOrSpec = review.unresolvedDecisions.filter(
+      (d) =>
+        d.severity === 'blocking' &&
+        (d.code === 'substitution_unaccepted' || d.code === 'specification_mismatch' || d.code === 'entity_unresolved'),
+    );
+    if (blockingIdentityOrSpec.length > 0) {
+      const affectedLineIds = activeLines
+        .filter((l) => blockingIdentityOrSpec.some((d) => d.ordinal === l.ordinal))
+        .map((l) => l.id);
+      const action = await emitAction('review_quote', review.revision, `${depVersion}:blocking`, {
+        reason: blockingIdentityOrSpec[0].code,
+        lineIds: affectedLineIds,
+        allowedChoices: ['edit_review', 'accept_substitution', 'exclude_line'],
+        canSkip: false,
+        reviewId: review.id,
+        revision: review.revision,
+        blockingDecisions: blockingIdentityOrSpec,
+        totals: review.totals,
+      });
+      return {
+        workflowId,
+        reviewId: review.id,
+        revision: review.revision,
+        state: 'needs_decision',
+        actionState: 'proposed',
+        nextAction: action,
+      };
+    }
+
     // 2) Missing quantities or unit conflicts (highest priority blocking decision)
     const qtyOrUnitMissing = activeLines.filter(
       (l) => !l.quotedQuantity || Number(l.quotedQuantity) <= 0 || Boolean(l.unitConflictReason),
@@ -379,6 +409,9 @@ export class ConversationWorkflowService {
         canUploadLogo: canUpdateLogo,
         sellerLogoSkipped: review.sellerLogoSkipped,
         buyerNameMissing: !review.buyerName,
+        freightUnresolved: review.unresolvedDecisions.some((d) => d.code === 'freight_unresolved'),
+        blockingCount: review.unresolvedDecisions.filter((d) => d.severity === 'blocking').length,
+        unresolvedDecisions: review.unresolvedDecisions,
         totals: review.totals,
     });
 

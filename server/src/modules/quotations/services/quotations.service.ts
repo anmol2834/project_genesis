@@ -7,9 +7,12 @@ import { apiError } from '../../../common/utils/api-error.js';
 import { DatabaseService } from '../../../infrastructure/database/database.service.js';
 import { PdfService } from '../../../infrastructure/pdf/pdf.service.js';
 import { StorageService } from '../../../infrastructure/storage/storage.service.js';
-import { audit, one, q, uuidArray } from '../../knowledge/knowledge.db.js';
+import { audit, jsonb, one, q, uuidArray } from '../../knowledge/knowledge.db.js';
 import { KnowledgeRetrievalService, type Projection } from '../../knowledge/services/knowledge-retrieval.service.js';
-import { computeCommercialTotals } from '../../pricing/dto/pricing.contracts.js';
+import {
+  computeCommercialTotals,
+  type FreightChargeInput,
+} from '../../pricing/dto/pricing.contracts.js';
 import { CommercialPricingService, type WorkspaceTaxSettingsView } from '../../pricing/services/commercial-pricing.service.js';
 import type { ConversationActorScope } from '../../conversations/dto/conversation.contracts.js';
 import { assertConversationThreadAccess } from '../../conversations/thread-access.js';
@@ -18,12 +21,17 @@ import { coerceRfqDocumentIntelligence } from '../../rfq/rfq-document-intelligen
 import {
   computeSnapshotDigest,
   type confirmDraftGenerationSchema,
+  type createLinkedDocumentSchema,
+  type createQuoteNoteSchema,
   type createQuoteReviewSchema,
   type DependencyChangeDiff,
+  type issueDraftSchema,
   type patchQuoteReviewSchema,
   type prepareConfirmationSchema,
   type QuoteLineStatus,
   type QuoteReviewStatus,
+  type quoteTypedCommandSchema,
+  type reviseQuoteSchema,
   type UnresolvedDecisionItem,
 } from '../dto/quotations.contracts.js';
 import {
@@ -56,6 +64,135 @@ function detectTitleBasisUnitConflict(title: string | null, basis: string | null
     return `Title specifies "${titleUnit}" while structured price basis is "${basis.replace(/_/g, ' ')}". Confirm billing unit for this line.`;
   }
   return null;
+}
+
+const UNACCEPTED_RFQ_VERDICTS = new Set([
+  'unknown_code_suggested_alternative',
+  'ambiguous',
+  'ambiguous_candidates',
+  'conditional',
+  'unsupported',
+  'awaiting_clarification',
+  'missing',
+  'no_verified_match',
+  'retrieval_failed',
+  'pending',
+  'excluded_by_user',
+]);
+
+const UNACCEPTED_RFQ_ROUTES = new Set([
+  'description_fallback_for_unknown_code',
+  'fuzzy_bulk',
+  'semantic_only',
+  'lexical_semantic',
+  'discovery_none',
+  'discovery_error',
+  'exact_none',
+]);
+
+function normalizeCodeToken(code: string | null | undefined): string {
+  return (code ?? '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+/**
+ * Authoritative RFQ-to-quote acceptance gate (Phase 1).
+ * A fuzzy match, semantic candidate, unknown-code alternative, pending/failed line,
+ * or clarification_needed line can NEVER be silently promoted into an accepted quote line.
+ */
+function isRfqLineResultAutoAccepted(r: {
+  extracted_code: string | null;
+  candidate_entity_id: string | null;
+  candidate_code: string | null;
+  result_status?: string | null;
+  route_used?: string | null;
+  verdict?: string | null;
+  commercial_summary?: Record<string, unknown> | null;
+}): boolean {
+  if (!r.candidate_entity_id) return false;
+  // Explicit human override in RFQ ledger that resolved identity + price + stock
+  if (r.route_used === 'human_override' && r.result_status === 'verified' && r.verdict === 'human_selected_verified') {
+    return true;
+  }
+  if (r.result_status && r.result_status !== 'verified') return false;
+  if (r.verdict && UNACCEPTED_RFQ_VERDICTS.has(r.verdict)) return false;
+  if (r.route_used && UNACCEPTED_RFQ_ROUTES.has(r.route_used)) return false;
+  if (r.commercial_summary?.suggestedAlternative === true) return false;
+  // If buyer specified an explicit code, the matched catalog code must match it unless explicitly accepted
+  if (r.extracted_code && r.candidate_code) {
+    if (normalizeCodeToken(r.extracted_code) !== normalizeCodeToken(r.candidate_code)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+interface RequiredSpecConstraint {
+  fieldKey: string;
+  label?: string;
+  operator: '>=' | '<=' | '=' | 'contains';
+  valueNumeric?: number;
+  valueText?: string;
+  unit?: string | null;
+}
+
+interface ProposedCandidateRef {
+  entityId: string;
+  code: string;
+  title: string;
+  score?: number;
+  route?: string;
+  reason?: string;
+}
+
+function evaluateRequiredSpecsAgainstFacts(
+  specs: RequiredSpecConstraint[],
+  facts: Array<{ fieldKey: string; valueText: string | null; valueNumeric: string | null; unit: string | null; valueState: string }>,
+): string[] {
+  const failures: string[] = [];
+  for (const spec of specs) {
+    const keyNorm = spec.fieldKey.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const matching = facts.filter((f) => {
+      if (f.valueState !== 'value' && f.valueState !== 'zero') return false;
+      const fk = f.fieldKey.toLowerCase().replace(/[^a-z0-9]/g, '');
+      return fk === keyNorm || fk.includes(keyNorm) || keyNorm.includes(fk);
+    });
+    const label = spec.label || spec.fieldKey;
+    if (matching.length === 0) {
+      failures.push(`Required specification "${label}" is not verified on the selected offering.`);
+      continue;
+    }
+    const satisfied = matching.some((f) => {
+      if (spec.valueNumeric !== undefined) {
+        const rawNum = f.valueNumeric ?? (f.valueText ? f.valueText.match(/[\d.]+/)?.[0] ?? null : null);
+        if (rawNum === null) return false;
+        const actual = Number(rawNum);
+        if (!Number.isFinite(actual)) return false;
+        if (spec.operator === '>=') return actual >= spec.valueNumeric;
+        if (spec.operator === '<=') return actual <= spec.valueNumeric;
+        return Math.abs(actual - spec.valueNumeric) < 1e-6;
+      }
+      if (spec.valueText) {
+        const hay = `${f.valueText ?? ''} ${f.valueNumeric ?? ''} ${f.unit ?? ''}`.toLowerCase();
+        const needle = spec.valueText.toLowerCase();
+        return spec.operator === '=' ? hay.trim() === needle.trim() : hay.includes(needle);
+      }
+      return true;
+    });
+    if (!satisfied) {
+      const actualDesc = matching
+        .map((f) => `${f.valueText ?? f.valueNumeric ?? ''}${f.unit ? ` ${f.unit}` : ''}`.trim())
+        .filter(Boolean)
+        .join(', ');
+      const expectedDesc =
+        spec.valueNumeric !== undefined
+          ? `${spec.operator} ${spec.valueNumeric}${spec.unit ? ` ${spec.unit}` : ''}`
+          : `${spec.valueText ?? ''}`;
+      failures.push(
+        `Specification mismatch for "${label}": required ${expectedDesc}, selected offering has "${actualDesc || 'unverified'}".`,
+      );
+    }
+  }
+  return failures;
 }
 
 interface ComputedLineRecord {
@@ -194,9 +331,19 @@ export class QuotationsService {
       excluded: boolean;
       excludedAcknowledged: boolean;
       overrideReason: string | null;
+      requestedCode?: string | null;
+      proposedCandidates?: ProposedCandidateRef[];
+      requiredSpecs?: RequiredSpecConstraint[];
+      acknowledgeSpecVariance?: boolean;
+      metadata?: Record<string, unknown>;
     }>,
     taxSettings: WorkspaceTaxSettingsView,
-    extraDeps?: { templateId?: string; templateVersion?: string; logoAssetHash?: string | null },
+    extraDeps?: {
+      templateId?: string;
+      templateVersion?: string;
+      logoAssetHash?: string | null;
+      freightCharge?: FreightChargeInput | null;
+    },
   ) {
     const computed: ComputedLineRecord[] = [];
     const unresolved: UnresolvedDecisionItem[] = [];
@@ -252,6 +399,49 @@ export class QuotationsService {
       });
       for (const s of snaps) {
         stockByPoolKey.set(`${s.entityId}|${s.location}`, s);
+      }
+    }
+
+    // Batch-fetch live prices for all active lines with accepted entityIds (eliminates N+1 per-line DB calls!)
+    const priceItems = rawLines
+      .filter((r) => !r.excluded && Boolean(r.entityId))
+      .map((r) => ({
+        key: r.id ?? `ordinal:${r.ordinal}`,
+        entityId: r.entityId!,
+        quantity: r.quotedQuantity ?? r.requestedQuantity ?? null,
+        buyerScope,
+      }));
+    const priceByLineKey = new Map<
+      string,
+      Awaited<ReturnType<CommercialPricingService['resolveEntityPrice']>>
+    >();
+    if (priceItems.length > 0) {
+      if (typeof this.pricing.resolveEntityPricesBulk === 'function') {
+        const bulkMap = await this.pricing.resolveEntityPricesBulk(ws, {
+          projection: effectiveAudience,
+          items: priceItems,
+        });
+        if (bulkMap instanceof Map) {
+          for (const [k, v] of bulkMap.entries()) priceByLineKey.set(k, v);
+        } else if (Array.isArray(bulkMap)) {
+          // Compatibility with array-returning test doubles
+          for (const item of priceItems) {
+            const match = (bulkMap as Array<{ entityId?: string }>).find((x) => x.entityId === item.entityId);
+            if (match) priceByLineKey.set(item.key, match as never);
+          }
+        }
+      }
+      // Fallback for any line not returned by a mock double
+      for (const item of priceItems) {
+        if (!priceByLineKey.has(item.key)) {
+          const single = await this.pricing.resolveEntityPrice(ws, {
+            entityId: item.entityId,
+            projection: effectiveAudience,
+            quantity: item.quantity,
+            buyerScope: item.buyerScope,
+          });
+          priceByLineKey.set(item.key, single);
+        }
       }
     }
 
@@ -311,14 +501,52 @@ export class QuotationsService {
       }
 
       if (!raw.entityId) {
+        const existingMeta = raw.metadata ?? {};
+        const proposedCandidates =
+          raw.proposedCandidates ??
+          (Array.isArray(existingMeta.proposedCandidates)
+            ? (existingMeta.proposedCandidates as ProposedCandidateRef[])
+            : []);
+        const requestedCode =
+          raw.requestedCode ??
+          (typeof existingMeta.requestedCode === 'string' ? existingMeta.requestedCode : raw.itemCode ?? null);
+        const rfqResultStatus =
+          typeof existingMeta.rfqResultStatus === 'string' ? existingMeta.rfqResultStatus : null;
+        const substitutionPending = proposedCandidates.length > 0;
+        const topProposed = proposedCandidates[0] ?? null;
+
+        let gapCode = 'offering_unmatched';
+        let gapMessage = `Line #${raw.ordinal} ("${raw.requirementText.slice(0, 60)}") has no matched offering. Select an offering or exclude it.`;
+        let gapReason = 'No verified catalog offering selected for this line.';
+        let lineStatus: QuoteLineStatus = 'unresolved';
+
+        if (rfqResultStatus === 'pending') {
+          gapCode = 'rfq_line_pending';
+          gapReason = 'RFQ line is still being processed by the worker.';
+          gapMessage = `Line #${raw.ordinal} ("${raw.requirementText.slice(0, 60)}") is still pending verification.`;
+          lineStatus = 'needs_decision';
+        } else if (rfqResultStatus === 'failed') {
+          gapCode = 'rfq_line_failed';
+          gapReason = 'RFQ line lookup failed and requires retry or manual resolution.';
+          gapMessage = `Line #${raw.ordinal} ("${raw.requirementText.slice(0, 60)}") failed retrieval; retry or resolve manually.`;
+          lineStatus = 'needs_decision';
+        } else if (substitutionPending && topProposed) {
+          gapCode = 'substitution_unaccepted';
+          gapReason = requestedCode
+            ? `Requested "${requestedCode}" was not found; proposed alternative ${topProposed.code} (${topProposed.title}) requires explicit acceptance.`
+            : `Proposed candidate ${topProposed.code} (${topProposed.title}) requires explicit confirmation.`;
+          gapMessage = `Line #${raw.ordinal}: ${gapReason}`;
+          lineStatus = 'needs_decision';
+        }
+
         computed.push({
           id: raw.id,
           ordinal: raw.ordinal,
           requirementText: raw.requirementText,
           rfqLineId: raw.rfqLineId,
           entityId: null,
-          itemCode: raw.itemCode,
-          itemTitle: raw.itemTitle,
+          itemCode: requestedCode,
+          itemTitle: null,
           itemKind: raw.itemKind,
           requestedQuantity: raw.requestedQuantity,
           quotedQuantity: qtyStr,
@@ -343,26 +571,35 @@ export class QuotationsService {
           excluded: false,
           excludedAcknowledged: false,
           overrideReason: raw.overrideReason,
-          gapReason: 'No verified catalog offering selected for this line.',
-          status: 'unresolved',
-          metadataJson: {},
+          gapReason,
+          status: lineStatus,
+          metadataJson: {
+            ...existingMeta,
+            requestedCode,
+            proposedCandidates,
+            substitutionPending,
+            ...(raw.requiredSpecs?.length ? { requiredSpecs: raw.requiredSpecs } : {}),
+          },
         });
         unresolved.push({
           lineId: raw.id ?? `ordinal:${raw.ordinal}`,
           ordinal: raw.ordinal,
-          code: 'offering_unmatched',
+          code: gapCode,
           severity: 'blocking',
-          message: `Line #${raw.ordinal} ("${raw.requirementText.slice(0, 60)}") has no matched offering. Select an offering or exclude it.`,
+          message: gapMessage,
         });
         continue;
       }
 
-      const priceRes = await this.pricing.resolveEntityPrice(ws, {
-        entityId: raw.entityId,
-        projection: effectiveAudience,
-        quantity: qtyStr,
-        buyerScope,
-      });
+      const lineKey = raw.id ?? `ordinal:${raw.ordinal}`;
+      const priceRes =
+        priceByLineKey.get(lineKey) ??
+        (await this.pricing.resolveEntityPrice(ws, {
+          entityId: raw.entityId,
+          projection: effectiveAudience,
+          quantity: qtyStr,
+          buyerScope,
+        }));
       const stockSnap = stockByPoolKey.get(`${raw.entityId}|${lineLoc}`) ?? null;
 
       if (!priceRes.entity) {
@@ -497,6 +734,28 @@ export class QuotationsService {
         });
       }
 
+      // Recheck hard technical specifications even AFTER explicit replacement acceptance (Phase 1.3)!
+      const requiredSpecs =
+        raw.requiredSpecs ??
+        (Array.isArray(raw.metadata?.requiredSpecs) ? (raw.metadata.requiredSpecs as RequiredSpecConstraint[]) : []);
+      const ackSpecVariance = Boolean(raw.acknowledgeSpecVariance ?? raw.metadata?.acknowledgeSpecVariance);
+      let specMismatchReasons: string[] = [];
+      if (requiredSpecs.length > 0 && !ackSpecVariance && typeof this.retrieval?.getEntitySnapshot === 'function') {
+        const snap = await this.retrieval.getEntitySnapshot(ws, entity.entityId, effectiveAudience);
+        specMismatchReasons = evaluateRequiredSpecsAgainstFacts(requiredSpecs, snap?.facts ?? []);
+        if (specMismatchReasons.length > 0) {
+          status = 'needs_decision';
+          gapReason = gapReason ?? specMismatchReasons[0];
+          unresolved.push({
+            lineId: raw.id ?? `ordinal:${raw.ordinal}`,
+            ordinal: raw.ordinal,
+            code: 'specification_mismatch',
+            severity: 'blocking',
+            message: `Line #${raw.ordinal} (${entity.code}): ${specMismatchReasons.join(' ')}`,
+          });
+        }
+      }
+
       // Evaluate stock status against POOLED demand & freshness policy (Section 2, 4, 10):
       // A stale snapshot MUST NEVER yield `verified_sufficient`!
       const pooledDemand = pooledDemandByEntityLoc.get(`${entity.entityId}|${lineLoc}`) ?? qtyDec;
@@ -555,6 +814,9 @@ export class QuotationsService {
         } else {
           stockStatus = 'verified_sufficient';
         }
+      } else if (entity.kind === 'service_offering') {
+        // Service offerings never prompt for physical warehouse inventory (Phase 5)
+        stockStatus = 'service_not_applicable';
       } else {
         stockStatus = 'unverified';
         if (entity.kind === 'product_variant' && status === 'verified') {
@@ -630,11 +892,15 @@ export class QuotationsService {
         gapReason,
         status,
         metadataJson: {
+          ...(raw.metadata ?? {}),
           stockSourceKind: stockSnap ? stockSnap.sourceKind : null,
           stockVerifiedAt,
           stockIsStale,
           stockBasis,
           pooledDemand: pooledDemand ? pooledDemand.toString() : null,
+          ...(requiredSpecs.length > 0 ? { requiredSpecs } : {}),
+          ...(ackSpecVariance ? { acknowledgeSpecVariance: true } : {}),
+          ...(specMismatchReasons.length > 0 ? { specMismatchReasons } : {}),
         },
       });
     }
@@ -646,6 +912,17 @@ export class QuotationsService {
         code: 'mixed_currencies',
         severity: 'blocking',
         message: `Lines contain multiple currencies (${[...currenciesSeen].join(', ')}). Quote each currency separately or exclude mismatched lines.`,
+      });
+    }
+
+    const freightCharge = extraDeps?.freightCharge ?? null;
+    if (freightCharge?.mode === 'unresolved') {
+      unresolved.push({
+        lineId: 'review',
+        ordinal: 0,
+        code: 'freight_unresolved',
+        severity: 'blocking',
+        message: 'Delivery/freight charge inclusion or amount is unresolved; confirm before finalizing totals.',
       });
     }
 
@@ -664,7 +941,9 @@ export class QuotationsService {
         defaultRate: taxSettings.defaultRate,
         taxLabel: taxSettings.taxLabel,
         taxInclusive: taxSettings.taxInclusive,
+        taxMode: taxSettings.taxMode,
       },
+      freightCharge,
     );
 
     const hasBlocking = unresolved.some((u) => u.severity === 'blocking');
@@ -732,6 +1011,11 @@ export class QuotationsService {
       excluded: boolean;
       excludedAcknowledged: boolean;
       overrideReason: string | null;
+      requestedCode?: string | null;
+      proposedCandidates?: ProposedCandidateRef[];
+      requiredSpecs?: RequiredSpecConstraint[];
+      acknowledgeSpecVariance?: boolean;
+      metadata?: Record<string, unknown>;
     }> = [];
 
     if (input.rfqJobId) {
@@ -744,6 +1028,17 @@ export class QuotationsService {
           extracted_description: string;
           quantity: string | null;
           unit: string | null;
+          shared_heading: string | null;
+          conditions: Record<string, unknown> | null;
+          source_coordinates: Record<string, unknown> | null;
+          result_revision: number | null;
+          result_status: string | null;
+          route_used: string | null;
+          verdict: string | null;
+          missing_data: string[] | null;
+          next_action: string | null;
+          evidence_refs: unknown[] | null;
+          candidates: Array<{ entityId?: string; code?: string; title?: string; score?: number }> | null;
           candidate_entity_id: string | null;
           candidate_code: string | null;
           candidate_title: string | null;
@@ -758,7 +1053,10 @@ export class QuotationsService {
                 ORDER BY rfq_line_id, revision DESC
               )
               SELECT l.id AS line_id, l.line_ordinal, l.raw_text, l.extracted_code, l.extracted_description,
-                     l.quantity, l.unit, r.candidate_entity_id, r.candidate_code, r.candidate_title,
+                     l.quantity, l.unit, l.shared_heading, l.conditions, l.source_coordinates,
+                     r.revision AS result_revision, r.status AS result_status, r.route_used, r.verdict,
+                     r.missing_data, r.next_action, r.evidence_refs, r.candidates,
+                     r.candidate_entity_id, r.candidate_code, r.candidate_title,
                      e.entity_kind, r.commercial_summary
               FROM rfq_lines l
               LEFT JOIN latest r ON r.rfq_line_id = l.id
@@ -769,13 +1067,67 @@ export class QuotationsService {
       );
       for (const r of rfqLines) {
         const excluded = Boolean(r.commercial_summary?.excluded);
+        const autoAccepted = !excluded && isRfqLineResultAutoAccepted(r);
+        // Build deduplicated proposed candidates list for any unaccepted suggestion
+        const proposedMap = new Map<string, ProposedCandidateRef>();
+        if (r.candidate_entity_id && r.candidate_code && r.candidate_title) {
+          proposedMap.set(r.candidate_entity_id, {
+            entityId: r.candidate_entity_id,
+            code: r.candidate_code,
+            title: r.candidate_title,
+            route: r.route_used ?? undefined,
+            reason: r.next_action ?? undefined,
+          });
+        }
+        for (const c of r.candidates ?? []) {
+          if (c.entityId && c.code && c.title && !proposedMap.has(c.entityId)) {
+            proposedMap.set(c.entityId, {
+              entityId: c.entityId,
+              code: c.code,
+              title: c.title,
+              score: c.score,
+              route: r.route_used ?? undefined,
+            });
+          }
+        }
+        const proposedCandidates = autoAccepted ? [] : [...proposedMap.values()];
+        const provenanceMeta: Record<string, unknown> = {
+          requestedCode: r.extracted_code,
+          requestedDescription: r.extracted_description || r.raw_text,
+          sourceLineId: r.line_id,
+          sourceLineRevision: r.result_revision ?? 1,
+          sourceCoordinates: r.source_coordinates ?? null,
+          sharedHeading: r.shared_heading ?? null,
+          conditions: r.conditions ?? {},
+          rfqResultStatus: r.result_status ?? 'pending',
+          rfqVerdict: r.verdict ?? 'pending',
+          rfqRouteUsed: r.route_used ?? null,
+          rfqMissingData: r.missing_data ?? [],
+          rfqNextAction: r.next_action ?? null,
+          rfqEvidenceRefs: r.evidence_refs ?? [],
+          proposedCandidates,
+          substitutionPending: !autoAccepted && proposedCandidates.length > 0,
+          acceptedSubstitution:
+            autoAccepted && r.route_used === 'human_override' && r.commercial_summary?.acceptedBy
+              ? {
+                  proposedEntityId: r.candidate_entity_id,
+                  requestedCode: r.extracted_code,
+                  sourceLineId: r.line_id,
+                  sourceLineRevision: r.result_revision ?? 1,
+                  acceptedBy: r.commercial_summary.acceptedBy,
+                  acceptedAt: r.commercial_summary.acceptedAt ?? null,
+                }
+              : null,
+        };
+
         seedLines.push({
           ordinal: r.line_ordinal,
           requirementText: r.extracted_description || r.raw_text,
           rfqLineId: r.line_id,
-          entityId: r.candidate_entity_id,
-          itemCode: r.candidate_code ?? r.extracted_code,
-          itemTitle: r.candidate_title,
+          entityId: autoAccepted ? r.candidate_entity_id : null,
+          requestedCode: r.extracted_code,
+          itemCode: autoAccepted ? (r.candidate_code ?? r.extracted_code) : r.extracted_code,
+          itemTitle: autoAccepted ? r.candidate_title : null,
           itemKind: r.entity_kind ?? 'product_variant',
           requestedQuantity: r.quantity,
           quotedQuantity: r.quantity,
@@ -788,6 +1140,8 @@ export class QuotationsService {
           excluded,
           excludedAcknowledged: excluded,
           overrideReason: excluded ? 'Excluded during RFQ review' : null,
+          proposedCandidates,
+          metadata: provenanceMeta,
         });
       }
     }
@@ -795,11 +1149,25 @@ export class QuotationsService {
     if (input.lines?.length) {
       const startOrd = seedLines.length;
       input.lines.forEach((l, idx) => {
+        const hasPendingSub = !l.entityId && Boolean(l.proposedCandidates?.length);
+        const acceptedSub =
+          l.entityId && l.acceptSubstitution && l.acceptSubstitution.proposedEntityId === l.entityId
+            ? {
+                proposedEntityId: l.entityId,
+                requestedCode: l.requestedCode ?? l.itemCode ?? null,
+                sourceLineId: l.rfqLineId ?? null,
+                sourceLineRevision: l.acceptSubstitution.sourceLineRevision ?? 1,
+                acceptedBy: userId,
+                acceptedAt: new Date().toISOString(),
+                reason: l.acceptSubstitution.reason ?? null,
+              }
+            : null;
         seedLines.push({
           ordinal: startOrd + idx + 1,
           requirementText: l.requirementText,
           rfqLineId: l.rfqLineId ?? null,
           entityId: l.entityId ?? null,
+          requestedCode: l.requestedCode ?? l.itemCode ?? null,
           itemCode: l.itemCode ?? null,
           itemTitle: l.itemTitle ?? null,
           itemKind: l.itemKind ?? 'product_variant',
@@ -814,6 +1182,17 @@ export class QuotationsService {
           excluded: l.excluded ?? false,
           excludedAcknowledged: l.excludedAcknowledged ?? false,
           overrideReason: l.overrideReason ?? null,
+          proposedCandidates: l.proposedCandidates ?? [],
+          requiredSpecs: l.requiredSpecs,
+          acknowledgeSpecVariance: l.acknowledgeSpecVariance,
+          metadata: {
+            requestedCode: l.requestedCode ?? l.itemCode ?? null,
+            proposedCandidates: l.proposedCandidates ?? [],
+            substitutionPending: hasPendingSub,
+            acceptedSubstitution: acceptedSub,
+            ...(l.requiredSpecs?.length ? { requiredSpecs: l.requiredSpecs } : {}),
+            ...(l.acknowledgeSpecVariance ? { acknowledgeSpecVariance: true } : {}),
+          },
         });
       });
     }
@@ -821,6 +1200,11 @@ export class QuotationsService {
     const activeLogo = await this.brandAssets.resolveSellerLogo(ws);
     const activeLogoId = activeLogo.status === 'present' ? activeLogo.metadata.id : null;
     const activeLogoHash = activeLogo.status === 'present' ? activeLogo.metadata.sha256 : null;
+    const initialFreight: FreightChargeInput | null = input.freightCharge ?? null;
+    const initialTerms = {
+      ...(input.terms ?? {}),
+      ...(initialFreight ? { freightCharge: initialFreight } : {}),
+    };
 
     const evaluatedInitial = await this.evaluateLines(
       ws,
@@ -829,6 +1213,7 @@ export class QuotationsService {
       input.currency ?? null,
       seedLines,
       taxSettings,
+      { freightCharge: initialFreight },
     );
 
     // Deterministic intelligent template selection (Section 8)
@@ -894,7 +1279,7 @@ export class QuotationsService {
               ) VALUES (
                 ${ws}, ${input.threadId ?? null}, ${input.rfqJobId ?? null}, ${input.buyerName ?? null},
                 ${input.buyerScope ?? null}, ${effectiveAudience}, ${evaluated.currency}, ${evaluated.reviewStatus},
-                1, ${JSON.stringify(taxSettings)}::jsonb, ${JSON.stringify(input.terms ?? {})}::jsonb,
+                1, ${JSON.stringify(taxSettings)}::jsonb, ${JSON.stringify(initialTerms)}::jsonb,
                 ${JSON.stringify(evaluated.unresolved)}::jsonb, ${JSON.stringify(evaluated.totals)}::jsonb,
                 ${JSON.stringify(evaluated.dependencyVersions)}::jsonb,
                 ${templatePick.selectedId}, ${templatePick.version}, ${templatePick.reason}, ${templatePick.mode},
@@ -1263,14 +1648,93 @@ export class QuotationsService {
       excluded: boolean;
       excludedAcknowledged: boolean;
       overrideReason: string | null;
+      requestedCode?: string | null;
+      proposedCandidates?: ProposedCandidateRef[];
+      requiredSpecs?: RequiredSpecConstraint[];
+      acknowledgeSpecVariance?: boolean;
+      metadata?: Record<string, unknown>;
     }> = existing.lines.map((l) => {
       const patch = updateByLineId.get(l.id);
+      const prevMeta = (l.metadata ?? {}) as Record<string, unknown>;
+      const prevProposed = Array.isArray(prevMeta.proposedCandidates)
+        ? (prevMeta.proposedCandidates as ProposedCandidateRef[])
+        : [];
+      const prevSubPending = Boolean(prevMeta.substitutionPending);
+
+      // Phase 1.3: Explicit substitution acceptance bound to THIS line & proposedEntityId!
+      // Changing entityId on a line invalidates any previous acceptance unless a fresh explicit
+      // acceptSubstitution matching the new entityId is supplied.
+      let nextEntityId = l.entityId;
+      let nextMeta: Record<string, unknown> = { ...prevMeta };
+
+      if (patch?.acceptSubstitution) {
+        const acceptedId = patch.acceptSubstitution.proposedEntityId;
+        if (patch.entityId && patch.entityId !== acceptedId) {
+          throw apiError(
+            HttpStatus.BAD_REQUEST,
+            'substitution_acceptance_mismatch',
+            'Accepted substitution entity ID must match the selected entityId.',
+          );
+        }
+        nextEntityId = acceptedId;
+        nextMeta = {
+          ...nextMeta,
+          substitutionPending: false,
+          acceptedSubstitution: {
+            proposedEntityId: acceptedId,
+            requestedCode: prevMeta.requestedCode ?? l.itemCode ?? null,
+            sourceLineId: l.rfqLineId ?? prevMeta.sourceLineId ?? null,
+            sourceLineRevision: patch.acceptSubstitution.sourceLineRevision ?? prevMeta.sourceLineRevision ?? 1,
+            acceptedBy: userId,
+            acceptedAt: new Date().toISOString(),
+            reason: patch.acceptSubstitution.reason ?? null,
+          },
+          decisionHistory: [
+            ...(Array.isArray(prevMeta.decisionHistory) ? prevMeta.decisionHistory : []),
+            {
+              action: 'accept_substitution',
+              proposedEntityId: acceptedId,
+              actorId: userId,
+              at: new Date().toISOString(),
+              reason: patch.acceptSubstitution.reason ?? null,
+            },
+          ],
+        };
+      } else if (patch && patch.entityId !== undefined) {
+        const isProposedSubstitution =
+          prevSubPending &&
+          patch.entityId !== null &&
+          prevProposed.some((c) => c.entityId === patch.entityId);
+        if (isProposedSubstitution) {
+          throw apiError(
+            HttpStatus.UNPROCESSABLE_ENTITY,
+            'explicit_substitution_acceptance_required',
+            'Replacing an unresolved requested item with a proposed alternative requires explicit substitution acceptance.',
+          );
+        }
+        if (patch.entityId !== l.entityId) {
+          // Entity changed -> invalidate any previous substitution acceptance & spec variance acknowledgment!
+          nextEntityId = patch.entityId;
+          nextMeta = {
+            ...nextMeta,
+            acceptedSubstitution: null,
+            acknowledgeSpecVariance: false,
+            ...(patch.entityId ? { substitutionPending: false } : {}),
+          };
+        }
+      }
+
+      if (patch?.acknowledgeSpecVariance !== undefined) {
+        nextMeta = { ...nextMeta, acknowledgeSpecVariance: patch.acknowledgeSpecVariance };
+      }
+
       return {
         id: l.id,
         ordinal: l.ordinal,
         requirementText: l.requirementText,
         rfqLineId: l.rfqLineId,
-        entityId: patch && patch.entityId !== undefined ? patch.entityId : l.entityId,
+        entityId: nextEntityId,
+        requestedCode: typeof nextMeta.requestedCode === 'string' ? nextMeta.requestedCode : l.itemCode,
         itemCode: l.itemCode,
         itemTitle: l.itemTitle,
         itemKind: l.itemKind,
@@ -1286,6 +1750,12 @@ export class QuotationsService {
         excludedAcknowledged:
           patch && patch.excludedAcknowledged !== undefined ? patch.excludedAcknowledged : l.excludedAcknowledged,
         overrideReason: patch && patch.overrideReason !== undefined ? patch.overrideReason : l.overrideReason,
+        proposedCandidates: prevProposed,
+        requiredSpecs: Array.isArray(nextMeta.requiredSpecs)
+          ? (nextMeta.requiredSpecs as RequiredSpecConstraint[])
+          : undefined,
+        acknowledgeSpecVariance: Boolean(nextMeta.acknowledgeSpecVariance),
+        metadata: nextMeta,
       };
     });
 
@@ -1336,6 +1806,9 @@ export class QuotationsService {
     const effectiveLogoId = resolvedLogo.status === 'present' ? resolvedLogo.metadata.id : nextLogoAssetId;
     const effectiveLogoHash = resolvedLogo.status === 'present' ? resolvedLogo.metadata.sha256 : null;
 
+    const existingFreight = (existing.terms as { freightCharge?: FreightChargeInput } | null)?.freightCharge ?? null;
+    const nextFreight: FreightChargeInput | null = input.freightCharge !== undefined ? input.freightCharge : existingFreight;
+
     const evaluated = await this.evaluateLines(
       ws,
       existing.effectiveAudience,
@@ -1347,10 +1820,14 @@ export class QuotationsService {
         templateId: nextTemplateId,
         templateVersion: nextTplDef.version,
         logoAssetHash: effectiveLogoHash,
+        freightCharge: nextFreight,
       },
     );
 
-    const nextTerms = input.terms ? { ...existing.terms, ...input.terms } : existing.terms;
+    const nextTerms = {
+      ...(input.terms ? { ...existing.terms, ...input.terms } : existing.terms),
+      ...(nextFreight ? { freightCharge: nextFreight } : {}),
+    };
     const nextBuyerName = input.buyerName !== undefined ? input.buyerName : existing.buyerName;
     const nextBuyerDetails = input.buyerDetails
       ? { ...(existing.buyerDetails as Record<string, unknown>), ...input.buyerDetails }
@@ -2296,6 +2773,8 @@ export class QuotationsService {
           pdf_status: string;
           pdf_page_count: number | null;
           pdf_size_bytes: number | null;
+          lifecycle_state: string | null;
+          issued_at: string | null;
           created_by: string | null;
           created_by_name: string | null;
           created_by_role: string | null;
@@ -2307,7 +2786,7 @@ export class QuotationsService {
                      d.version_number, d.draft_code, d.effective_audience, d.buyer_name,
                      qr.buyer_details_json, d.currency, d.approval_status, d.snapshot_digest,
                      d.snapshot_payload, d.totals_json, d.template_id, d.pdf_status,
-                     d.pdf_page_count, d.pdf_size_bytes, d.created_by,
+                     d.pdf_page_count, d.pdf_size_bytes, d.lifecycle_state, d.issued_at, d.created_by,
                      COALESCE(NULLIF(trim(u.display_name), ''), split_part(u.email, '@', 1), 'Team member') AS created_by_name,
                      COALESCE(m.role, 'member') AS created_by_role,
                      ${actor ? sql`(d.created_by = ${actor.userId})` : sql`true`} AS is_own_draft,
@@ -2556,6 +3035,8 @@ export class QuotationsService {
             linkedRfqFileNames: rfqFiles,
             versionNumber: d.version_number,
             draftCode: d.draft_code,
+            lifecycleState: d.lifecycle_state ?? (d.approval_status === 'pending_approval' ? 'pending_approval' : 'draft'),
+            issuedAt: d.issued_at ?? null,
             effectiveAudience: d.effective_audience,
             buyerName,
             contactName,
@@ -2828,6 +3309,13 @@ export class QuotationsService {
         pdf_attempts: number;
         pdf_rendered_at: string | null;
         pdf_cache_key: string | null;
+        lifecycle_state: 'draft' | 'pending_approval' | 'approved' | 'issued' | null;
+        issued_at: string | null;
+        issued_by: string | null;
+        issued_object_key: string | null;
+        issued_sha256: string | null;
+        issued_size_bytes: number | null;
+        issued_page_count: number | null;
         created_by: string | null;
         created_at: string;
       }>(
@@ -2836,7 +3324,9 @@ export class QuotationsService {
                    approval_status, snapshot_digest, snapshot_payload, totals_json, evidence_refs,
                    template_id, template_version, logo_asset_hash, locale, pdf_object_key,
                    pdf_status, pdf_sha256, pdf_size_bytes, pdf_page_count, pdf_render_ms,
-                   pdf_error, pdf_attempts, pdf_rendered_at, pdf_cache_key, created_by, created_at
+                   pdf_error, pdf_attempts, pdf_rendered_at, pdf_cache_key,
+                   lifecycle_state, issued_at, issued_by, issued_object_key, issued_sha256,
+                   issued_size_bytes, issued_page_count, created_by, created_at
             FROM quote_draft_versions
             WHERE workspace_id = ${ws} AND id = ${draftId}`,
       );
@@ -2847,6 +3337,14 @@ export class QuotationsService {
       if (draft.effective_audience === 'internal' && effectiveAudience === 'buyer') {
         throw apiError(HttpStatus.FORBIDDEN, 'internal_draft_denied', 'Internal draft version cannot be accessed in buyer scope.');
       }
+      const derivedLifecycle: 'draft' | 'pending_approval' | 'approved' | 'issued' =
+        draft.lifecycle_state === 'issued'
+          ? 'issued'
+          : draft.approval_status === 'pending_approval'
+            ? 'pending_approval'
+            : draft.lifecycle_state === 'approved' || draft.approval_status === 'approved'
+              ? 'approved'
+              : 'draft';
       return {
         id: draft.id,
         reviewId: draft.review_id,
@@ -2856,6 +3354,13 @@ export class QuotationsService {
         buyerName: draft.buyer_name,
         currency: draft.currency,
         approvalStatus: draft.approval_status,
+        lifecycleState: derivedLifecycle,
+        issuedAt: draft.issued_at ?? null,
+        issuedBy: draft.issued_by ?? null,
+        issuedObjectKey: draft.issued_object_key ?? null,
+        issuedSha256: draft.issued_sha256 ?? null,
+        issuedSizeBytes: draft.issued_size_bytes ?? null,
+        issuedPageCount: draft.issued_page_count ?? null,
         snapshotDigest: draft.snapshot_digest,
         snapshot: draft.snapshot_payload,
         totals: normalizeCanonicalTotals(draft.totals_json),
@@ -2950,6 +3455,8 @@ export class QuotationsService {
         draftCode: draft.draftCode,
         versionNumber: draft.versionNumber,
         isPreview: false,
+        lifecycleState: draft.lifecycleState,
+        issuedAt: draft.issuedAt,
         createdAt: draft.createdAt,
         validUntil,
         timezone: 'Asia/Kolkata',
@@ -3316,11 +3823,14 @@ export class QuotationsService {
     const doc = await this.buildQuoteDocumentFromDraft(ws, draft);
     const { html } = renderQuoteDocumentHtml(doc);
 
-    // Serve cached immutable private PDF bytes when already rendered (reauthorized above!)
+    // Serve cached immutable private PDF bytes when already rendered (reauthorized above!).
+    // Issued drafts serve their immutable issued artifact; unissued drafts serve their DRAFT-watermarked PDF.
     let pdf: Buffer | null = null;
-    if (draft.pdfStatus === 'ready' && draft.pdfObjectKey) {
+    const preferredObjectKey =
+      draft.lifecycleState === 'issued' && draft.issuedObjectKey ? draft.issuedObjectKey : draft.pdfObjectKey;
+    if ((draft.lifecycleState === 'issued' && draft.issuedObjectKey) || (draft.pdfStatus === 'ready' && draft.pdfObjectKey)) {
       try {
-        pdf = await this.storage.getObjectBuffer(draft.pdfObjectKey);
+        pdf = await this.storage.getObjectBuffer(preferredObjectKey!);
       } catch {
         pdf = null;
       }
@@ -3348,16 +3858,626 @@ export class QuotationsService {
           action: 'quote.draft.pdf_exported',
           targetType: 'quote_draft_version',
           targetId: draft.id,
-          metadata: { draftCode: draft.draftCode, versionNumber: draft.versionNumber, templateId: draft.templateId },
+          metadata: {
+            draftCode: draft.draftCode,
+            versionNumber: draft.versionNumber,
+            templateId: draft.templateId,
+            lifecycleState: draft.lifecycleState,
+          },
         });
       },
       { userId },
     );
 
     return {
-      fileName: `${draft.draftCode.toLowerCase()}.pdf`,
+      fileName: `${draft.draftCode.toLowerCase()}${draft.lifecycleState === 'issued' ? '-issued' : '-draft'}.pdf`,
       pdf,
       html,
     };
+  }
+
+  /* ---------------------------------------- Phase 6 Unified Command & Lifecycle -- */
+
+  /**
+   * Unified typed quotation edit command used identically by manual workspace UI
+   * and quote-scoped chat assistant. Returns a structured before/after diff while
+   * enforcing expectedRevision, authorization, and atomic challenge invalidation.
+   */
+  async applyTypedCommand(
+    ws: string,
+    userId: string,
+    effectiveAudience: Projection,
+    reviewId: string,
+    input: z.infer<typeof quoteTypedCommandSchema>,
+    canViewAll = false,
+  ): Promise<{
+    review: Awaited<ReturnType<QuotationsService['patchReview']>>;
+    diff: {
+      revisionFrom: number;
+      revisionTo: number;
+      changes: Array<{ field: string; before: string | null; after: string | null }>;
+    };
+  }> {
+    const before = await this.getReview(ws, reviewId, effectiveAudience, { userId, canViewAll });
+    if (before.revision !== input.expectedRevision) {
+      throw apiError(
+        HttpStatus.CONFLICT,
+        'quote_review_revision_conflict',
+        `Quotation review is now at revision r${before.revision} (expected r${input.expectedRevision}). Reload current values to reconcile your changes.`,
+      );
+    }
+
+    const cmd = input.command;
+    const changes: Array<{ field: string; before: string | null; after: string | null }> = [];
+    let patchBody: z.infer<typeof patchQuoteReviewSchema>;
+
+    switch (cmd.kind) {
+      case 'update_quantity': {
+        const line = cmd.lineId
+          ? before.lines.find((l) => l.id === cmd.lineId)
+          : cmd.ordinal
+            ? before.lines.find((l) => l.ordinal === cmd.ordinal)
+            : before.lines.find((l) => !l.excluded);
+        if (!line) throw apiError(HttpStatus.NOT_FOUND, 'quote_line_not_found', 'Target quotation line not found.');
+        changes.push({
+          field: `line[${line.ordinal}].quotedQuantity`,
+          before: line.quotedQuantity ?? line.requestedQuantity ?? null,
+          after: cmd.quotedQuantity,
+        });
+        patchBody = {
+          expectedRevision: input.expectedRevision,
+          audience: effectiveAudience,
+          lineUpdates: [{ lineId: line.id, quotedQuantity: cmd.quotedQuantity, unit: cmd.unit ?? line.unit }],
+        };
+        break;
+      }
+      case 'apply_discount': {
+        const targetLines = cmd.lineId
+          ? before.lines.filter((l) => l.id === cmd.lineId)
+          : before.lines.filter((l) => !l.excluded);
+        if (targetLines.length === 0) {
+          throw apiError(HttpStatus.NOT_FOUND, 'quote_line_not_found', 'No active lines available for discount.');
+        }
+        for (const l of targetLines) {
+          changes.push({
+            field: `line[${l.ordinal}].discountPct`,
+            before: String(l.discountPct ?? 0),
+            after: String(cmd.discountPct),
+          });
+        }
+        patchBody = {
+          expectedRevision: input.expectedRevision,
+          audience: effectiveAudience,
+          lineUpdates: targetLines.map((l) => ({ lineId: l.id, discountPct: cmd.discountPct })),
+        };
+        break;
+      }
+      case 'replace_item': {
+        const line = before.lines.find((l) => l.id === cmd.lineId);
+        if (!line) throw apiError(HttpStatus.NOT_FOUND, 'quote_line_not_found', 'Target quotation line not found.');
+        changes.push({
+          field: `line[${line.ordinal}].item`,
+          before: line.itemCode ?? line.itemTitle ?? line.requirementText,
+          after: cmd.itemCode ?? cmd.itemTitle ?? cmd.entityId,
+        });
+        patchBody = {
+          expectedRevision: input.expectedRevision,
+          audience: effectiveAudience,
+          lineUpdates: [
+            {
+              lineId: line.id,
+              entityId: cmd.entityId,
+              acceptSubstitution: {
+                proposedEntityId: cmd.entityId,
+                reason: cmd.reason ?? 'explicit_workspace_replace_command',
+              },
+            },
+          ],
+        };
+        break;
+      }
+      case 'update_terms': {
+        const beforeTerms = (before.terms ?? {}) as Record<string, unknown>;
+        const asStr = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+        const nextTerms: Record<string, unknown> = { ...beforeTerms };
+        if (cmd.validityDays !== undefined) {
+          changes.push({ field: 'terms.validityDays', before: String(beforeTerms.validityDays ?? ''), after: String(cmd.validityDays) });
+          nextTerms.validityDays = cmd.validityDays;
+        }
+        if (cmd.paymentTerms !== undefined) {
+          changes.push({ field: 'terms.paymentTerms', before: asStr(beforeTerms.paymentTerms), after: cmd.paymentTerms });
+          nextTerms.paymentTerms = cmd.paymentTerms;
+        }
+        if (cmd.deliveryTerms !== undefined) {
+          changes.push({ field: 'terms.deliveryTerms', before: asStr(beforeTerms.deliveryTerms), after: cmd.deliveryTerms });
+          nextTerms.deliveryTerms = cmd.deliveryTerms;
+        }
+        if (cmd.warrantyTerms !== undefined) {
+          changes.push({ field: 'terms.warrantyTerms', before: asStr(beforeTerms.warrantyTerms), after: cmd.warrantyTerms });
+          nextTerms.warrantyTerms = cmd.warrantyTerms;
+        }
+        if (cmd.notes !== undefined) {
+          changes.push({ field: 'terms.notes', before: asStr(beforeTerms.notes), after: cmd.notes });
+          nextTerms.notes = cmd.notes;
+        }
+        patchBody = {
+          expectedRevision: input.expectedRevision,
+          audience: effectiveAudience,
+          terms: nextTerms as z.infer<typeof patchQuoteReviewSchema>['terms'],
+        };
+        break;
+      }
+      case 'update_freight': {
+        const fc = cmd.freightCharge;
+        changes.push({
+          field: 'freightCharge',
+          before: before.totals.freightMode ? `${before.totals.freightMode}:${before.totals.freightAmount ?? '0'}` : null,
+          after: fc ? `${fc.mode}:${fc.amount ?? '0'}` : null,
+        });
+        patchBody = {
+          expectedRevision: input.expectedRevision,
+          audience: effectiveAudience,
+          freightCharge: fc,
+        };
+        break;
+      }
+      case 'update_buyer': {
+        if (cmd.buyerName !== undefined) {
+          changes.push({ field: 'buyerName', before: before.buyerName, after: cmd.buyerName });
+        }
+        if (cmd.buyerDetails) {
+          changes.push({ field: 'buyerDetails', before: JSON.stringify(before.buyerDetails ?? {}), after: JSON.stringify(cmd.buyerDetails) });
+        }
+        patchBody = {
+          expectedRevision: input.expectedRevision,
+          audience: effectiveAudience,
+          customerId: cmd.customerId,
+          buyerName: cmd.buyerName,
+          buyerDetails: cmd.buyerDetails,
+        };
+        break;
+      }
+      case 'update_template': {
+        changes.push({ field: 'templateId', before: before.templateId, after: cmd.templateId });
+        patchBody = { expectedRevision: input.expectedRevision, audience: effectiveAudience, templateId: cmd.templateId };
+        break;
+      }
+      case 'exclude_line': {
+        const line = before.lines.find((l) => l.id === cmd.lineId);
+        if (!line) throw apiError(HttpStatus.NOT_FOUND, 'quote_line_not_found', 'Target quotation line not found.');
+        changes.push({ field: `line[${line.ordinal}].excluded`, before: String(line.excluded), after: String(cmd.excluded) });
+        patchBody = {
+          expectedRevision: input.expectedRevision,
+          audience: effectiveAudience,
+          lineUpdates: [
+            {
+              lineId: line.id,
+              excluded: cmd.excluded,
+              excludedAcknowledged: cmd.excluded,
+              overrideReason: cmd.reason ?? null,
+            },
+          ],
+        };
+        break;
+      }
+    }
+
+    const updated = await this.patchReview(ws, userId, effectiveAudience, reviewId, patchBody, canViewAll);
+    if (before.totals.grandTotal !== updated.totals.grandTotal) {
+      changes.push({ field: 'totals.grandTotal', before: before.totals.grandTotal, after: updated.totals.grandTotal });
+    }
+    return {
+      review: updated,
+      diff: {
+        revisionFrom: before.revision,
+        revisionTo: updated.revision,
+        changes,
+      },
+    };
+  }
+
+  /**
+   * Explicit authorized quotation issuance (Phase 6):
+   * - Requires approval to be complete (or explicit combined approveAndIssue when actor has quotes.approve).
+   * - Idempotent: duplicate click on an already-issued draft returns the immutable artifact without recreating bytes.
+   * - Renders watermark-free final PDF with real `issuedAt`, persists to immutable object key, and marks `issued`
+   *   ONLY AFTER the artifact is durably stored.
+   */
+  async issueDraft(
+    ws: string,
+    userId: string,
+    effectiveAudience: Projection,
+    draftId: string,
+    input: z.infer<typeof issueDraftSchema>,
+    opts: { canApproveQuotes: boolean; canViewAll?: boolean },
+  ) {
+    const actor: ConversationActorScope = { userId, canViewAll: Boolean(opts.canViewAll) };
+    const draft = await this.getDraft(ws, draftId, effectiveAudience, actor);
+
+    if (draft.lifecycleState === 'issued' && draft.issuedObjectKey && draft.issuedSha256) {
+      return {
+        draftId: draft.id,
+        draftCode: draft.draftCode,
+        lifecycleState: 'issued' as const,
+        issuedAt: draft.issuedAt,
+        issuedSha256: draft.issuedSha256,
+        issuedSizeBytes: draft.issuedSizeBytes,
+        issuedPageCount: draft.issuedPageCount,
+        idempotentReplay: true,
+      };
+    }
+
+    if (draft.approvalStatus === 'rejected') {
+      throw apiError(HttpStatus.CONFLICT, 'quote_draft_rejected', 'Rejected quotation drafts cannot be issued. Fork a new revision instead.');
+    }
+    if (draft.approvalStatus === 'pending_approval') {
+      if (!input.approveAndIssue || !opts.canApproveQuotes) {
+        throw apiError(
+          HttpStatus.CONFLICT,
+          'quote_approval_required_before_issue',
+          'This quotation requires manager approval before issuance. Approve it first or use Approve & Issue with approval permission.',
+        );
+      }
+    }
+
+    const issuedAtIso = new Date().toISOString();
+    const doc = await this.buildQuoteDocumentFromDraft(ws, {
+      ...draft,
+      approvalStatus: draft.approvalStatus === 'pending_approval' ? 'approved' : draft.approvalStatus,
+      lifecycleState: 'issued',
+      issuedAt: issuedAtIso,
+    });
+    const { html, template } = renderQuoteDocumentHtml(doc);
+    const hf = buildRunningHeaderFooterTemplates(doc);
+    const result = await this.pdf.renderHtmlToPdfDetailed(html, {
+      landscape: template.orientation === 'landscape',
+      displayHeaderFooter: true,
+      headerTemplate: hf.headerTemplate,
+      footerTemplate: hf.footerTemplate,
+      margin:
+        template.orientation === 'landscape'
+          ? { top: '14mm', right: '10mm', bottom: '15mm', left: '10mm' }
+          : { top: '16mm', right: '12mm', bottom: '16mm', left: '12mm' },
+    });
+
+    const issuedSha256 = createHash('sha256').update(result.pdf).digest('hex');
+    const issuedKey = `workspaces/${ws}/quotations/issued/${draft.id}-${issuedSha256.slice(0, 12)}.pdf`;
+    await this.storage.putObject(issuedKey, result.pdf, 'application/pdf');
+
+    await this.database.withTenant(
+      ws,
+      async (tx) => {
+        const nextApproval = draft.approvalStatus === 'pending_approval' ? 'approved' : draft.approvalStatus;
+        await tx.execute(sql`
+          UPDATE quote_draft_versions
+          SET lifecycle_state = 'issued',
+              approval_status = ${nextApproval},
+              issued_at = ${issuedAtIso},
+              issued_by = ${userId},
+              issued_object_key = ${issuedKey},
+              issued_sha256 = ${issuedSha256},
+              issued_size_bytes = ${result.pdf.length},
+              issued_page_count = ${result.pageCount}
+          WHERE workspace_id = ${ws} AND id = ${draft.id}`);
+        await tx.execute(sql`
+          UPDATE quote_reviews
+          SET lifecycle_state = 'issued', updated_at = now()
+          WHERE workspace_id = ${ws} AND id = ${draft.reviewId}`);
+        await tx.execute(sql`
+          INSERT INTO quote_linked_documents (
+            workspace_id, review_id, draft_id, document_role, title, file_name, object_key,
+            sha256, size_bytes, version_label, audience, source_ref_id, created_by
+          ) VALUES (
+            ${ws}, ${draft.reviewId}, ${draft.id}, 'quote_issued_pdf',
+            ${`Issued Quotation ${draft.draftCode} (v${draft.versionNumber})`},
+            ${`${draft.draftCode.toLowerCase()}-issued.pdf`}, ${issuedKey},
+            ${issuedSha256}, ${result.pdf.length}, ${`v${draft.versionNumber}`},
+            'buyer', ${draft.id}, ${userId}
+          )`);
+        await audit(tx, {
+          workspaceId: ws,
+          userId,
+          action: 'quote.draft.issued',
+          targetType: 'quote_draft_version',
+          targetId: draft.id,
+          metadata: {
+            draftCode: draft.draftCode,
+            versionNumber: draft.versionNumber,
+            issuedAt: issuedAtIso,
+            issuedSha256,
+            sizeBytes: result.pdf.length,
+            approveAndIssue: Boolean(input.approveAndIssue),
+          },
+        });
+      },
+      { userId },
+    );
+
+    return {
+      draftId: draft.id,
+      draftCode: draft.draftCode,
+      lifecycleState: 'issued' as const,
+      issuedAt: issuedAtIso,
+      issuedSha256,
+      issuedSizeBytes: result.pdf.length,
+      issuedPageCount: result.pageCount,
+      idempotentReplay: false,
+    };
+  }
+
+  /**
+   * Forks a new working quotation review from an existing review while preserving
+   * all prior issued PDFs, dates, evidence, approvals, and history untouched!
+   */
+  async reviseReview(
+    ws: string,
+    userId: string,
+    effectiveAudience: Projection,
+    reviewId: string,
+    input: z.infer<typeof reviseQuoteSchema>,
+    canViewAll = false,
+  ) {
+    const source = await this.getReview(ws, reviewId, effectiveAudience, { userId, canViewAll });
+    const forked = await this.createReview(
+      ws,
+      userId,
+      effectiveAudience,
+      {
+        threadId: source.threadId,
+        rfqJobId: source.rfqJobId,
+        buyerName: source.buyerName,
+        buyerDetails: source.buyerDetails as Record<string, string | null | undefined>,
+        audience: effectiveAudience,
+        terms: {
+          ...(source.terms as z.infer<typeof createQuoteReviewSchema>['terms']),
+          notes: input.reason
+            ? [typeof source.terms?.notes === 'string' ? source.terms.notes : null, `Revision note: ${input.reason}`]
+                .filter(Boolean)
+                .join('\n')
+            : typeof source.terms?.notes === 'string'
+              ? source.terms.notes
+              : undefined,
+        },
+        lines: source.lines.map((l) => {
+          const metaReqCode = typeof l.metadata?.requestedCode === 'string' ? l.metadata.requestedCode : null;
+          const metaSub =
+            l.metadata?.acceptedSubstitution && typeof l.metadata.acceptedSubstitution === 'object'
+              ? (l.metadata.acceptedSubstitution as { proposedEntityId?: string; reason?: string })
+              : null;
+          return {
+            requirementText: l.requirementText,
+            requestedCode: metaReqCode ?? l.itemCode,
+            entityId: l.entityId,
+            itemCode: l.itemCode,
+            itemTitle: l.itemTitle,
+            itemKind: l.itemKind === 'service_offering' ? 'service_offering' : 'product_variant',
+            requestedQuantity: l.requestedQuantity,
+            quotedQuantity: l.quotedQuantity,
+            unit: l.unit,
+            location: l.location,
+            discountPct: Number(l.discountPct ?? 0),
+            excluded: l.excluded,
+            excludedAcknowledged: l.excludedAcknowledged,
+            ...(metaSub?.proposedEntityId
+              ? { acceptSubstitution: { proposedEntityId: metaSub.proposedEntityId, reason: metaSub.reason } }
+              : {}),
+          };
+        }),
+      },
+      canViewAll,
+    );
+
+    await this.database.withTenant(
+      ws,
+      async (tx) => {
+        await tx.execute(sql`
+          UPDATE quote_reviews SET parent_review_id = ${source.id}, lifecycle_state = 'working', updated_at = now()
+          WHERE workspace_id = ${ws} AND id = ${forked.id}`);
+        await tx.execute(sql`
+          UPDATE quote_reviews SET lifecycle_state = 'revised', updated_at = now()
+          WHERE workspace_id = ${ws} AND id = ${source.id} AND lifecycle_state != 'issued'`);
+        await audit(tx, {
+          workspaceId: ws,
+          userId,
+          action: 'quote.review.revised',
+          targetType: 'quote_review',
+          targetId: forked.id,
+          metadata: { parentReviewId: source.id, reason: input.reason ?? null },
+        });
+      },
+      { userId },
+    );
+
+    return forked;
+  }
+
+  /** Compares two saved versions (or working review vs latest saved version) cleanly. */
+  async compareVersions(
+    ws: string,
+    reviewId: string,
+    effectiveAudience: Projection,
+    actor?: ConversationActorScope,
+  ) {
+    const rev = await this.getReview(ws, reviewId, effectiveAudience, actor);
+    const sorted = [...rev.drafts].sort((a, b) => b.versionNumber - a.versionNumber);
+    if (sorted.length >= 2) {
+      const [latest, previous] = sorted;
+      return {
+        reviewId: rev.id,
+        comparisonKind: 'saved_versions' as const,
+        current: {
+          label: `${latest.draftCode} (v${latest.versionNumber})`,
+          draftId: latest.id,
+          approvalStatus: latest.approvalStatus,
+          templateId: latest.templateId,
+          grandTotal: latest.totals.grandTotal,
+          currency: latest.totals.currency,
+        },
+        previous: {
+          label: `${previous.draftCode} (v${previous.versionNumber})`,
+          draftId: previous.id,
+          approvalStatus: previous.approvalStatus,
+          templateId: previous.templateId,
+          grandTotal: previous.totals.grandTotal,
+          currency: previous.totals.currency,
+        },
+      };
+    }
+    const latest = sorted[0] ?? null;
+    return {
+      reviewId: rev.id,
+      comparisonKind: 'working_vs_latest' as const,
+      current: {
+        label: `Working Review (r${rev.revision})`,
+        draftId: null,
+        approvalStatus: rev.unresolvedDecisions.some((d) => d.code === 'approval_required') ? 'pending_approval' : 'not_required',
+        templateId: rev.templateId,
+        grandTotal: rev.totals.grandTotal,
+        currency: rev.totals.currency,
+      },
+      previous: latest
+        ? {
+            label: `${latest.draftCode} (v${latest.versionNumber})`,
+            draftId: latest.id,
+            approvalStatus: latest.approvalStatus,
+            templateId: latest.templateId,
+            grandTotal: latest.totals.grandTotal,
+            currency: latest.totals.currency,
+          }
+        : null,
+    };
+  }
+
+  /** Private manual notes — strictly excluded from buyer-facing projection! */
+  async listNotes(
+    ws: string,
+    reviewId: string,
+    effectiveAudience: Projection,
+    actor?: ConversationActorScope,
+  ) {
+    await this.getReview(ws, reviewId, effectiveAudience, actor);
+    if (effectiveAudience === 'buyer') {
+      return [];
+    }
+    return this.database.withTenant(ws, (tx) =>
+      q<{
+        id: string;
+        review_id: string;
+        draft_id: string | null;
+        author_user_id: string | null;
+        body: string;
+        visibility: string;
+        created_at: string;
+      }>(
+        tx,
+        sql`SELECT id, review_id, draft_id, author_user_id, body, visibility, created_at
+            FROM quote_notes
+            WHERE workspace_id = ${ws} AND review_id = ${reviewId}
+            ORDER BY created_at DESC`,
+      ),
+    );
+  }
+
+  async addNote(
+    ws: string,
+    userId: string,
+    reviewId: string,
+    input: z.infer<typeof createQuoteNoteSchema>,
+    canViewAll = false,
+  ) {
+    await this.getReview(ws, reviewId, 'internal', { userId, canViewAll });
+    return this.database.withTenant(
+      ws,
+      async (tx) => {
+        const row = await one<{
+          id: string;
+          review_id: string;
+          draft_id: string | null;
+          author_user_id: string | null;
+          body: string;
+          visibility: string;
+          created_at: string;
+        }>(
+          tx,
+          sql`INSERT INTO quote_notes (workspace_id, review_id, draft_id, author_user_id, body, visibility)
+              VALUES (${ws}, ${reviewId}, ${input.draftId ?? null}, ${userId}, ${input.body}, ${input.visibility})
+              RETURNING id, review_id, draft_id, author_user_id, body, visibility, created_at`,
+        );
+        return row!;
+      },
+      { userId },
+    );
+  }
+
+  /** Versioned linked document register (RFQs, draft/issued PDFs, POs, proformas, invoices, supporting docs). */
+  async listLinkedDocuments(
+    ws: string,
+    reviewId: string,
+    effectiveAudience: Projection,
+    actor?: ConversationActorScope,
+  ) {
+    await this.getReview(ws, reviewId, effectiveAudience, actor);
+    return this.database.withTenant(ws, (tx) =>
+      q<{
+        id: string;
+        review_id: string;
+        draft_id: string | null;
+        document_role: string;
+        title: string;
+        file_name: string | null;
+        sha256: string | null;
+        size_bytes: number | null;
+        version_label: string | null;
+        audience: string;
+        source_ref_id: string | null;
+        created_at: string;
+      }>(
+        tx,
+        sql`SELECT id, review_id, draft_id, document_role, title, file_name, sha256,
+                   size_bytes, version_label, audience, source_ref_id, created_at
+            FROM quote_linked_documents
+            WHERE workspace_id = ${ws} AND review_id = ${reviewId}
+              ${effectiveAudience === 'buyer' ? sql`AND audience = 'buyer'` : sql``}
+            ORDER BY created_at DESC`,
+      ),
+    );
+  }
+
+  async addLinkedDocument(
+    ws: string,
+    userId: string,
+    reviewId: string,
+    input: z.infer<typeof createLinkedDocumentSchema>,
+    canViewAll = false,
+  ) {
+    await this.getReview(ws, reviewId, 'internal', { userId, canViewAll });
+    return this.database.withTenant(
+      ws,
+      async (tx) => {
+        const row = await one<{
+          id: string;
+          review_id: string;
+          document_role: string;
+          title: string;
+          file_name: string | null;
+          version_label: string | null;
+          audience: string;
+          created_at: string;
+        }>(
+          tx,
+          sql`INSERT INTO quote_linked_documents (
+                workspace_id, review_id, document_role, title, file_name,
+                version_label, audience, source_ref_id, metadata_json, created_by
+              ) VALUES (
+                ${ws}, ${reviewId}, ${input.documentRole}, ${input.title}, ${input.fileName ?? null},
+                ${input.versionLabel ?? null}, ${input.audience}, ${input.sourceRefId ?? null},
+                ${jsonb(input.metadata ?? {})}, ${userId}
+              )
+              RETURNING id, review_id, document_role, title, file_name, version_label, audience, created_at`,
+        );
+        return row!;
+      },
+      { userId },
+    );
   }
 }

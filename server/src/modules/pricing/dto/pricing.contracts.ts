@@ -74,14 +74,17 @@ export type PriceSelectionOutcome =
       reason: string;
     };
 
-const PUBLIC_PRICE_LIST_RE = /^(default|standard|public|list|list_mrp|mrp|retail|general|base|catalog|rate_card|dealer_net)$/i;
+const PUBLIC_PRICE_LIST_RE = /^(default|standard|public|list|list_mrp|mrp|retail|general|base|catalog|rate_card)$/i;
+const DUAL_USE_BASE_SCOPE_RE = /^dealer_net$/i;
 const RESTRICTED_SCOPE_RE = /(partner|dealer|distributor|vip|contract|enterprise|reseller|internal|wholesale|special)/i;
 
 /**
  * Single deterministic commercial eligibility intersection:
  *   1. Non-unknown valued rows only
  *   2. Effective interval: rejects future valid_from; separates expired valid_to
- *   3. Buyer/price-list scope: never falls back to a restricted partner/contract rate
+ *   3. Buyer/price-list scope: never falls back to a restricted partner/contract rate;
+ *      when both a public rate (e.g. list_mrp) and dealer_net exist, unproven buyers
+ *      receive only the public rate (never leaking dealer_net)
  *   4. Currency & billing basis filter if explicitly requested
  *   5. Quantity tier: highest min_quantity <= requestedQty; NEVER falls back to an
  *      ineligible higher tier (e.g. 100-unit tier when qty=2)
@@ -89,7 +92,7 @@ const RESTRICTED_SCOPE_RE = /(partner|dealer|distributor|vip|contract|enterprise
  */
 export function selectEligiblePriceObservations(
   rows: PriceObservationCandidate[],
-  ctx: PriceSelectionContext,
+  ctx: PriceSelectionContext & { strictRestrictedDealerNet?: boolean },
 ): PriceSelectionOutcome {
   const staleDays = ctx.staleAfterDays ?? 90;
   const valued = rows.filter((r) => r.valueState === 'value' || r.valueState === 'zero');
@@ -98,6 +101,11 @@ export function selectEligiblePriceObservations(
   }
 
   // 1) Scope intersection (never fall back to a restricted partner/contract rate)
+  const hasExplicitPublicRate = valued.some((r) => {
+    const sc = (r.priceListScope ?? '').trim();
+    return !sc || PUBLIC_PRICE_LIST_RE.test(sc);
+  });
+
   const scopeEligible = valued.filter((r) => {
     const scope = (r.priceListScope ?? '').trim();
     if (ctx.buyerScope && ctx.buyerScope.trim().length > 0) {
@@ -106,9 +114,12 @@ export function selectEligiblePriceObservations(
       // If buyer has an explicit scope, public/default rates are also eligible unless an exact scoped rate matches below
       return !scope || PUBLIC_PRICE_LIST_RE.test(scope);
     }
-    // No buyerScope presented -> strictly reject partner/dealer/contract/restricted scopes!
-    if (!scope) return true;
-    if (PUBLIC_PRICE_LIST_RE.test(scope)) return true;
+    // No proven buyerScope presented:
+    if (!scope || PUBLIC_PRICE_LIST_RE.test(scope)) return true;
+    // dealer_net is only usable as fallback quote base when NO public/MRP rate exists AND workspace doesn't restrict it
+    if (DUAL_USE_BASE_SCOPE_RE.test(scope)) {
+      return !ctx.strictRestrictedDealerNet && !hasExplicitPublicRate;
+    }
     return !RESTRICTED_SCOPE_RE.test(scope);
   });
 
@@ -294,6 +305,25 @@ export interface CommercialLineInput {
   excluded?: boolean;
 }
 
+export interface FreightChargeInput {
+  mode: 'included' | 'chargeable' | 'waived' | 'inapplicable' | 'unresolved';
+  amount?: string | null;
+  currency?: string | null;
+  taxable?: boolean;
+  payer?: 'buyer' | 'seller' | 'shared';
+  scope?: string | null;
+  reason?: string | null;
+  evidenceId?: string | null;
+}
+
+export interface TaxBreakdownComponent {
+  code: 'CGST' | 'SGST' | 'UTGST' | 'IGST' | 'VAT' | 'TAX';
+  label: string;
+  rate: string;
+  taxableBase: string;
+  amount: string;
+}
+
 export interface CommercialTotalsResult {
   currency: string | null;
   mixedCurrencies: string[];
@@ -302,19 +332,24 @@ export interface CommercialTotalsResult {
   /** Net subtotal after line discounts (grossSubtotal - discountTotal). */
   subtotal: string | null;
   discountTotal: string;
+  freightMode?: FreightChargeInput['mode'];
+  freightAmount?: string | null;
+  freightTaxable?: boolean;
   taxConfirmed: boolean;
   taxInclusive: boolean;
   taxLabel: string;
   taxRate: string | null;
   taxAmount: string | null;
+  taxComponents?: TaxBreakdownComponent[];
   grandTotal: string | null;
   unconfirmedReasons: string[];
 }
 
 /**
  * Decimal-safe, currency-consistent total calculator.
- * Never invents zero tax when workspace tax rules are unconfigured and never
- * adds amounts across different currencies.
+ * Canonical order: line unit × qty → line discounts → allocated freight/charges →
+ * statutory tax (with CGST/SGST/UTGST/IGST breakdown when configured) → grand total.
+ * Never invents zero tax or freight when unresolved, and never mixes currencies.
  */
 export function computeCommercialTotals(
   lines: CommercialLineInput[],
@@ -323,10 +358,17 @@ export function computeCommercialTotals(
     taxLabel: string;
     defaultRate: string | null;
     taxInclusive: boolean;
+    taxMode?: string | null;
+    supplyType?: 'intrastate' | 'interstate' | 'ut' | 'export' | 'none' | null;
   },
+  freight?: FreightChargeInput | null,
 ): CommercialTotalsResult {
   const active = lines.filter((l) => !l.excluded);
   const currencies = [...new Set(active.map((l) => l.currency?.trim().toUpperCase()).filter((c): c is string => Boolean(c)))];
+  if (freight?.mode === 'chargeable' && freight.currency) {
+    const fc = freight.currency.trim().toUpperCase();
+    if (fc && !currencies.includes(fc)) currencies.push(fc);
+  }
   const unconfirmedReasons: string[] = [];
 
   if (currencies.length > 1) {
@@ -337,6 +379,9 @@ export function computeCommercialTotals(
       grossSubtotal: null,
       subtotal: null,
       discountTotal: '0.00',
+      freightMode: freight?.mode ?? 'inapplicable',
+      freightAmount: null,
+      freightTaxable: Boolean(freight?.taxable),
       taxConfirmed: false,
       taxInclusive: tax.taxInclusive,
       taxLabel: tax.taxLabel,
@@ -372,14 +417,39 @@ export function computeCommercialTotals(
     unconfirmedReasons.push('One or more included lines are missing a verified unit price or quantity.');
   }
 
+  // Evaluate typed freight charge exactly once
+  const freightMode: FreightChargeInput['mode'] = freight?.mode ?? 'inapplicable';
+  let freightDec = new Decimal(0);
+  let freightUnresolved = false;
+  if (freightMode === 'unresolved') {
+    freightUnresolved = true;
+    unconfirmedReasons.push('Delivery/freight charge inclusion or amount is unresolved.');
+  } else if (freightMode === 'chargeable') {
+    if (freight?.amount === null || freight?.amount === undefined || freight.amount === '') {
+      freightUnresolved = true;
+      unconfirmedReasons.push('Chargeable freight amount must be confirmed before calculating final total.');
+    } else {
+      freightDec = new Decimal(freight.amount).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    }
+  }
+  const freightTaxable = Boolean(freight?.taxable);
+
   if (!tax.configured || tax.defaultRate === null) {
     unconfirmedReasons.push('Workspace tax/GST rules are not configured; tax and final total remain unconfirmed.');
     return {
       currency: currencies[0] ?? null,
       mixedCurrencies: [],
-      grossSubtotal: grossSubtotal.toFixed(2),
-      subtotal: subtotal.toFixed(2),
+      grossSubtotal: active.length > 0 ? grossSubtotal.toFixed(2) : null,
+      subtotal: active.length > 0 ? subtotal.toFixed(2) : null,
       discountTotal: discountTotal.toFixed(2),
+      freightMode,
+      freightAmount:
+        freightMode === 'chargeable' && !freightUnresolved
+          ? freightDec.toFixed(2)
+          : freightMode === 'included' || freightMode === 'waived'
+            ? '0.00'
+            : null,
+      freightTaxable,
       taxConfirmed: false,
       taxInclusive: tax.taxInclusive,
       taxLabel: tax.taxLabel || 'Tax unconfirmed',
@@ -391,31 +461,77 @@ export function computeCommercialTotals(
   }
 
   const rate = new Decimal(tax.defaultRate);
+  const taxableBase = freightTaxable && !freightUnresolved ? subtotal.plus(freightDec) : subtotal;
+  const nonTaxableFreight = !freightTaxable && !freightUnresolved ? freightDec : new Decimal(0);
   let taxAmount: Decimal;
   let grandTotal: Decimal;
   if (tax.taxInclusive) {
-    // subtotal already includes tax: extract tax portion cleanly
     const divisor = new Decimal(1).plus(rate);
-    const base = subtotal.div(divisor).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-    taxAmount = subtotal.minus(base).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-    grandTotal = subtotal;
+    const base = taxableBase.div(divisor).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    taxAmount = taxableBase.minus(base).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    grandTotal = taxableBase.plus(nonTaxableFreight).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
   } else {
-    taxAmount = subtotal.times(rate).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-    grandTotal = subtotal.plus(taxAmount).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    taxAmount = taxableBase.times(rate).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    grandTotal = taxableBase.plus(taxAmount).plus(nonTaxableFreight).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
   }
+
+  const taxComponents: TaxBreakdownComponent[] = [];
+  if (rate.gt(0) && (tax.taxMode === 'gst' || /gst/i.test(tax.taxLabel))) {
+    const supply = tax.supplyType ?? null;
+    if (supply === 'intrastate' || supply === 'ut') {
+      const halfRate = rate.div(2);
+      const cgst = taxAmount.div(2).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      const sgst = taxAmount.minus(cgst).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      taxComponents.push(
+        {
+          code: 'CGST',
+          label: `CGST (${halfRate.times(100).toFixed(2).replace(/\.00$/, '')}%)`,
+          rate: halfRate.toString(),
+          taxableBase: taxableBase.toFixed(2),
+          amount: cgst.toFixed(2),
+        },
+        {
+          code: supply === 'ut' ? 'UTGST' : 'SGST',
+          label: `${supply === 'ut' ? 'UTGST' : 'SGST'} (${halfRate.times(100).toFixed(2).replace(/\.00$/, '')}%)`,
+          rate: halfRate.toString(),
+          taxableBase: taxableBase.toFixed(2),
+          amount: sgst.toFixed(2),
+        },
+      );
+    } else if (supply === 'interstate') {
+      taxComponents.push({
+        code: 'IGST',
+        label: `IGST (${rate.times(100).toFixed(2).replace(/\.00$/, '')}%)`,
+        rate: rate.toString(),
+        taxableBase: taxableBase.toFixed(2),
+        amount: taxAmount.toFixed(2),
+      });
+    }
+  }
+
+  const canComputeTotals = active.length > 0 && !hasMissingPriceOrQty && !freightUnresolved;
 
   return {
     currency: currencies[0] ?? null,
     mixedCurrencies: [],
-    grossSubtotal: grossSubtotal.toFixed(2),
-    subtotal: subtotal.toFixed(2),
+    grossSubtotal: active.length > 0 ? grossSubtotal.toFixed(2) : null,
+    subtotal: active.length > 0 ? subtotal.toFixed(2) : null,
     discountTotal: discountTotal.toFixed(2),
+    freightMode,
+    freightAmount:
+      freightMode === 'chargeable' && !freightUnresolved
+        ? freightDec.toFixed(2)
+        : freightMode === 'included' || freightMode === 'waived'
+          ? '0.00'
+          : null,
+    freightTaxable,
     taxConfirmed: true,
     taxInclusive: tax.taxInclusive,
     taxLabel: tax.taxLabel,
     taxRate: rate.toString(),
-    taxAmount: taxAmount.toFixed(2),
-    grandTotal: hasMissingPriceOrQty ? null : grandTotal.toFixed(2),
+    taxAmount: canComputeTotals ? taxAmount.toFixed(2) : null,
+    taxComponents: taxComponents.length > 0 ? taxComponents : undefined,
+    grandTotal: canComputeTotals ? grandTotal.toFixed(2) : null,
     unconfirmedReasons,
   };
 }
