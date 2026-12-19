@@ -10,11 +10,14 @@ import { Decimal } from 'decimal.js';
 import type { QuoteDocument, QuoteDocumentLine } from '../quote-document.model.js';
 import {
   buildBasePrintCss,
+  cleanLineSubtitle,
+  computeDisplayTotalAmount,
   esc,
   fmtBasis,
   fmtDate,
   fmtMoney,
   fmtQty,
+  formatVerifiedStockBadge,
   buyerDisplayName,
   hasBuyerInfo,
   renderDraftBanner,
@@ -29,6 +32,8 @@ import {
 
 export function render11MultipleSites(doc: QuoteDocument): string {
   const cur = doc.totals.currency;
+  const termsHtml = renderTermsList(doc);
+  const sigHtml = renderSignatoryBlock(doc);
   const groups = new Map<string, { address: string | null; lines: QuoteDocumentLine[]; subtotal: Decimal }>();
   for (const l of doc.includedLines) {
     const siteKey = l.siteName?.trim() || l.location?.trim() || doc.shipTo?.legalName || 'Primary Destination Site';
@@ -50,7 +55,7 @@ export function render11MultipleSites(doc: QuoteDocument): string {
           <div class="mono">Site Subtotal: ${fmtMoney(data.subtotal.toFixed(2), cur, doc.locale)}</div>
         </div>
         <table class="site-table">
-          <thead><tr><th class="num" style="width:28px">#</th><th style="width:90px">Code</th><th>Item / Service</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">Net Amount</th></tr></thead>
+          <thead><tr><th class="num" style="width:28px">#</th><th style="width:90px">Code</th><th>Item / Service</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">Amount</th></tr></thead>
           <tbody>
             ${data.lines.map((l) => `<tr><td class="num">${l.ordinal}</td><td class="mono">${esc(l.itemCode || '—')}</td><td><strong>${esc(l.itemTitle)}</strong></td><td class="num">${fmtQty(l.quotedQuantity, l.unit)}</td><td class="num mono">${fmtMoney(l.unitPrice, cur, doc.locale)}</td><td class="num mono strong">${fmtMoney(l.lineSubtotal, cur, doc.locale)}</td></tr>`).join('')}
           </tbody>
@@ -91,9 +96,9 @@ export function render11MultipleSites(doc: QuoteDocument): string {
       <div class="recap-card">
         <div class="strong" style="font-size:9.5px;color:#1e3a8a;margin-bottom:6px;">Consolidated Site-Wise Recap</div>
         <table><thead><tr style="border-bottom:1px solid #cbd5e1;"><th>Destination Site</th><th class="num">Lines</th><th class="num">Site Net</th></tr></thead><tbody>${recapRows}</tbody></table>
-        <div style="margin-top:8px;font-size:8.6px;color:#475569;">${renderTermsList(doc)}</div>
+        ${termsHtml ? `<div style="margin-top:8px;font-size:8.6px;color:#475569;">${termsHtml}</div>` : ''}
       </div>
-      <div class="recap-card">${renderTotalsRows(doc.totals, doc.locale)}${renderSignatoryBlock(doc)}</div>
+      <div class="recap-card">${renderTotalsRows(doc.totals, doc.locale)}${sigHtml}</div>
     </div>
     ${renderExcludedLinesBlock(doc)}
     ${renderDraftFooter(doc)}
@@ -102,6 +107,8 @@ export function render11MultipleSites(doc: QuoteDocument): string {
 
 export function render12QuantityTiers(doc: QuoteDocument): string {
   const cur = doc.totals.currency;
+  const termsHtml = renderTermsList(doc);
+  const sigHtml = renderSignatoryBlock(doc);
   const committedRows = doc.includedLines
     .filter((l) => !l.isAlternativeExcludedFromTotal)
     .map(
@@ -161,14 +168,14 @@ export function render12QuantityTiers(doc: QuoteDocument): string {
     </header>
     <div class="strong" style="font-size:9.2px;text-transform:uppercase;color:#312e81;margin-bottom:5px;">Committed Selected Quantity Schedule</div>
     <table class="qt-table">
-      <thead><tr><th class="num">#</th><th>Item</th><th class="num">Selected Qty</th><th class="num">Tier Unit Rate</th><th class="num">Committed Net</th></tr></thead>
+      <thead><tr><th class="num">#</th><th>Item</th><th class="num">Selected Qty</th><th class="num">Tier Unit Rate</th><th class="num">Amount</th></tr></thead>
       <tbody>${committedRows}</tbody>
     </table>
     <div style="display:flex;justify-content:flex-end;margin-top:12px;" class="keep-together">
       <div style="width:290px;border:1.5px solid #4338ca;border-radius:6px;padding:10px 12px;background:#f8fafc;">${renderTotalsRows(doc.totals, doc.locale)}</div>
     </div>
-    ${tierBlocks || '<div class="tier-box"><div class="muted" style="font-size:8.6px;">Alternative volume tiers (when configured on catalog lines) appear separately here and are never added to committed totals.</div></div>'}
-    <div style="margin-top:12px;font-size:9px;color:#334155;" class="keep-together">${renderTermsList(doc)}${renderSignatoryBlock(doc)}</div>
+    ${tierBlocks}
+    ${termsHtml || sigHtml ? `<div style="margin-top:12px;font-size:9px;color:#334155;" class="keep-together">${termsHtml}${sigHtml}</div>` : ''}
     ${renderExcludedLinesBlock(doc)}
     ${renderDraftFooter(doc)}
   </div>`;
@@ -176,11 +183,18 @@ export function render12QuantityTiers(doc: QuoteDocument): string {
 
 export function render13ComparisonBrief(doc: QuoteDocument): string {
   const cur = doc.totals.currency;
+  const termsHtml = renderTermsList(doc);
+  const sigHtml = renderSignatoryBlock(doc);
   const cols = doc.includedLines.slice(0, 4);
   const foundIdx = cols.findIndex((l) => !l.isAlternativeExcludedFromTotal);
   const nominatedIdx = foundIdx >= 0 ? foundIdx : 0;
   const nominated = cols[nominatedIdx];
   const nominatedLetter = String.fromCharCode(65 + nominatedIdx);
+  const hasChargeableFreight =
+    doc.totals.freightMode === 'chargeable' && doc.totals.freightAmount && Number(doc.totals.freightAmount) > 0;
+  const nominatedTotal = hasChargeableFreight
+    ? computeDisplayTotalAmount(doc.totals) ?? nominated?.lineSubtotal ?? null
+    : nominated?.lineSubtotal ?? null;
 
   return `<style>
     ${buildBasePrintCss({ landscape: cols.length >= 3, accent: '#0f172a' })}
@@ -206,25 +220,31 @@ export function render13ComparisonBrief(doc: QuoteDocument): string {
         ${hasBuyerInfo(doc.buyer) ? renderPartyLines(doc.buyer) : ''}
       </div>
     </header>
-    <div class="no-sum-note">
-      MUTUALLY EXCLUSIVE ALTERNATIVES: Options below are presented side-by-side for selection and are NOT summed across alternatives.
-    </div>
+    ${
+      cols.length > 1
+        ? `<div class="no-sum-note">
+            MUTUALLY EXCLUSIVE ALTERNATIVES: Options below are presented side-by-side for selection and are NOT summed across alternatives.
+          </div>`
+        : ''
+    }
     <div class="cmp-grid">
       ${cols
-        .map(
-          (l, idx) => `<div class="cmp-col ${idx === nominatedIdx ? 'primary' : ''} keep-together">
+        .map((l, idx) => {
+          const stockBadge = formatVerifiedStockBadge(l.stockStatus);
+          const sub = cleanLineSubtitle(l);
+          return `<div class="cmp-col ${idx === nominatedIdx ? 'primary' : ''} keep-together">
             <div class="cmp-col-h">
               <div style="font-size:8px;text-transform:uppercase;letter-spacing:0.08em;opacity:0.8;">OPTION ${String.fromCharCode(65 + idx)}${idx === nominatedIdx ? ' · NOMINATED' : ''}</div>
               <div class="strong" style="font-size:11px;margin-top:2px;">${esc(l.itemTitle)}</div>
-              <div class="mono" style="font-size:8.5px;opacity:0.8;">${esc(l.itemCode || '—')}</div>
+              ${l.itemCode ? `<div class="mono" style="font-size:8.5px;opacity:0.8;">${esc(l.itemCode)}</div>` : ''}
             </div>
             <div class="cmp-row"><span>Unit Rate</span><strong class="mono" style="font-size:12px;">${fmtMoney(l.unitPrice, l.currency ?? cur, doc.locale)}</strong></div>
-            <div class="cmp-row"><span>Quantity &amp; Basis</span><strong>${fmtQty(l.quotedQuantity, l.unit)} · ${esc(fmtBasis(l.billingBasis))}</strong></div>
+            <div class="cmp-row"><span>Quantity${l.billingBasis ? ' &amp; Basis' : ''}</span><strong>${fmtQty(l.quotedQuantity, l.unit)}${l.billingBasis ? ` · ${esc(fmtBasis(l.billingBasis))}` : ''}</strong></div>
             <div class="cmp-row"><span>Option Total (Excl. Tax)</span><strong class="mono" style="font-size:11px;">${fmtMoney(l.lineSubtotal, l.currency ?? cur, doc.locale)}</strong></div>
-            <div class="cmp-row"><span>Availability</span><strong>${esc(l.stockStatus.replace(/_/g, ' '))}</strong></div>
-            <div class="cmp-row"><span>Specifications</span><div>${esc(l.offeredSpec || l.description || l.requirementText)}</div></div>
-          </div>`,
-        )
+            ${stockBadge ? `<div class="cmp-row"><span>Availability</span><strong>${esc(stockBadge)}</strong></div>` : ''}
+            ${sub ? `<div class="cmp-row"><span>Specifications</span><div>${esc(sub)}</div></div>` : ''}
+          </div>`;
+        })
         .join('')}
     </div>
     ${
@@ -232,28 +252,35 @@ export function render13ComparisonBrief(doc: QuoteDocument): string {
         ? `<div class="nom-box keep-together">
             <div>
               <div style="font-size:8px;text-transform:uppercase;color:#475569;font-weight:700;">Nominated Selection Summary (Option ${nominatedLetter})</div>
-              <div class="strong" style="font-size:11.5px;">${esc(nominated.itemTitle)} (${esc(nominated.itemCode || `Option ${nominatedLetter}`)})</div>
+              <div class="strong" style="font-size:11.5px;">${esc(nominated.itemTitle)}${nominated.itemCode ? ` (${esc(nominated.itemCode)})` : ''}</div>
               ${
-                doc.totals.freightMode === 'chargeable' && doc.totals.freightAmount && Number(doc.totals.freightAmount) > 0
-                  ? `<div class="muted" style="font-size:8.8px;">${esc(doc.totals.freightLabel || 'Freight / Delivery')}: ${fmtMoney(doc.totals.freightAmount, cur, doc.locale)}</div>`
+                hasChargeableFreight
+                  ? `<div class="muted" style="font-size:8.8px;">${esc(doc.totals.freightLabel || 'Shipping / Freight')}: ${fmtMoney(doc.totals.freightAmount, cur, doc.locale)}</div>`
                   : ''
               }
-              <div class="muted" style="font-size:8.8px;">Tax treatment: ${esc(doc.totals.taxConfirmed ? `${doc.totals.taxLabel} (${doc.totals.taxAmount ? fmtMoney(doc.totals.taxAmount, cur, doc.locale) : 'applicable'})` : 'Tax unconfirmed')}</div>
+              ${
+                doc.totals.taxConfirmed
+                  ? `<div class="muted" style="font-size:8.8px;">${esc(doc.totals.taxLabel)}: ${doc.totals.taxAmount ? fmtMoney(doc.totals.taxAmount, cur, doc.locale) : 'applicable'}</div>`
+                  : ''
+              }
             </div>
             <div style="text-align:right;">
-              <div class="muted" style="font-size:8px;">${doc.totals.freightMode === 'chargeable' && doc.totals.grandTotal ? 'Selected Total (Before Tax)' : 'Selected Option Net'}</div>
-              <div class="mono strong" style="font-size:16px;">${fmtMoney(doc.totals.freightMode === 'chargeable' && doc.totals.grandTotal ? doc.totals.grandTotal : nominated.lineSubtotal, cur, doc.locale)}</div>
+              <div class="muted" style="font-size:8px;">${hasChargeableFreight ? 'Selected Total (Excl. Tax)' : 'Selected Option Net'}</div>
+              <div class="mono strong" style="font-size:16px;">${fmtMoney(nominatedTotal, cur, doc.locale)}</div>
             </div>
           </div>`
         : ''
     }
-    <div style="margin-top:12px;font-size:9px;color:#334155;" class="keep-together">${renderTermsList(doc)}${renderSignatoryBlock(doc)}</div>
+    ${termsHtml || sigHtml ? `<div style="margin-top:12px;font-size:9px;color:#334155;" class="keep-together">${termsHtml}${sigHtml}</div>` : ''}
     ${renderDraftFooter(doc)}
   </div>`;
 }
 
 export function render14TimeMaterials(doc: QuoteDocument): string {
   const cur = doc.totals.currency;
+  const termsHtml = renderTermsList(doc);
+  const sigHtml = renderSignatoryBlock(doc);
+  const hasLeftCeiling = Boolean(termsHtml || sigHtml);
   const expenses = doc.includedLines.filter(
     (l) => l.scheduleGroup === 'expense' || /travel|expense|reimburs|lodging|freight|consumable/i.test(l.itemTitle),
   );
@@ -264,7 +291,7 @@ export function render14TimeMaterials(doc: QuoteDocument): string {
     .tm-head { display: flex; justify-content: space-between; border-bottom: 2px solid #b45309; padding-bottom: 10px; margin-bottom: 14px; }
     .tm-table th { background: #78350f; color: #fff; font-size: 8.4px; text-transform: uppercase; padding: 6px; text-align: left; }
     .tm-table td { padding: 6px; border-bottom: 1px solid #e2e8f0; font-size: 9px; }
-    .ceiling-box { margin-top: 14px; border: 1.5px solid #b45309; background: #fffbeb; border-radius: 6px; padding: 11px 14px; display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; }
+    .ceiling-box { margin-top: 14px; border: 1.5px solid #b45309; background: #fffbeb; border-radius: 6px; padding: 11px 14px; display: ${hasLeftCeiling ? 'grid; grid-template-columns: 1.25fr 1fr; gap: 14px;' : 'flex; justify-content: flex-end;'} }
   </style>
   <div class="draft-watermark">T&amp;M ESTIMATE</div>
   <div class="doc-shell">
@@ -294,13 +321,15 @@ export function render14TimeMaterials(doc: QuoteDocument): string {
         : ''
     }
     <div class="ceiling-box keep-together">
-      <div style="font-size:9px;color:#78350f;">
-        <div class="strong" style="margin-bottom:4px;">Authorized Not-To-Exceed Ceiling &amp; Billing Policy</div>
-        <div>Actual invoicing reflects approved timesheets and verified expenses up to the authorized estimate ceiling.</div>
-        <div style="margin-top:6px;">${renderTermsList(doc)}</div>
-        ${renderSignatoryBlock(doc)}
-      </div>
-      <div>${renderTotalsRows(doc.totals, doc.locale)}</div>
+      ${
+        hasLeftCeiling
+          ? `<div style="font-size:9px;color:#78350f;">
+              ${termsHtml ? `<div class="strong" style="margin-bottom:4px;">Commercial &amp; Billing Terms</div><div>${termsHtml}</div>` : ''}
+              ${sigHtml}
+            </div>`
+          : ''
+      }
+      <div style="${hasLeftCeiling ? '' : 'min-width:290px;'}">${renderTotalsRows(doc.totals, doc.locale)}</div>
     </div>
     ${renderExcludedLinesBlock(doc)}
     ${renderDraftFooter(doc)}
@@ -309,9 +338,17 @@ export function render14TimeMaterials(doc: QuoteDocument): string {
 
 export function render15RentalSchedule(doc: QuoteDocument): string {
   const cur = doc.totals.currency;
+  const termsHtml = renderTermsList(doc);
+  const sigHtml = renderSignatoryBlock(doc);
+  const hasLeftMeta = Boolean(termsHtml || sigHtml);
   const firstStart = doc.includedLines.find((l) => l.rentalStartDate)?.rentalStartDate;
   const firstEnd = doc.includedLines.find((l) => l.rentalEndDate)?.rentalEndDate;
   const firstDur = doc.includedLines.find((l) => l.rentalDurationLabel)?.rentalDurationLabel;
+
+  const calCells: string[] = [];
+  if (firstStart) calCells.push(`<div><span>Hire Start Date</span><strong>${fmtDate(firstStart, doc.locale, doc.timezone)}</strong></div>`);
+  if (firstEnd) calCells.push(`<div><span>Hire End Date</span><strong>${fmtDate(firstEnd, doc.locale, doc.timezone)}</strong></div>`);
+  if (firstDur) calCells.push(`<div><span>Duration Band</span><strong>${esc(firstDur)}</strong></div>`);
 
   let depositAcc = new Decimal(0);
   for (const l of doc.includedLines) {
@@ -328,7 +365,7 @@ export function render15RentalSchedule(doc: QuoteDocument): string {
   return `<style>
     ${buildBasePrintCss({ accent: '#0e7490' })}
     .rent-header { text-align: center; border-bottom: 2px solid #0e7490; padding-bottom: 12px; margin-bottom: 14px; }
-    .cal-band { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; background: #ecfeff; border: 1px solid #a5f3fc; border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; text-align: center; }
+    .cal-band { display: grid; grid-template-columns: repeat(${Math.max(1, calCells.length)}, 1fr); gap: 10px; background: #ecfeff; border: 1px solid #a5f3fc; border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; text-align: center; }
     .cal-band span { display: block; font-size: 7.8px; text-transform: uppercase; color: #155e75; font-weight: 700; }
     .cal-band strong { font-size: 11px; color: #0f172a; }
     .rent-table th { background: #155e75; color: #fff; font-size: 8.4px; text-transform: uppercase; padding: 6px; text-align: left; }
@@ -341,15 +378,11 @@ export function render15RentalSchedule(doc: QuoteDocument): string {
     <header class="rent-header">
       <div style="display:flex;justify-content:center;margin-bottom:6px;">${renderSellerLogoOrMark(doc, { maxHeightPx: 36 })}</div>
       <div style="font-size:15px;font-weight:700;color:#155e75;">EQUIPMENT HIRE &amp; RENTAL SCHEDULE</div>
-      <div class="mono muted">${esc(doc.isPreview ? 'PREVIEW' : doc.draftCode)}${buyerDisplayName(doc) ? ` · Lessee: ${esc(buyerDisplayName(doc))}` : ''} · Issued ${fmtDate(doc.createdAt, doc.locale, doc.timezone)}</div>
-      ${renderPartyLines(doc.seller) || hasBuyerInfo(doc.buyer) ? `<div style="margin-top:4px;font-size:8.4px;color:#475569;">${[doc.seller.address, doc.seller.phone, doc.seller.email, doc.seller.taxId ? `${doc.seller.registrationLabel || 'Tax ID'}: ${doc.seller.taxId}` : null].filter(Boolean).map(esc).join(' · ')}</div>` : ''}
+      <div class="mono muted">${esc(doc.isPreview ? 'PREVIEW' : doc.draftCode)}${buyerDisplayName(doc) ? ` · Lessee: ${esc(buyerDisplayName(doc))}` : ''} · Date ${fmtDate(doc.createdAt, doc.locale, doc.timezone)}</div>
+      ${renderPartyLines(doc.seller) ? `<div style="margin-top:4px;font-size:8.4px;color:#475569;">${[doc.seller.address, doc.seller.phone, doc.seller.email, doc.seller.taxId ? `${doc.seller.registrationLabel || 'Tax ID'}: ${doc.seller.taxId}` : null].filter(Boolean).map(esc).join(' · ')}</div>` : ''}
       ${hasBuyerInfo(doc.buyer) ? `<div style="margin-top:3px;font-size:8.4px;color:#334155;">${renderPartyLines(doc.buyer)}</div>` : ''}
     </header>
-    <div class="cal-band">
-      <div><span>Hire Start Date</span><strong>${firstStart ? fmtDate(firstStart, doc.locale, doc.timezone) : 'TBD on Confirmation'}</strong></div>
-      <div><span>Hire End Date</span><strong>${firstEnd ? fmtDate(firstEnd, doc.locale, doc.timezone) : 'Per Hire Duration'}</strong></div>
-      <div><span>Duration Band</span><strong>${esc(firstDur || 'Standard Hire Term')}</strong></div>
-    </div>
+    ${calCells.length > 0 ? `<div class="cal-band">${calCells.join('')}</div>` : ''}
     <table class="rent-table">
       <thead><tr><th class="num">#</th><th>Equipment / Asset</th><th>Hire Basis</th><th class="num">Qty / Duration</th><th class="num">Hire Rate</th><th class="num">Rental Charge</th></tr></thead>
       <tbody>
@@ -364,9 +397,9 @@ export function render15RentalSchedule(doc: QuoteDocument): string {
           </div>`
         : ''
     }
-    <div style="display:grid;grid-template-columns:1.2fr 1fr;gap:14px;margin-top:12px;" class="keep-together">
-      <div style="font-size:9px;color:#334155;">${renderTermsList(doc)}${renderSignatoryBlock(doc)}</div>
-      <div style="border:1px solid #a5f3fc;background:#f8fafc;padding:10px 12px;border-radius:6px;">${renderTotalsRows(doc.totals, doc.locale)}</div>
+    <div style="${hasLeftMeta ? 'display:grid;grid-template-columns:1.2fr 1fr;gap:14px;' : 'display:flex;justify-content:flex-end;'}margin-top:12px;" class="keep-together">
+      ${hasLeftMeta ? `<div style="font-size:9px;color:#334155;">${termsHtml}${sigHtml}</div>` : ''}
+      <div style="border:1px solid #a5f3fc;background:#f8fafc;padding:10px 12px;border-radius:6px;${hasLeftMeta ? '' : 'min-width:290px;'}">${renderTotalsRows(doc.totals, doc.locale)}</div>
     </div>
     ${renderExcludedLinesBlock(doc)}
     ${renderDraftFooter(doc)}

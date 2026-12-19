@@ -11,7 +11,7 @@
  *    confirmed final quotations render as clean, original commercial documents.
  */
 import { Decimal } from 'decimal.js';
-import type { QuoteCanonicalTotals, QuoteDocument, QuotePartyBlock } from './quote-document.model.js';
+import type { QuoteCanonicalTotals, QuoteDocument, QuoteDocumentLine, QuotePartyBlock } from './quote-document.model.js';
 
 export function esc(input: unknown): string {
   return String(input ?? '')
@@ -92,6 +92,95 @@ export function buyerDisplayName(doc: QuoteDocument): string {
   return (doc.buyer.legalName || doc.buyer.contactName || '').trim();
 }
 
+export function renderBuyerInline(buyer: QuotePartyBlock): string {
+  const parts: string[] = [];
+  const primary = buyer.legalName?.trim();
+  const contact = buyer.contactName?.trim();
+  if (primary) parts.push(`<strong>${esc(primary)}</strong>`);
+  if (contact && contact !== primary) parts.push(esc(contact));
+  if (buyer.phone?.trim()) parts.push(esc(buyer.phone.trim()));
+  if (buyer.email?.trim()) parts.push(esc(buyer.email.trim()));
+  if (buyer.taxId?.trim()) parts.push(`<span class="mono">${esc(buyer.registrationLabel || 'Tax ID')}: ${esc(buyer.taxId.trim())}</span>`);
+  const addr = [buyer.address?.trim(), buyer.cityStateZip?.trim(), buyer.country?.trim()].filter(Boolean).join(', ');
+  if (addr) parts.push(esc(addr));
+  return parts.join(' · ');
+}
+
+/**
+ * Returns ONLY structured product/service specification or deliverable text.
+ * Never falls back to raw chat prompt text (requirementText) on client-facing PDFs.
+ */
+export function cleanLineSubtitle(line: QuoteDocumentLine): string | null {
+  const candidates = [line.description, line.offeredSpec, line.deliverable];
+  const titleNorm = (line.itemTitle || '').trim().toLowerCase();
+  const codeNorm = (line.itemCode || '').trim().toLowerCase();
+  for (const raw of candidates) {
+    const cleaned = raw?.trim();
+    if (!cleaned) continue;
+    const norm = cleaned.toLowerCase();
+    if (norm === titleNorm || (codeNorm && norm === codeNorm)) continue;
+    return cleaned;
+  }
+  return null;
+}
+
+/**
+ * Returns a clean availability badge ONLY when stock was actually verified or explicitly resolved.
+ * Unverified / unknown / N/A stock is omitted so unmentioned fields never clutter the quotation.
+ */
+export function formatVerifiedStockBadge(stockStatus: string | null | undefined): string | null {
+  switch ((stockStatus || '').trim().toLowerCase()) {
+    case 'verified_sufficient':
+      return 'In Stock';
+    case 'insufficient':
+      return 'Partial Stock';
+    case 'stale':
+      return 'Stock Re-check';
+    case 'on_hand_only':
+      return 'On Hand';
+    case 'conflict_erp':
+      return 'Stock Conflict';
+    default:
+      return null;
+  }
+}
+
+export function hasAnyDiscount(doc: QuoteDocument): boolean {
+  return doc.includedLines.some((l) => Number(l.discountPct || 0) > 0);
+}
+
+export function hasAnyVerifiedStock(doc: QuoteDocument): boolean {
+  return doc.includedLines.some((l) => formatVerifiedStockBadge(l.stockStatus) !== null);
+}
+
+export function hasAnyHsnSac(doc: QuoteDocument): boolean {
+  return doc.includedLines.some((l) => Boolean(l.hsnSacCode?.trim()));
+}
+
+export function computeDisplayTotalAmount(totals: QuoteCanonicalTotals): string | null {
+  if (totals.grandTotal !== null && totals.grandTotal !== undefined && totals.grandTotal !== '') {
+    return totals.grandTotal;
+  }
+  if (totals.subtotal === null || totals.subtotal === undefined || totals.subtotal === '') {
+    return null;
+  }
+  try {
+    let acc = new Decimal(String(totals.subtotal).replace(/,/g, ''));
+    if (
+      totals.freightMode === 'chargeable' &&
+      totals.freightAmount !== null &&
+      totals.freightAmount !== undefined &&
+      totals.freightAmount !== ''
+    ) {
+      const fr = new Decimal(String(totals.freightAmount).replace(/,/g, ''));
+      if (fr.gt(0)) acc = acc.plus(fr);
+    }
+    return acc.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2);
+  } catch {
+    return totals.subtotal;
+  }
+}
+
 export function fmtBasis(basis: string | null | undefined): string {
   if (!basis) return 'Per unit';
   const norm = basis.trim().replace(/_/g, ' ');
@@ -151,6 +240,10 @@ export function renderPartyLines(party: QuotePartyBlock): string {
 export function renderTotalsRows(totals: QuoteCanonicalTotals, locale = 'en-IN'): string {
   const cur = totals.currency;
   const hasDiscount = Number(totals.discountTotal || 0) > 0;
+  const hasChargeableFreight =
+    totals.freightMode === 'chargeable' && totals.freightAmount !== null && totals.freightAmount !== undefined && Number(totals.freightAmount) > 0;
+  const hasExplicitFreight =
+    hasChargeableFreight || totals.freightMode === 'included' || totals.freightMode === 'waived' || totals.freightMode === 'unresolved';
   const rows: string[] = [];
 
   if (totals.mixedCurrencies.length > 1) {
@@ -163,23 +256,23 @@ export function renderTotalsRows(totals: QuoteCanonicalTotals, locale = 'en-IN')
   if (hasDiscount && totals.grossSubtotal !== null) {
     rows.push(`<div class="t-row"><span>Gross Amount</span><span class="mono">${fmtMoney(totals.grossSubtotal, cur, locale)}</span></div>`);
     rows.push(`<div class="t-row t-disc"><span>Total Discount</span><span class="mono">-${fmtMoney(totals.discountTotal, cur, locale)}</span></div>`);
-    rows.push(`<div class="t-row"><span>Net Taxable Subtotal</span><span class="mono">${fmtMoney(totals.subtotal, cur, locale)}</span></div>`);
-  } else {
+    rows.push(`<div class="t-row"><span>Net Subtotal</span><span class="mono">${fmtMoney(totals.subtotal, cur, locale)}</span></div>`);
+  } else if (totals.taxConfirmed || hasExplicitFreight) {
     rows.push(`<div class="t-row"><span>Subtotal</span><span class="mono">${fmtMoney(totals.subtotal, cur, locale)}</span></div>`);
   }
 
-  // Typed freight charge rendered exactly once (Phase 5 & 6)
-  if (totals.freightMode === 'chargeable' && totals.freightAmount && Number(totals.freightAmount) > 0) {
+  // Typed freight / shipping charge rendered exactly once when explicitly mentioned
+  if (hasChargeableFreight) {
     rows.push(
-      `<div class="t-row"><span>${esc(totals.freightLabel || 'Freight / Delivery')}</span><span class="mono">${fmtMoney(totals.freightAmount, cur, locale)}</span></div>`,
+      `<div class="t-row"><span>${esc(totals.freightLabel || 'Shipping / Freight')}</span><span class="mono">${fmtMoney(totals.freightAmount, cur, locale)}</span></div>`,
     );
   } else if (totals.freightMode === 'included' || totals.freightMode === 'waived') {
     rows.push(
-      `<div class="t-row t-muted"><span>${esc(totals.freightLabel || 'Freight / Delivery')}</span><span>${totals.freightMode === 'included' ? 'Included' : 'Waived'}</span></div>`,
+      `<div class="t-row t-muted"><span>${esc(totals.freightLabel || 'Shipping / Freight')}</span><span>${totals.freightMode === 'included' ? 'Included' : 'Waived'}</span></div>`,
     );
   } else if (totals.freightMode === 'unresolved') {
     rows.push(
-      `<div class="t-row t-warn"><span>${esc(totals.freightLabel || 'Freight / Delivery')}</span><span>Pending confirmation</span></div>`,
+      `<div class="t-row t-warn"><span>${esc(totals.freightLabel || 'Shipping / Freight')}</span><span>Pending confirmation</span></div>`,
     );
   }
 
@@ -198,7 +291,7 @@ export function renderTotalsRows(totals: QuoteCanonicalTotals, locale = 'en-IN')
     }
     if (totals.freightMode === 'unresolved' || totals.grandTotal === null) {
       rows.push(
-        `<div class="t-row t-grand"><span>Total (pending freight confirmation)</span><span class="mono">—</span></div>`,
+        `<div class="t-row t-grand"><span>Total (pending shipping)</span><span class="mono">—</span></div>`,
       );
     } else {
       rows.push(
@@ -206,14 +299,10 @@ export function renderTotalsRows(totals: QuoteCanonicalTotals, locale = 'en-IN')
       );
     }
   } else {
+    const preTaxTotal = computeDisplayTotalAmount(totals);
+    const totalLabel = hasChargeableFreight ? 'Total (Excl. Tax)' : 'Total (Excl. Tax)';
     rows.push(
-      `<div class="t-row t-muted"><span>${esc(totals.taxLabel || 'Tax')}</span><span>Tax unconfirmed</span></div>`,
-    );
-    const hasFreight = totals.freightMode === 'chargeable' && totals.freightAmount && Number(totals.freightAmount) > 0;
-    const preTaxTotal = totals.grandTotal ?? totals.subtotal;
-    const preTaxLabel = hasFreight ? 'Total (before tax)' : 'Subtotal (excl. unconfirmed tax)';
-    rows.push(
-      `<div class="t-row t-grand"><span>${preTaxLabel}</span><span class="mono">${fmtMoney(preTaxTotal, cur, locale)}</span></div>`,
+      `<div class="t-row t-grand"><span>${totalLabel}</span><span class="mono">${fmtMoney(preTaxTotal, cur, locale)}</span></div>`,
     );
   }
 
@@ -266,12 +355,13 @@ export function renderTermsList(doc: QuoteDocument): string {
 }
 
 export function renderSignatoryBlock(doc: QuoteDocument): string {
-  if (!doc.signatory?.name && !doc.seller.legalName) return '';
+  // Omit completely when user/RFQ did not specify a signatory name
+  if (!doc.signatory?.name?.trim()) return '';
   return `<div class="sig-block keep-together">
-    <div class="sig-for">For ${esc(doc.seller.legalName)}</div>
+    ${doc.seller.legalName ? `<div class="sig-for">For ${esc(doc.seller.legalName)}</div>` : ''}
     <div class="sig-line"></div>
-    <div class="sig-name">${esc(doc.signatory?.name || 'Authorized Signatory')}</div>
-    ${doc.signatory?.title ? `<div class="sig-role">${esc(doc.signatory.title)}${doc.signatory.department ? ` · ${esc(doc.signatory.department)}` : ''}</div>` : ''}
+    <div class="sig-name">${esc(doc.signatory.name.trim())}</div>
+    ${doc.signatory.title?.trim() ? `<div class="sig-role">${esc(doc.signatory.title.trim())}${doc.signatory.department?.trim() ? ` · ${esc(doc.signatory.department.trim())}` : ''}</div>` : ''}
   </div>`;
 }
 
@@ -391,10 +481,15 @@ export function buildBasePrintCss(opts: {
   `;
 }
 
+/**
+ * True when this document is a clean, confirmed commercial quotation ready for the buyer
+ * (not an unconfirmed preview, not pending manager approval, and not rejected).
+ */
 export function isIssuedCommercialDocument(doc: QuoteDocument): boolean {
   return (
     !doc.isPreview &&
-    doc.lifecycleState === 'issued' &&
+    doc.lifecycleState !== 'preview' &&
+    doc.lifecycleState !== 'pending_approval' &&
     doc.approvalStatus !== 'pending_approval' &&
     doc.approvalStatus !== 'rejected'
   );
@@ -409,17 +504,17 @@ export function renderDraftBanner(doc: QuoteDocument): string {
   }
   if (doc.approvalStatus === 'pending_approval' || doc.lifecycleState === 'pending_approval') {
     return `<div class="draft-strip" style="background:#fffbeb;border-color:#fde68a;color:#92400e;">
-      <span>DRAFT QUOTATION ${esc(doc.draftCode)} · v${doc.versionNumber} — PENDING MANAGER APPROVAL (NOT ISSUED)</span>
-      <span class="aud-tag" style="border-color:#fcd34d;color:#92400e;">Draft · Pending Approval</span>
+      <span>QUOTATION ${esc(doc.draftCode)} · v${doc.versionNumber} — PENDING MANAGER APPROVAL</span>
+      <span class="aud-tag" style="border-color:#fcd34d;color:#92400e;">Pending Approval</span>
     </div>`;
   }
-  if (!isIssuedCommercialDocument(doc)) {
+  if (doc.approvalStatus === 'rejected') {
     return `<div class="draft-strip">
-      <span>DRAFT QUOTATION ${esc(doc.draftCode)} · v${doc.versionNumber} — NOT YET ISSUED</span>
-      <span class="aud-tag">Draft</span>
+      <span>QUOTATION ${esc(doc.draftCode)} · v${doc.versionNumber} — REJECTED</span>
+      <span class="aud-tag">Rejected</span>
     </div>`;
   }
-  // Explicitly issued commercial quotation: clean final document with NO draft banner!
+  // Confirmed commercial quotation: clean final document with NO draft banner or red strip!
   return '';
 }
 
@@ -431,9 +526,9 @@ export function renderDraftFooter(doc: QuoteDocument): string {
     </footer>`;
   }
   const sellerMeta = [doc.seller.legalName, doc.seller.website].filter(Boolean).join(' · ');
-  if (!isIssuedCommercialDocument(doc)) {
+  if (doc.approvalStatus === 'pending_approval' || doc.lifecycleState === 'pending_approval') {
     return `<footer class="draft-footer keep-together">
-      <span>DRAFT QUOTATION (UNISSUED) · ${esc(sellerMeta)}</span>
+      <span>Pending Approval · ${esc(sellerMeta)}</span>
       <span class="mono" style="white-space:nowrap;">${esc(doc.draftCode)} · v${doc.versionNumber}</span>
     </footer>`;
   }
@@ -449,19 +544,18 @@ export function buildRunningHeaderFooterTemplates(doc: QuoteDocument): {
   footerTemplate: string;
 } {
   const sellerShort = esc(doc.seller.legalName).slice(0, 48);
-  const issued = isIssuedCommercialDocument(doc);
-  const label =
-    doc.isPreview || doc.lifecycleState === 'preview'
-      ? 'PREVIEW ONLY'
-      : issued
-        ? `Quotation ${doc.draftCode} · v${doc.versionNumber}`
-        : `DRAFT Quotation ${doc.draftCode} · v${doc.versionNumber}`;
-  const footerLeft =
-    doc.isPreview || doc.lifecycleState === 'preview'
-      ? 'PREVIEW ONLY — NOT CONFIRMED'
-      : issued
-        ? `Commercial Quotation · ${sellerShort}`
-        : `DRAFT — NOT ISSUED · ${sellerShort}`;
+  const isPreview = doc.isPreview || doc.lifecycleState === 'preview';
+  const isPending = doc.approvalStatus === 'pending_approval' || doc.lifecycleState === 'pending_approval';
+  const label = isPreview
+    ? 'PREVIEW ONLY'
+    : isPending
+      ? `Quotation ${doc.draftCode} · v${doc.versionNumber} (Pending Approval)`
+      : `Quotation ${doc.draftCode} · v${doc.versionNumber}`;
+  const footerLeft = isPreview
+    ? 'PREVIEW ONLY — NOT CONFIRMED'
+    : isPending
+      ? `Pending Approval · ${sellerShort}`
+      : `Commercial Quotation · ${sellerShort}`;
   return {
     headerTemplate: `<div style="width:100%;font-family:sans-serif;font-size:7.5px;color:#64748b;padding:0 12mm;display:flex;justify-content:space-between;">
       <span>${sellerShort}</span>

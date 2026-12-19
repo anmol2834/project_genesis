@@ -12,6 +12,10 @@ import {
   renderQuoteDocumentHtml,
   selectQuoteTemplate,
 } from './templates/template-registry.js';
+import {
+  buildRunningHeaderFooterTemplates,
+  renderDraftFooter,
+} from './templates/template-primitives.js';
 import { computeCommercialTotals } from '../pricing/dto/pricing.contracts.js';
 import { BrandAssetsService } from './services/brand-assets.service.js';
 import { RequestParserService } from '../conversations/services/request-parser.service.js';
@@ -235,16 +239,19 @@ describe('Section 8: 20 Distinct Templates & Deterministic Selector', () => {
         },
         signatory: { name: 'Anmol Ratan Sinha', title: 'Director Sales' },
       });
-      // Phase 6 truthful lifecycle: unissued drafts MUST keep a clear DRAFT watermark across all 20 templates
-      const { html: draftHtml } = renderQuoteDocumentHtml(draftDoc);
-      expect(draftHtml).toContain('class="draft-watermark"');
-      expect(draftHtml).toContain('DRAFT');
+      // Pending manager approval keeps explicit PENDING APPROVAL watermark & banner across all 20 templates
+      const pendingDoc = { ...draftDoc, approvalStatus: 'pending_approval', lifecycleState: 'pending_approval' as const };
+      const { html: pendingHtml } = renderQuoteDocumentHtml(pendingDoc);
+      expect(pendingHtml).toContain('class="draft-watermark"');
+      expect(pendingHtml).toContain('PENDING APPROVAL');
+      expect(pendingHtml).toContain('PENDING MANAGER APPROVAL');
 
-      // Explicitly issued quotation (lifecycleState: 'issued', approvalStatus: 'approved'/'not_required') removes DRAFT watermark cleanly
-      const issuedDoc = { ...draftDoc, lifecycleState: 'issued' as const, issuedAt: '2026-12-19T10:00:00.000Z' };
-      const { html } = renderQuoteDocumentHtml(issuedDoc);
+      // Confirmed commercial quotation (not_required or approved, even before separate formal issue) renders as a clean original quotation with ZERO DRAFT banner/watermark
+      const confirmedDoc = { ...draftDoc, approvalStatus: 'not_required', lifecycleState: 'draft' as const };
+      const { html } = renderQuoteDocumentHtml(confirmedDoc);
       expect(html).not.toContain('draft-watermark');
       expect(html).not.toContain('DRAFT DOCUMENT');
+      expect(html).not.toContain('NOT YET ISSUED');
       const shellIdx = html.indexOf('<div class="doc-shell">');
       const shellMarkup = html.slice(shellIdx > 0 ? shellIdx : 0);
       expect(shellMarkup).not.toContain('DRAFT');
@@ -267,6 +274,88 @@ describe('Section 8: 20 Distinct Templates & Deterministic Selector', () => {
       signatures.add(layoutMarkup.slice(0, 1200));
     }
     expect(signatures.size).toBe(20);
+  });
+
+  it('omits all unmentioned fields, raw chat prompts, unverified stock, and DRAFT banners across all 20 templates while preserving shipping totals', () => {
+    const line = makeLine({
+      ordinal: 1,
+      itemCode: 'DAHD0079',
+      itemTitle: 'Stainless Steel Hand Dryer - 1800W',
+      requirementText: 'dahd0079 3 qty and 1500 shipping charges',
+      quotedQuantity: '3',
+      unit: 'units',
+      unitPrice: '18590.00',
+      discountPct: '0',
+      stockStatus: 'unverified',
+      billingBasis: null,
+      description: null,
+      offeredSpec: null,
+      deliverable: null,
+    });
+    for (const tpl of QUOTE_TEMPLATE_REGISTRY) {
+      const minimalDoc = makeBaseDoc([line], {
+        templateId: tpl.id,
+        lifecycleState: 'draft',
+        approvalStatus: 'not_required',
+        draftCode: 'QT-7C1108-V1',
+        buyer: { legalName: 'rishi', phone: '+918733942557' },
+        terms: {},
+        signatory: { name: null, title: null },
+        totals: {
+          currency: 'INR',
+          mixedCurrencies: [],
+          grossSubtotal: '55770.00',
+          discountTotal: '0.00',
+          subtotal: '55770.00',
+          freightMode: 'chargeable',
+          freightAmount: '1500.00',
+          freightLabel: 'Shipping / Freight',
+          taxConfirmed: false,
+          taxInclusive: false,
+          taxLabel: 'Tax unconfirmed',
+          taxRate: null,
+          taxAmount: null,
+          grandTotal: null,
+          unconfirmedReasons: ['Workspace tax/GST rules are not configured'],
+        },
+      });
+      const { html } = renderQuoteDocumentHtml(minimalDoc);
+      const shellIdx = html.indexOf('<div class="doc-shell">');
+      const bodyMarkup = html.slice(shellIdx > 0 ? shellIdx : 0);
+
+      // Clean original quotation — NO draft banners, watermarks, or unissued stamps
+      expect(html).not.toContain('draft-watermark');
+      expect(bodyMarkup).not.toMatch(/\bDRAFT\b/);
+      expect(bodyMarkup).not.toContain('NOT YET ISSUED');
+      expect(bodyMarkup).not.toContain('UNISSUED');
+
+      // Zero unmentioned fields or raw chat prompt leaks
+      expect(bodyMarkup).not.toContain('dahd0079 3 qty and 1500');
+      expect(bodyMarkup).not.toContain('Tax unconfirmed');
+      expect(bodyMarkup).not.toContain('unverified');
+      expect(bodyMarkup).not.toContain('Authorized Signatory');
+      expect(bodyMarkup).not.toContain('Terms &amp; Assurance');
+      expect(bodyMarkup).not.toContain('Walk-in / Direct Inquiry');
+      expect(bodyMarkup).not.toContain('Standard workspace terms apply');
+      expect(bodyMarkup).not.toContain('Buyer details not specified');
+      expect(bodyMarkup).not.toContain('TBD post-PO');
+      expect(bodyMarkup).not.toContain('TBD on Confirmation');
+
+      // Shipping ₹1,500.00 and pre-tax combined total ₹57,270.00 MUST appear!
+      expect(bodyMarkup).toContain('1,500.00');
+      expect(bodyMarkup).toContain('57,270.00');
+      expect(bodyMarkup).toContain('DAHD0079');
+      expect(bodyMarkup).toContain('rishi');
+      expect(bodyMarkup).toContain('+918733942557');
+
+      // Running PDF header/footer and body footer also stay clean (no DRAFT / UNISSUED)
+      const running = buildRunningHeaderFooterTemplates(minimalDoc);
+      expect(running.headerTemplate).toContain('Quotation QT-7C1108-V1');
+      expect(running.headerTemplate).not.toContain('DRAFT');
+      expect(running.footerTemplate).toContain('Commercial Quotation');
+      expect(running.footerTemplate).not.toContain('DRAFT');
+      expect(renderDraftFooter(minimalDoc)).not.toContain('DRAFT');
+    }
   });
 
   it('deterministically picks vertical-appropriate templates and omits quote number in preview mode', () => {

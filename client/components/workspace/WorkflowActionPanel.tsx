@@ -885,7 +885,7 @@ export function WorkflowActionPanel({
                 },
               });
               onWorkflowUpdated(res.workflow);
-              onToast("Client details saved — ready to generate draft PDF.");
+              onToast("Client details saved — ready to generate quotation PDF.");
             } catch (err) {
               const msg = describeApiError(err, "Could not save client details.");
               setErrorMsg(msg);
@@ -904,7 +904,7 @@ export function WorkflowActionPanel({
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-card-subtle)] px-3.5 py-2.5">
                 <div className="text-xs font-semibold text-[var(--text-primary)]">
                   {needsName && needsPhone
-                    ? "Client details for your draft quote"
+                    ? "Client details for your quotation"
                     : needsPhone
                       ? "Client phone number"
                       : "Client name"}
@@ -1052,7 +1052,7 @@ export function WorkflowActionPanel({
               </span>
               <div>
                 <div className="text-xs font-bold text-[var(--text-primary)]">
-                  {pdfStatus.approvalStatus === "pending_approval" ? "Draft Quotation PDF (Pending Approval)" : "Draft Quotation PDF"} ·{" "}
+                  {pdfStatus.approvalStatus === "pending_approval" ? "Quotation PDF (Pending Approval)" : "Quotation PDF"} ·{" "}
                   <span className="font-mono">{pdfStatus.draftCode}</span> (v{pdfStatus.versionNumber})
                 </div>
                 <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
@@ -1083,7 +1083,7 @@ export function WorkflowActionPanel({
                   className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800"
                 >
                   <Download size={13} aria-hidden="true" />
-                  <span>Download Draft PDF</span>
+                  <span>Download Quotation PDF</span>
                 </a>
               ) : pdfStatus.pdfStatus === "failed" ? (
                 <button

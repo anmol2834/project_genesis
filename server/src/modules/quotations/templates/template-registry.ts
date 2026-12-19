@@ -776,16 +776,13 @@ export function renderQuoteDocumentHtml(doc: QuoteDocument): {
   if (doc.isPreview || doc.lifecycleState === 'preview') {
     html = html.replace(/<div class="draft-watermark">[\s\S]*?<\/div>/gi, '<div class="draft-watermark">PREVIEW</div>');
   } else if (isIssuedCommercialDocument(doc)) {
-    // Explicitly issued quotation (approved / not required): remove diagonal watermark cleanly
+    // Confirmed commercial quotation (not pending approval / not rejected): remove diagonal watermark cleanly
     html = html
       .replace(/<div class="draft-watermark">[\s\S]*?<\/div>/gi, '')
       .replace(/\.draft-watermark\s*\{[^}]*\}/gi, '');
   } else {
-    // All unissued drafts (including pending approval & approved-not-yet-issued) keep a clear DRAFT watermark on every page!
-    const watermarkText =
-      doc.approvalStatus === 'pending_approval' || doc.lifecycleState === 'pending_approval'
-        ? 'DRAFT · PENDING APPROVAL'
-        : 'DRAFT';
+    // Pending approval or rejected quotations carry an explicit status watermark
+    const watermarkText = doc.approvalStatus === 'rejected' ? 'REJECTED' : 'PENDING APPROVAL';
     html = html.replace(
       /<div class="draft-watermark">[\s\S]*?<\/div>/gi,
       `<div class="draft-watermark">${watermarkText}</div>`,

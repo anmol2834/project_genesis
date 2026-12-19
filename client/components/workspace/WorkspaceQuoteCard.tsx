@@ -1426,7 +1426,19 @@ export function WorkspaceQuoteCard({
               {totals.taxConfirmed ? "Total" : "Total (before tax)"}
             </span>
             <span className={styles.grandTotalNumber}>
-              {formatCurrencyAmount(totals.grandTotal ?? totals.subtotal, cur)}
+              {(() => {
+                if (totals.grandTotal) return formatCurrencyAmount(totals.grandTotal, cur);
+                const sub = Number(totals.subtotal ?? 0);
+                const fc = (review.terms as { freightCharge?: { mode?: string; amount?: string | null } } | null)?.freightCharge;
+                const fr =
+                  totals.freightMode === "chargeable" && totals.freightAmount
+                    ? Number(totals.freightAmount)
+                    : fc?.mode === "chargeable" && fc.amount
+                      ? Number(fc.amount)
+                      : 0;
+                const combined = Number.isFinite(sub) && Number.isFinite(fr) && fr > 0 ? (sub + fr).toFixed(2) : totals.subtotal;
+                return formatCurrencyAmount(combined, cur);
+              })()}
             </span>
           </div>
         </div>
@@ -1518,7 +1530,7 @@ export function WorkspaceQuoteCard({
                   style={blockingCount > 0 ? { opacity: 0.5, cursor: "not-allowed" } : undefined}
                 >
                   {confirming ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <ShieldCheck size={14} aria-hidden="true" />}
-                  <span>{confirming ? "Generating draft PDF…" : "Generate draft PDF"}</span>
+                  <span>{confirming ? "Generating Quotation PDF…" : "Generate Quotation PDF"}</span>
                 </button>
               ) : null}
               </>
@@ -1555,7 +1567,7 @@ export function WorkspaceQuoteCard({
                     className={styles.sendActionBtn}
                     style={{ fontSize: "0.73rem", padding: "5px 12px" }}
                   >
-                    Accept updated values &amp; Generate draft PDF
+                    Accept updated values &amp; Generate Quotation PDF
                   </button>
                   <button
                     type="button"

@@ -2242,6 +2242,7 @@ export class QuotationsService {
         templateId: review.templateId,
         templateVersion: review.templateVersion,
         logoAssetHash,
+        freightCharge: (review.terms as { freightCharge?: FreightChargeInput } | null)?.freightCharge ?? null,
       },
     );
 
@@ -2519,6 +2520,7 @@ export class QuotationsService {
         templateId: reviewForCheck.templateId,
         templateVersion: reviewForCheck.templateVersion,
         logoAssetHash: liveLogoAssetHash,
+        freightCharge: (reviewForCheck.terms as { freightCharge?: FreightChargeInput } | null)?.freightCharge ?? null,
       },
     );
 
@@ -4011,8 +4013,13 @@ export class QuotationsService {
       { userId },
     );
 
+    const fileSuffix =
+      draft.approvalStatus === 'pending_approval' || draft.lifecycleState === 'pending_approval'
+        ? '-pending-approval'
+        : '';
+
     return {
-      fileName: `${draft.draftCode.toLowerCase()}${draft.lifecycleState === 'issued' ? '-issued' : '-draft'}.pdf`,
+      fileName: `${draft.draftCode.toLowerCase()}${fileSuffix}.pdf`,
       pdf,
       html,
     };

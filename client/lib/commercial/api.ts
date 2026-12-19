@@ -64,6 +64,9 @@ export interface CommercialTotalsView {
   grossSubtotal?: string | null;
   subtotal: string | null;
   discountTotal: string | null;
+  freightMode?: string | null;
+  freightAmount?: string | null;
+  freightLabel?: string | null;
   taxConfirmed: boolean;
   taxInclusive?: boolean;
   taxLabel: string;

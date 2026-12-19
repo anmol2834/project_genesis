@@ -554,7 +554,7 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
               onClick={() => void handleConfirmDraft(false)}
             >
               {busy ? <Loader2 size={14} className="animate-spin" /> : <FileCheck2 size={14} />}
-              Generate draft PDF
+              Generate Quotation PDF
             </button>
           )}
 
@@ -577,7 +577,7 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
               rel="noreferrer"
               className={styles.btn}
             >
-              <Download size={14} /> {isIssued ? "Download Issued PDF" : "Download Draft PDF"}
+              <Download size={14} /> Download Quotation PDF
             </a>
           )}
 
@@ -608,7 +608,7 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
           </span>
           <div style={{ display: "flex", gap: 8 }}>
             <button type="button" className={`${styles.btn} ${styles.btnPrimary}`} disabled={busy} onClick={() => void handleConfirmDraft(true)}>
-              Accept &amp; Generate draft PDF
+              Accept &amp; Generate Quotation PDF
             </button>
             <button type="button" className={styles.btn} onClick={() => setSnapshotDrift(null)}>
               Dismiss
@@ -714,7 +714,7 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
                     <h2 className={styles.editorTitle} style={{ margin: 0 }}>Client Details</h2>
                     <span style={{ fontSize: 12, color: buyerNameInput.trim() && buyerPhoneInput.trim() ? "#047857" : "#b45309", fontWeight: 600 }}>
                       {buyerNameInput.trim() && buyerPhoneInput.trim()
-                        ? "Ready to generate draft PDF"
+                        ? "Ready to generate quotation PDF"
                         : `Missing: ${[!buyerNameInput.trim() ? "client name" : null, !buyerPhoneInput.trim() ? "phone" : null].filter(Boolean).join(" & ")}`}
                     </span>
                   </div>
