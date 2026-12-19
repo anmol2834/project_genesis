@@ -590,6 +590,17 @@ function WorkspaceAssistantTurn({
   );
 }
 
+const NON_WORKFLOW_TASKS = new Set([
+  "greeting",
+  "acknowledgment",
+  "platform_help",
+  "company_info",
+  "support_qa",
+  "compose_email",
+  "edit_draft",
+  "attachment_summary",
+]);
+
 export function WorkspaceClientView({
   routeThreadId = null,
 }: {
@@ -703,11 +714,20 @@ export function WorkspaceClientView({
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const scrollViewportRef = React.useRef<HTMLDivElement | null>(null);
   const threadEndRef = React.useRef<HTMLDivElement | null>(null);
+  const workflowFetchSeqRef = React.useRef(0);
+  const activeThreadIdRef = React.useRef<string | null>(routeThreadId ?? null);
+  React.useEffect(() => {
+    activeThreadIdRef.current = activeThreadId;
+  }, [activeThreadId]);
 
   const refreshThreadWorkflow = React.useCallback(
     async (threadId: string, aud: Audience) => {
+      const seq = ++workflowFetchSeqRef.current;
       try {
         const wf = await getThreadWorkflow(workspaceId, threadId, aud);
+        if (seq !== workflowFetchSeqRef.current || activeThreadIdRef.current !== threadId) {
+          return;
+        }
         setThreadWorkflow(wf.workflow);
         setSettledReceipts(wf.settledReceipts ?? []);
         setLegacyRecoveryPreview(wf.legacyRecoveryPreview ?? null);
@@ -737,20 +757,27 @@ export function WorkspaceClientView({
   React.useEffect(() => {
     if (!routeThreadId) return;
     let cancelled = false;
+    const seq = ++workflowFetchSeqRef.current;
     if (initialHandoff) {
-      getThreadWorkflow(workspaceId, routeThreadId, audience)
-        .then((wf) => {
-          if (cancelled) return;
-          setThreadWorkflow(wf.workflow);
-          setSettledReceipts(wf.settledReceipts ?? []);
-          setLegacyRecoveryPreview(wf.legacyRecoveryPreview ?? null);
-          if (wf.workflow?.reviewId) {
-            setSelectedReviewId(wf.workflow.reviewId);
-          }
-        })
-        .catch(() => {
-          // Non-fatal if workflow endpoint unavailable or thread has no workflow yet
-        });
+      const lastMsg = [...initialHandoff.messages].reverse().find((m) => m.role === "assistant");
+      const lastTask = lastMsg?.presentation?.task ?? null;
+      const suppressStaleWorkflow =
+        !initialHandoff.workflow && Boolean(lastTask && NON_WORKFLOW_TASKS.has(lastTask));
+      if (!suppressStaleWorkflow) {
+        getThreadWorkflow(workspaceId, routeThreadId, audience)
+          .then((wf) => {
+            if (cancelled || seq !== workflowFetchSeqRef.current) return;
+            setThreadWorkflow(wf.workflow);
+            setSettledReceipts(wf.settledReceipts ?? []);
+            setLegacyRecoveryPreview(wf.legacyRecoveryPreview ?? null);
+            if (wf.workflow?.reviewId) {
+              setSelectedReviewId(wf.workflow.reviewId);
+            }
+          })
+          .catch(() => {
+            // Non-fatal if workflow endpoint unavailable or thread has no workflow yet
+          });
+      }
       return () => {
         cancelled = true;
       };
@@ -760,7 +787,7 @@ export function WorkspaceClientView({
       getThreadWorkflow(workspaceId, routeThreadId, audience).catch(() => null),
     ])
       .then(([detail, wf]) => {
-        if (cancelled) return;
+        if (cancelled || seq !== workflowFetchSeqRef.current) return;
         setActiveThreadId(detail.id);
         setActiveView("chat");
         const canReply = wf?.canWrite ?? detail.canReply ?? true;
@@ -773,11 +800,22 @@ export function WorkspaceClientView({
         if (detail.turns.length > 0) {
           setMessages(detail.turns.flatMap(persistedTurnToMessages));
         }
-        setThreadWorkflow(wf?.workflow ?? null);
-        setSettledReceipts(wf?.settledReceipts ?? []);
-        setLegacyRecoveryPreview(wf?.legacyRecoveryPreview ?? null);
-        if (wf?.workflow?.reviewId) {
-          setSelectedReviewId(wf.workflow.reviewId);
+        const latestTurn = detail.turns.at(-1);
+        const latestTask =
+          latestTurn?.result?.presentation?.task ?? latestTurn?.result?.task ?? null;
+        const latestIsNonWorkflow =
+          !latestTurn?.result?.workflow && Boolean(latestTask && NON_WORKFLOW_TASKS.has(latestTask));
+        if (latestIsNonWorkflow) {
+          setThreadWorkflow(null);
+          setSettledReceipts([]);
+          setLegacyRecoveryPreview(null);
+        } else {
+          setThreadWorkflow(wf?.workflow ?? null);
+          setSettledReceipts(wf?.settledReceipts ?? []);
+          setLegacyRecoveryPreview(wf?.legacyRecoveryPreview ?? null);
+          if (wf?.workflow?.reviewId) {
+            setSelectedReviewId(wf.workflow.reviewId);
+          }
         }
         setThreadLoadState({ status: "ready" });
       })
@@ -1051,14 +1089,24 @@ export function WorkspaceClientView({
               scrollToBottom(true);
             }
           });
-          if (persisted.result?.workflow !== undefined) {
-            setThreadWorkflow(persisted.result.workflow ?? null);
-            if (persisted.result.workflow?.reviewId) {
-              setSelectedReviewId(persisted.result.workflow.reviewId);
-            }
+          const turnTask = persisted.result?.presentation?.task ?? persisted.result?.task ?? null;
+          const isNonWorkflowTurn = Boolean(turnTask && NON_WORKFLOW_TASKS.has(turnTask));
+          if (isNonWorkflowTurn && !persisted.result?.workflow) {
+            // Social / help / Q&A / email turns must NEVER surface or resurrect an earlier quote panel
+            workflowFetchSeqRef.current += 1;
+            setThreadWorkflow(null);
+            setSettledReceipts([]);
             setLegacyRecoveryPreview(null);
+          } else {
+            if (persisted.result?.workflow !== undefined) {
+              setThreadWorkflow(persisted.result.workflow ?? null);
+              if (persisted.result.workflow?.reviewId) {
+                setSelectedReviewId(persisted.result.workflow.reviewId);
+              }
+              setLegacyRecoveryPreview(null);
+            }
+            void refreshThreadWorkflow(persisted.threadId, effectiveAud);
           }
-          void refreshThreadWorkflow(persisted.threadId, effectiveAud);
         }
 
         setChatThreads((prev) => [

@@ -16,6 +16,7 @@ export interface ConversationActorScope {
 }
 
 export type RequirementIntent =
+  | 'greeting'
   | 'acknowledgment'
   | 'platform_help'
   | 'workflow_clarify'
@@ -45,6 +46,7 @@ export type RequirementIntent =
   | 'general_lookup';
 
 export type TurnTask =
+  | 'greeting'
   | 'platform_help'
   | 'company_info'
   | 'support_qa'
@@ -255,6 +257,7 @@ export interface HardPredicate {
 
 export interface WholeMessageCommercialFacts {
   buyerName?: string | null;
+  buyerPhone?: string | null;
   buyerAddress?: string | null;
   buyerTaxId?: string | null;
   buyerTaxIdPlaceholder?: string | null;
@@ -286,7 +289,9 @@ export interface QuoteEditCommandIntent {
     | 'apply_discount'
     | 'replace_item'
     | 'update_payment_terms'
-    | 'update_freight';
+    | 'update_freight'
+    | 'update_buyer_details';
+  focusedLine?: boolean;
   targetOrdinal?: number | null;
   targetCode?: string | null;
   replacementCode?: string | null;
@@ -297,6 +302,11 @@ export interface QuoteEditCommandIntent {
   freightMode?: 'included' | 'chargeable' | 'waived' | 'inapplicable' | 'unresolved' | null;
   freightAmount?: string | null;
   freightCurrency?: string | null;
+  buyerName?: string | null;
+  buyerPhone?: string | null;
+  buyerEmail?: string | null;
+  buyerAddress?: string | null;
+  buyerTaxId?: string | null;
 }
 
 export interface Requirement {
@@ -323,6 +333,7 @@ export interface Requirement {
   unit?: string | null;
   shippingCharges?: string | null;
   buyerName?: string | null;
+  buyerPhone?: string | null;
   buyerAddress?: string | null;
   buyerTaxId?: string | null;
   buyerTaxIdPlaceholder?: string | null;
@@ -519,6 +530,7 @@ export interface ThreadMemoryState {
   activeResultSessionId?: string | null;
   activeWorkflowId?: string | null;
   activeReviewId?: string | null;
+  activeFocusLineId?: string | null;
   lastPendingActionId?: string | null;
   lastPendingActionKind?: WorkflowActionKind | null;
   lastTask?: TurnTask | null;

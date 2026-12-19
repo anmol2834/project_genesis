@@ -205,6 +205,23 @@ export class RfqService {
        * worker job immediately without blocking the request on S3 download / parsing / OCR.
        */
       asyncExtract?: boolean;
+      /** Whole-message commercial facts accompanying an RFQ upload (buyer name, phone, freight, etc.). */
+      messageFacts?: {
+        buyerName?: string | null;
+        buyerPhone?: string | null;
+        buyerAddress?: string | null;
+        buyerTaxId?: string | null;
+        freightCharge?: {
+          mode: 'included' | 'chargeable' | 'waived' | 'inapplicable' | 'unresolved';
+          amount?: string | null;
+          currency?: string | null;
+          taxable?: boolean;
+          payer?: 'buyer' | 'seller';
+        } | null;
+        paymentTerms?: string | null;
+        discountPct?: number | null;
+        quoteRequested?: boolean;
+      };
     },
     requestId?: string,
     canViewAll = false,
@@ -291,6 +308,7 @@ export class RfqService {
           unreadableRegions: [],
           extractedLineCount: 0,
           warnings: [],
+          ...(input.messageFacts ? { messageFacts: input.messageFacts } : {}),
         };
 
         await this.database.withTenant(
@@ -446,6 +464,7 @@ export class RfqService {
       extractedLineCount: combinedLines.length,
       warnings: allWarnings,
       documentIntelligence: mergedIntelligence,
+      ...(input.messageFacts ? { messageFacts: input.messageFacts } : {}),
     };
 
     const rfqJobId = randomUUID();
@@ -759,11 +778,23 @@ export class RfqService {
             manifest_json = EXCLUDED.manifest_json`);
       }
 
+      const existingJob = await one<{ manifest: Record<string, unknown> | null }>(
+        tx,
+        sql`SELECT manifest FROM rfq_jobs WHERE workspace_id = ${ws} AND id = ${rfqJobId}`,
+      );
+      const preservedMessageFacts =
+        existingJob?.manifest && typeof existingJob.manifest.messageFacts === 'object'
+          ? existingJob.manifest.messageFacts
+          : undefined;
+      const mergedBatchManifest = preservedMessageFacts
+        ? { ...batchManifest, messageFacts: preservedMessageFacts }
+        : batchManifest;
+
       await tx.execute(sql`
         UPDATE rfq_jobs
         SET total_regions = ${totalRegions},
             total_lines = ${combinedLines.length},
-            manifest = ${jsonb(batchManifest)},
+            manifest = ${jsonb(mergedBatchManifest)},
             updated_at = now()
         WHERE workspace_id = ${ws} AND id = ${rfqJobId}`);
     });

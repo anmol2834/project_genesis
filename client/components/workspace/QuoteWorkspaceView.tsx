@@ -24,7 +24,6 @@ import {
   addQuoteLinkedDocument,
   addQuoteNote,
   applyQuoteCommand,
-  confirmQuoteDraft,
   formatCurrencyAmount,
   getQuoteDraftPdfUrl,
   getQuoteReview,
@@ -33,8 +32,9 @@ import {
   listQuoteLinkedDocuments,
   listQuoteNotes,
   listQuoteTemplates,
-  prepareQuoteConfirmation,
+  patchQuoteReview,
   reviseQuoteReview,
+  type PrepareConfirmationResponse,
   type QuoteCommandDiff,
   type QuoteLinkedDocumentView,
   type QuoteNoteView,
@@ -42,6 +42,11 @@ import {
   type QuoteTypedCommandPayload,
   type TemplateGalleryItem,
 } from "@/lib/commercial/api";
+import {
+  extractVisibleSnapshot,
+  generateDraftPdfSafely,
+  type SnapshotDriftItem,
+} from "@/lib/commercial/generate-draft-pdf";
 import type { Audience } from "@/lib/conversations/api";
 import { useCan, useWorkspaceAccess } from "./WorkspaceAccessContext";
 import styles from "./QuoteWorkspaceView.module.css";
@@ -150,13 +155,19 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
   const [mobilePane, setMobilePane] = React.useState<"doc" | "assistant">("doc");
   const [zoom, setZoom] = React.useState<number>(100);
 
-  // Manual form state
+  // Manual form state (minimal core: client name + phone; optional details collapsible)
   const [buyerNameInput, setBuyerNameInput] = React.useState("");
+  const [buyerPhoneInput, setBuyerPhoneInput] = React.useState("");
+  const [optionalDetailsOpen, setOptionalDetailsOpen] = React.useState(false);
   const [paymentTermsInput, setPaymentTermsInput] = React.useState("");
   const [freightModeInput, setFreightModeInput] = React.useState<
     "included" | "chargeable" | "waived" | "inapplicable" | "unresolved"
   >("inapplicable");
   const [freightAmountInput, setFreightAmountInput] = React.useState("0");
+  const [snapshotDrift, setSnapshotDrift] = React.useState<{
+    diffs: SnapshotDriftItem[];
+    challenge: PrepareConfirmationResponse;
+  } | null>(null);
   const [noteInput, setNoteInput] = React.useState("");
   const [docTitleInput, setDocTitleInput] = React.useState("");
   const [docRoleInput, setDocRoleInput] = React.useState<
@@ -184,6 +195,25 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
     return { rev, preview, tplRes, docList, noteList };
   }, [workspace.id, quoteId, audience, canReadInternal]);
 
+  const syncFormFromReview = React.useCallback((rev: QuoteReviewDetail) => {
+    const bd = (rev.buyerDetails ?? {}) as Record<string, string | null | undefined>;
+    const tr = (rev.terms ?? {}) as Record<string, unknown>;
+    const fc = (tr.freightCharge ?? null) as { mode?: string; amount?: string | null } | null;
+    setBuyerNameInput(rev.buyerName ?? "");
+    setBuyerPhoneInput(String(bd.phone ?? ""));
+    setPaymentTermsInput(rev.terms?.paymentTerms ?? "");
+    const fMode =
+      fc?.mode === "included" ||
+      fc?.mode === "chargeable" ||
+      fc?.mode === "waived" ||
+      fc?.mode === "inapplicable" ||
+      fc?.mode === "unresolved"
+        ? fc.mode
+        : "inapplicable";
+    setFreightModeInput(fMode);
+    setFreightAmountInput(fc?.amount ? String(fc.amount) : "0");
+  }, []);
+
   const loadWorkspace = React.useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -195,14 +225,13 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
       setTemplates(tplRes.gallery ?? []);
       setLinkedDocs(docList);
       setNotes(noteList);
-      setBuyerNameInput(rev.buyerName ?? "");
-      setPaymentTermsInput(rev.terms?.paymentTerms ?? "");
+      syncFormFromReview(rev);
     } catch (err) {
       setError(describeApiError(err, "Unable to load quotation workspace."));
     } finally {
       setLoading(false);
     }
-  }, [fetchWorkspaceData]);
+  }, [fetchWorkspaceData, syncFormFromReview]);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -214,8 +243,7 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
         setTemplates(tplRes.gallery ?? []);
         setLinkedDocs(docList);
         setNotes(noteList);
-        setBuyerNameInput(rev.buyerName ?? "");
-        setPaymentTermsInput(rev.terms?.paymentTerms ?? "");
+        syncFormFromReview(rev);
         setError(null);
         setConflictMsg(null);
         setLoading(false);
@@ -228,7 +256,7 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
     return () => {
       cancelled = true;
     };
-  }, [fetchWorkspaceData]);
+  }, [fetchWorkspaceData, syncFormFromReview]);
 
   const runUnifiedCommand = React.useCallback(
     async (command: QuoteTypedCommandPayload, userSummary?: string) => {
@@ -244,8 +272,7 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
           command,
         });
         setReview(res.review);
-        setBuyerNameInput(res.review.buyerName ?? "");
-        setPaymentTermsInput(res.review.terms?.paymentTerms ?? "");
+        syncFormFromReview(res.review);
         const updatedPreview = await getQuoteReviewPreview(workspace.id, review.id, audience);
         setPreviewHtml(updatedPreview.html);
         if (userSummary) {
@@ -278,28 +305,128 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
         setBusy(false);
       }
     },
-    [review, workspace.id, audience],
+    [review, workspace.id, audience, syncFormFromReview],
   );
 
-  const handleConfirmDraft = async () => {
+  const hasDirtyHeader = React.useMemo(() => {
+    if (!review) return false;
+    const bd = (review.buyerDetails ?? {}) as Record<string, string | null | undefined>;
+    const tr = (review.terms ?? {}) as Record<string, unknown>;
+    const fc = (tr.freightCharge ?? null) as { mode?: string; amount?: string | null } | null;
+    const curMode = fc?.mode ?? "inapplicable";
+    const curAmt = fc?.amount ? String(fc.amount) : "0";
+    return (
+      buyerNameInput.trim() !== (review.buyerName ?? "").trim() ||
+      buyerPhoneInput.trim() !== String(bd.phone ?? "").trim() ||
+      paymentTermsInput.trim() !== String(review.terms?.paymentTerms ?? "").trim() ||
+      freightModeInput !== curMode ||
+      (freightModeInput === "chargeable" && freightAmountInput.trim() !== curAmt)
+    );
+  }, [buyerNameInput, buyerPhoneInput, freightAmountInput, freightModeInput, paymentTermsInput, review]);
+
+  /** Saves ONLY changed fields sparsely in a single atomic revision bump. */
+  const saveChangedHeaderFields = React.useCallback(async (): Promise<number | null> => {
+    if (!review) return null;
+    const bd = (review.buyerDetails ?? {}) as Record<string, string | null | undefined>;
+    const tr = (review.terms ?? {}) as Record<string, unknown>;
+    const fc = (tr.freightCharge ?? null) as { mode?: string; amount?: string | null } | null;
+    const curMode = fc?.mode ?? "inapplicable";
+    const curAmt = fc?.amount ? String(fc.amount) : "0";
+
+    const nameChanged = buyerNameInput.trim() !== (review.buyerName ?? "").trim();
+    const phoneChanged = buyerPhoneInput.trim() !== String(bd.phone ?? "").trim();
+    const termsChanged = paymentTermsInput.trim() !== String(review.terms?.paymentTerms ?? "").trim();
+    const freightChanged =
+      freightModeInput !== curMode || (freightModeInput === "chargeable" && freightAmountInput.trim() !== curAmt);
+
+    if (!nameChanged && !phoneChanged && !termsChanged && !freightChanged) {
+      return review.revision;
+    }
+
+    setBusy(true);
+    setError(null);
+    setConflictMsg(null);
+    try {
+      let latestRev = review;
+      if (nameChanged || phoneChanged || termsChanged) {
+        latestRev = await patchQuoteReview(workspace.id, latestRev.id, {
+          expectedRevision: latestRev.revision,
+          audience,
+          ...(nameChanged ? { buyerName: buyerNameInput.trim() || null } : {}),
+          ...(phoneChanged ? { buyerDetails: { phone: buyerPhoneInput.trim() || null } } : {}),
+          ...(termsChanged ? { terms: { paymentTerms: paymentTermsInput.trim() || undefined } } : {}),
+        });
+      }
+      if (freightChanged) {
+        const cmdRes = await applyQuoteCommand(workspace.id, latestRev.id, {
+          expectedRevision: latestRev.revision,
+          audience,
+          idempotencyKey: `qcmd:${latestRev.id}:${latestRev.revision}:${Date.now()}`,
+          command: {
+            kind: "update_freight",
+            freightCharge: {
+              mode: freightModeInput,
+              amount: freightModeInput === "chargeable" ? freightAmountInput.trim() || "0" : "0",
+              currency: latestRev.currency ?? "INR",
+              taxable: true,
+              payer: "buyer",
+            },
+          },
+        });
+        latestRev = cmdRes.review;
+      }
+      setReview(latestRev);
+      syncFormFromReview(latestRev);
+      const updatedPreview = await getQuoteReviewPreview(workspace.id, latestRev.id, audience);
+      setPreviewHtml(updatedPreview.html);
+      return latestRev.revision;
+    } catch (err) {
+      const msg = describeApiError(err, "Could not save quotation changes.");
+      if (/revision|conflict/i.test(msg)) setConflictMsg(msg);
+      else setError(msg);
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }, [
+    audience,
+    buyerNameInput,
+    buyerPhoneInput,
+    freightAmountInput,
+    freightModeInput,
+    paymentTermsInput,
+    review,
+    syncFormFromReview,
+    workspace.id,
+  ]);
+
+  const handleConfirmDraft = async (acceptDrift = false) => {
     if (!review) return;
     setBusy(true);
     setError(null);
     try {
-      const challenge = await prepareQuoteConfirmation(workspace.id, review.id, {
-        expectedRevision: review.revision,
-        audience,
+      const visible = extractVisibleSnapshot(review, {
+        buyerName: buyerNameInput,
+        buyerPhone: buyerPhoneInput,
       });
-      await confirmQuoteDraft(workspace.id, review.id, {
-        challengeId: challenge.challengeId,
-        expectedRevision: challenge.expectedRevision,
-        snapshotDigest: challenge.snapshotDigest,
+      const result = await generateDraftPdfSafely({
+        workspaceId: workspace.id,
+        review,
         audience,
-        idempotencyKey: `confirm:${review.id}:${review.revision}:${Date.now()}`,
+        visibleSnapshot: visible,
+        hasDirtyEdits: hasDirtyHeader,
+        flushDirtyEdits: saveChangedHeaderFields,
+        acceptPreparedDiff: acceptDrift,
+        reusedChallenge: acceptDrift ? snapshotDrift?.challenge ?? null : null,
       });
+      if (result.status === "snapshot_changed") {
+        setSnapshotDrift({ diffs: result.diffs, challenge: result.challenge });
+        return;
+      }
+      setSnapshotDrift(null);
       await loadWorkspace();
     } catch (err) {
-      setError(describeApiError(err, "Could not confirm quotation draft PDF."));
+      setError(describeApiError(err, "Could not generate draft PDF."));
     } finally {
       setBusy(false);
     }
@@ -430,10 +557,10 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
               type="button"
               className={`${styles.btn} ${styles.btnPrimary}`}
               disabled={busy || review.unresolvedDecisions.some((d) => d.severity === "blocking")}
-              onClick={() => void handleConfirmDraft()}
+              onClick={() => void handleConfirmDraft(false)}
             >
               {busy ? <Loader2 size={14} className="animate-spin" /> : <FileCheck2 size={14} />}
-              Confirm Draft PDF
+              Generate draft PDF
             </button>
           )}
 
@@ -475,6 +602,24 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
           <button type="button" className={styles.btn} onClick={() => void loadWorkspace()}>
             Reload Latest Revision
           </button>
+        </div>
+      )}
+
+      {snapshotDrift && (
+        <div className={styles.conflictBanner} role="alert">
+          <span>
+            <AlertTriangle size={14} style={{ display: "inline", marginRight: 6 }} />
+            Values changed on server:{" "}
+            {snapshotDrift.diffs.map((d) => `${d.field} (${d.expected} → ${d.actual})`).join(" · ")}
+          </span>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button type="button" className={`${styles.btn} ${styles.btnPrimary}`} disabled={busy} onClick={() => void handleConfirmDraft(true)}>
+              Accept &amp; Generate draft PDF
+            </button>
+            <button type="button" className={styles.btn} onClick={() => setSnapshotDrift(null)}>
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
@@ -571,90 +716,111 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
             {docTab === "edit" && (
               <>
                 <div className={styles.editorCard}>
-                  <h2 className={styles.editorTitle}>Buyer, Terms, Freight &amp; Template</h2>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 10 }}>
+                    <h2 className={styles.editorTitle} style={{ margin: 0 }}>Client Details</h2>
+                    <span style={{ fontSize: 12, color: buyerNameInput.trim() && buyerPhoneInput.trim() ? "#047857" : "#b45309", fontWeight: 600 }}>
+                      {buyerNameInput.trim() && buyerPhoneInput.trim()
+                        ? "Ready to generate draft PDF"
+                        : `Missing: ${[!buyerNameInput.trim() ? "client name" : null, !buyerPhoneInput.trim() ? "phone" : null].filter(Boolean).join(" & ")}`}
+                    </span>
+                  </div>
                   <div className={styles.grid2}>
                     <label className={styles.field}>
-                      <span className={styles.fieldLabel}>Buyer / Company Name</span>
+                      <span className={styles.fieldLabel}>Client Name</span>
                       <input
                         className={styles.input}
                         value={buyerNameInput}
                         onChange={(e) => setBuyerNameInput(e.target.value)}
+                        placeholder="e.g. Acme Corporation"
                       />
                     </label>
                     <label className={styles.field}>
-                      <span className={styles.fieldLabel}>Payment Terms</span>
+                      <span className={styles.fieldLabel}>Client Phone</span>
                       <input
+                        type="tel"
                         className={styles.input}
-                        value={paymentTermsInput}
-                        onChange={(e) => setPaymentTermsInput(e.target.value)}
-                        placeholder="e.g. 50% advance, 50% prior to dispatch"
+                        value={buyerPhoneInput}
+                        onChange={(e) => setBuyerPhoneInput(e.target.value)}
+                        placeholder="e.g. +91 98765 43210"
                       />
-                    </label>
-                    <label className={styles.field}>
-                      <span className={styles.fieldLabel}>Freight Treatment</span>
-                      <select
-                        className={styles.select}
-                        value={freightModeInput}
-                        onChange={(e) =>
-                          setFreightModeInput(
-                            e.target.value as "included" | "chargeable" | "waived" | "inapplicable" | "unresolved",
-                          )
-                        }
-                      >
-                        <option value="inapplicable">Not applicable</option>
-                        <option value="included">Included in price</option>
-                        <option value="chargeable">Chargeable</option>
-                        <option value="waived">Waived</option>
-                        <option value="unresolved">Unresolved (blocks total)</option>
-                      </select>
-                    </label>
-                    <label className={styles.field}>
-                      <span className={styles.fieldLabel}>Freight Amount ({review.currency ?? "INR"})</span>
-                      <input
-                        className={styles.input}
-                        value={freightAmountInput}
-                        disabled={freightModeInput !== "chargeable"}
-                        onChange={(e) => setFreightAmountInput(e.target.value)}
-                      />
-                    </label>
-                    <label className={styles.field}>
-                      <span className={styles.fieldLabel}>PDF Template (20 Layouts)</span>
-                      <select
-                        className={styles.select}
-                        value={review.templateId ?? "01-executive-letter"}
-                        onChange={(e) =>
-                          void runUnifiedCommand({ kind: "update_template", templateId: e.target.value })
-                        }
-                      >
-                        {templates.map((t) => (
-                          <option key={t.id} value={t.id}>
-                            {t.number}. {t.name} — {t.bestFit}
-                          </option>
-                        ))}
-                      </select>
                     </label>
                   </div>
+
+                  <div style={{ marginTop: 10 }}>
+                    <button
+                      type="button"
+                      className={styles.btn}
+                      onClick={() => setOptionalDetailsOpen((v) => !v)}
+                    >
+                      {optionalDetailsOpen ? "Hide optional terms, freight & template" : "Optional: Terms, Freight & PDF Template"}
+                    </button>
+                  </div>
+
+                  {optionalDetailsOpen && (
+                    <div className={styles.grid2} style={{ marginTop: 12 }}>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>Payment Terms</span>
+                        <input
+                          className={styles.input}
+                          value={paymentTermsInput}
+                          onChange={(e) => setPaymentTermsInput(e.target.value)}
+                          placeholder="e.g. 50% advance, 50% prior to dispatch"
+                        />
+                      </label>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>Freight Treatment</span>
+                        <select
+                          className={styles.select}
+                          value={freightModeInput}
+                          onChange={(e) =>
+                            setFreightModeInput(
+                              e.target.value as "included" | "chargeable" | "waived" | "inapplicable" | "unresolved",
+                            )
+                          }
+                        >
+                          <option value="inapplicable">Not applicable</option>
+                          <option value="included">Included in price</option>
+                          <option value="chargeable">Chargeable</option>
+                          <option value="waived">Waived</option>
+                          <option value="unresolved">Unresolved (blocks total)</option>
+                        </select>
+                      </label>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>Freight Amount ({review.currency ?? "INR"})</span>
+                        <input
+                          className={styles.input}
+                          value={freightAmountInput}
+                          disabled={freightModeInput !== "chargeable"}
+                          onChange={(e) => setFreightAmountInput(e.target.value)}
+                        />
+                      </label>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>PDF Template (20 Layouts)</span>
+                        <select
+                          className={styles.select}
+                          value={review.templateId ?? "01-executive-letter"}
+                          onChange={(e) =>
+                            void runUnifiedCommand({ kind: "update_template", templateId: e.target.value })
+                          }
+                        >
+                          {templates.map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {t.number}. {t.name} — {t.bestFit}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                  )}
+
                   <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
                     <button
                       type="button"
                       className={`${styles.btn} ${styles.btnPrimary}`}
-                      disabled={busy}
-                      onClick={() =>
-                        void (async () => {
-                          await runUnifiedCommand({ kind: "update_buyer", buyerName: buyerNameInput || null });
-                          await runUnifiedCommand({ kind: "update_terms", paymentTerms: paymentTermsInput });
-                          await runUnifiedCommand({
-                            kind: "update_freight",
-                            freightCharge: {
-                              mode: freightModeInput,
-                              amount: freightModeInput === "chargeable" ? freightAmountInput : "0",
-                              currency: review.currency ?? "INR",
-                            },
-                          });
-                        })()
-                      }
+                      disabled={busy || !hasDirtyHeader}
+                      onClick={() => void saveChangedHeaderFields()}
                     >
-                      Save Header &amp; Freight
+                      Save Changes
                     </button>
                   </div>
                 </div>

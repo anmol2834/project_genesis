@@ -972,11 +972,20 @@ export class QuotationsService {
     if (input.threadId) {
       await assertConversationThreadAccess(this.database, ws, input.threadId, { userId, canViewAll }, 'write');
     }
+    let rfqCarriedFacts: {
+      buyerName?: string | null;
+      buyerPhone?: string | null;
+      buyerAddress?: string | null;
+      buyerTaxId?: string | null;
+      freightCharge?: FreightChargeInput | null;
+      paymentTerms?: string | null;
+    } | null = null;
+
     if (input.rfqJobId) {
       const rfqOwner = await this.database.withTenant(ws, (tx) =>
-        one<{ created_by: string | null }>(
+        one<{ created_by: string | null; manifest: Record<string, unknown> | null }>(
           tx,
-          sql`SELECT created_by FROM rfq_jobs WHERE workspace_id = ${ws} AND id = ${input.rfqJobId}`,
+          sql`SELECT created_by, manifest FROM rfq_jobs WHERE workspace_id = ${ws} AND id = ${input.rfqJobId}`,
         ),
       );
       if (!rfqOwner) throw apiError(HttpStatus.NOT_FOUND, 'rfq_job_not_found', 'RFQ job not found.');
@@ -989,6 +998,44 @@ export class QuotationsService {
           );
         }
         throw apiError(HttpStatus.NOT_FOUND, 'rfq_job_not_found', 'RFQ job not found.');
+      }
+
+      // Idempotent RFQ -> Quote Review handoff: reuse active non-cancelled review for the same rfqJobId
+      if (!input.lines?.length) {
+        const existingReview = await this.database.withTenant(ws, (tx) =>
+          one<{ id: string }>(
+            tx,
+            sql`SELECT id FROM quote_reviews
+                WHERE workspace_id = ${ws}
+                  AND rfq_job_id = ${input.rfqJobId}
+                  AND created_by = ${userId}
+                  AND status <> 'CANCELLED'
+                ORDER BY created_at DESC
+                LIMIT 1`,
+          ),
+        );
+        if (existingReview) {
+          return this.getReview(ws, existingReview.id, effectiveAudience, { userId, canViewAll });
+        }
+      }
+
+      const mf = (rfqOwner.manifest?.messageFacts ?? null) as Record<string, unknown> | null;
+      const di = (rfqOwner.manifest?.documentIntelligence ?? null) as Record<string, unknown> | null;
+      const diClient =
+        typeof di?.clientName === 'string' && di.clientName.trim() ? di.clientName.trim() : null;
+      const diPhone =
+        Array.isArray(di?.phones) && typeof di.phones[0] === 'string' ? di.phones[0] : null;
+      const diGstin =
+        Array.isArray(di?.gstins) && typeof di.gstins[0] === 'string' ? di.gstins[0] : null;
+      if (mf || di) {
+        rfqCarriedFacts = {
+          buyerName: (typeof mf?.buyerName === 'string' ? mf.buyerName : null) ?? diClient,
+          buyerPhone: (typeof mf?.buyerPhone === 'string' ? mf.buyerPhone : null) ?? diPhone,
+          buyerAddress: typeof mf?.buyerAddress === 'string' ? mf.buyerAddress : null,
+          buyerTaxId: (typeof mf?.buyerTaxId === 'string' ? mf.buyerTaxId : null) ?? diGstin,
+          freightCharge: (mf?.freightCharge as FreightChargeInput | null | undefined) ?? null,
+          paymentTerms: typeof mf?.paymentTerms === 'string' ? mf.paymentTerms : null,
+        };
       }
     }
     const taxSettings = await this.pricing.getTaxSettings(ws);
@@ -1200,8 +1247,16 @@ export class QuotationsService {
     const activeLogo = await this.brandAssets.resolveSellerLogo(ws);
     const activeLogoId = activeLogo.status === 'present' ? activeLogo.metadata.id : null;
     const activeLogoHash = activeLogo.status === 'present' ? activeLogo.metadata.sha256 : null;
-    const initialFreight: FreightChargeInput | null = input.freightCharge ?? null;
+    const resolvedBuyerName = input.buyerName ?? rfqCarriedFacts?.buyerName ?? null;
+    const resolvedBuyerDetails = {
+      ...(rfqCarriedFacts?.buyerPhone ? { phone: rfqCarriedFacts.buyerPhone } : {}),
+      ...(rfqCarriedFacts?.buyerAddress ? { address: rfqCarriedFacts.buyerAddress } : {}),
+      ...(rfqCarriedFacts?.buyerTaxId ? { taxId: rfqCarriedFacts.buyerTaxId } : {}),
+      ...(input.buyerDetails ?? {}),
+    };
+    const initialFreight: FreightChargeInput | null = input.freightCharge ?? rfqCarriedFacts?.freightCharge ?? null;
     const initialTerms = {
+      ...(rfqCarriedFacts?.paymentTerms ? { paymentTerms: rfqCarriedFacts.paymentTerms } : {}),
       ...(input.terms ?? {}),
       ...(initialFreight ? { freightCharge: initialFreight } : {}),
     };
@@ -1246,10 +1301,10 @@ export class QuotationsService {
           .map((l) => ({ ordinal: l.ordinal, requirementText: l.requirementText, reason: l.gapReason || 'Excluded' })),
         totals: evaluatedInitial.totals,
         buyer: {
-          legalName: input.buyerName || 'Buyer',
-          country: input.buyerDetails?.country ?? null,
+          legalName: resolvedBuyerName || 'Buyer',
+          country: resolvedBuyerDetails.country ?? null,
         },
-        referenceNumber: input.buyerDetails?.referenceNumber ?? null,
+        referenceNumber: resolvedBuyerDetails.referenceNumber ?? null,
       },
       { requestedTemplateId: input.templateId, fromRfq: Boolean(input.rfqJobId) },
     );
@@ -1277,13 +1332,13 @@ export class QuotationsService {
                 seller_logo_asset_id, seller_logo_skipped, buyer_details_json, locale,
                 created_by, updated_by
               ) VALUES (
-                ${ws}, ${input.threadId ?? null}, ${input.rfqJobId ?? null}, ${input.buyerName ?? null},
+                ${ws}, ${input.threadId ?? null}, ${input.rfqJobId ?? null}, ${resolvedBuyerName},
                 ${input.buyerScope ?? null}, ${effectiveAudience}, ${evaluated.currency}, ${evaluated.reviewStatus},
                 1, ${JSON.stringify(taxSettings)}::jsonb, ${JSON.stringify(initialTerms)}::jsonb,
                 ${JSON.stringify(evaluated.unresolved)}::jsonb, ${JSON.stringify(evaluated.totals)}::jsonb,
                 ${JSON.stringify(evaluated.dependencyVersions)}::jsonb,
                 ${templatePick.selectedId}, ${templatePick.version}, ${templatePick.reason}, ${templatePick.mode},
-                ${activeLogoId}, false, ${JSON.stringify(input.buyerDetails ?? {})}::jsonb, ${input.locale ?? 'en-IN'},
+                ${activeLogoId}, false, ${JSON.stringify(resolvedBuyerDetails)}::jsonb, ${input.locale ?? 'en-IN'},
                 ${userId}, ${userId}
               ) RETURNING id`,
         );
@@ -3440,11 +3495,6 @@ export class QuotationsService {
       includedLines,
     );
 
-      const userRow = draft.createdBy
-        ? await this.database.withTenant(ws, (tx) =>
-            one<{ display_name: string | null }>(tx, sql`SELECT display_name FROM users WHERE id = ${draft.createdBy}`),
-          )
-        : null;
       const termsObj = (snap.terms as QuoteDocument['terms']) ?? {};
       const validUntil =
         termsObj.validityDays && Number.isFinite(termsObj.validityDays)
@@ -3492,7 +3542,7 @@ export class QuotationsService {
         totals,
         terms: termsObj,
         signatory: {
-          name: buyerDetails.signatoryName?.trim() || userRow?.display_name?.trim() || null,
+          name: buyerDetails.signatoryName?.trim() || null,
           title: buyerDetails.signatoryTitle?.trim() || null,
         },
       };

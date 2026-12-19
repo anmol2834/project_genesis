@@ -104,6 +104,7 @@ export const commitWorkflowActionSchema = z.object({
       buyerName: z.string().trim().max(240).nullable().optional(),
       contactName: z.string().trim().max(200).nullable().optional(),
       email: z.string().trim().max(200).nullable().optional(),
+      phone: z.string().trim().max(40).nullable().optional(),
       address: z.string().trim().max(500).nullable().optional(),
       taxId: z.string().trim().max(80).nullable().optional(),
       validityDays: z.number().int().min(1).max(365).optional(),
@@ -228,24 +229,30 @@ export class ConversationWorkflowService {
 
     const activeLines = review.lines.filter((l) => !l.excluded);
 
-    // 1b) Unaccepted substitutions or specification mismatches must be resolved before quantities/confirmation
-    const blockingIdentityOrSpec = review.unresolvedDecisions.filter(
+    // 1b) Blocking commercial safety checks (unaccepted substitutions, spec mismatch, unresolved item/price, mixed currencies, unresolved freight)
+    const blockingDecisions = review.unresolvedDecisions.filter(
       (d) =>
         d.severity === 'blocking' &&
-        (d.code === 'substitution_unaccepted' || d.code === 'specification_mismatch' || d.code === 'entity_unresolved'),
+        (d.code === 'substitution_unaccepted' ||
+          d.code === 'specification_mismatch' ||
+          d.code === 'entity_unresolved' ||
+          d.code === 'price_unresolved' ||
+          d.code === 'price_restricted' ||
+          d.code === 'mixed_currencies' ||
+          d.code === 'freight_unresolved'),
     );
-    if (blockingIdentityOrSpec.length > 0) {
+    if (blockingDecisions.length > 0) {
       const affectedLineIds = activeLines
-        .filter((l) => blockingIdentityOrSpec.some((d) => d.ordinal === l.ordinal))
+        .filter((l) => blockingDecisions.some((d) => d.ordinal === l.ordinal))
         .map((l) => l.id);
       const action = await emitAction('review_quote', review.revision, `${depVersion}:blocking`, {
-        reason: blockingIdentityOrSpec[0].code,
+        reason: blockingDecisions[0].code,
         lineIds: affectedLineIds,
         allowedChoices: ['edit_review', 'accept_substitution', 'exclude_line'],
         canSkip: false,
         reviewId: review.id,
         revision: review.revision,
-        blockingDecisions: blockingIdentityOrSpec,
+        blockingDecisions,
         totals: review.totals,
       });
       return {
@@ -295,27 +302,67 @@ export class ConversationWorkflowService {
       };
     }
 
-    // 3) Known shortfall -> dedicated decision card ("3 requested, 1 available, 2 short"), NOT a blank stock field!
-    const shortfallLines = activeLines.filter(
-      (l) => l.stockStatus === 'insufficient' && !l.shortfallResolution,
-    );
-    if (shortfallLines.length > 0 && !skipped.has(`resolve_shortfall:${depVersion}`)) {
-      const action = await emitAction('resolve_shortfall', review.revision, `${depVersion}:shortfall`, {
-          reason: 'verified_stock_below_requested',
-          lineIds: shortfallLines.map((l) => l.id),
-          allowedChoices: ['partial', 'alternative', 'other_location', 'lead_time', 'defer'],
-          canSkip: true,
-          lines: shortfallLines.map((l) => ({
-            lineId: l.id,
-            ordinal: l.ordinal,
-            entityId: l.entityId,
-            itemCode: l.itemCode,
-            itemTitle: l.itemTitle || l.requirementText,
-            quotedQuantity: l.quotedQuantity,
-            unit: l.unit,
-            location: l.location,
-            gapReason: review.unresolvedDecisions.find((u) => u.ordinal === l.ordinal && u.code === 'stock_insufficient')?.message ?? null,
-          })),
+    // 3) Stock is ADVISORY for rough quotations on physical goods only (omitted on services; never blocks with a stock form!)
+    const stockAdvisories = activeLines
+      .filter(
+        (l) =>
+          l.itemKind === 'product_variant' &&
+          (l.stockStatus === 'insufficient' ||
+            l.stockStatus === 'stale' ||
+            l.stockStatus === 'conflict_erp' ||
+            l.stockStatus === 'on_hand_only' ||
+            l.stockStatus === 'unverified'),
+      )
+      .map((l) => ({
+        lineId: l.id,
+        ordinal: l.ordinal,
+        itemCode: l.itemCode,
+        itemTitle: l.itemTitle || l.requirementText,
+        quotedQuantity: l.quotedQuantity,
+        unit: l.unit,
+        stockStatus: l.stockStatus,
+        note:
+          l.stockStatus === 'insufficient'
+            ? (review.unresolvedDecisions.find((u) => u.ordinal === l.ordinal && u.code === 'stock_insufficient')?.message ??
+              'Availability subject to confirmation (requested quantity exceeds verified stock).')
+            : 'Availability subject to confirmation.',
+      }));
+
+    // 4) Minimal personalized buyer details: require ONLY client name and client phone number (unless anonymous mode enabled)
+    const bd = (review.buyerDetails ?? {}) as Record<string, unknown>;
+    const isAnonymousQuote = bd.anonymousMode === true || bd.anonymousMode === 'true';
+    const currentBuyerName = review.buyerName?.trim() || null;
+    const currentBuyerPhone = typeof bd.phone === 'string' && bd.phone.trim() ? bd.phone.trim() : null;
+    const missingFields: Array<'buyerName' | 'phone'> = [];
+    if (!isAnonymousQuote) {
+      if (!currentBuyerName) missingFields.push('buyerName');
+      if (!currentBuyerPhone) missingFields.push('phone');
+    }
+
+    if (missingFields.length > 0 && !skipped.has(`provide_quote_details:${depVersion}`)) {
+      const action = await emitAction('provide_quote_details', review.revision, `${depVersion}:details`, {
+        reason: missingFields.length === 1 && missingFields[0] === 'phone' ? 'client_phone_missing' : 'client_details_missing',
+        lineIds: activeLines.map((l) => l.id),
+        allowedChoices: ['update_quote_details'],
+        canSkip: false,
+        reviewId: review.id,
+        revision: review.revision,
+        missingFields,
+        buyerName: currentBuyerName,
+        buyerPhone: currentBuyerPhone,
+        stockAdvisories,
+        lines: activeLines.map((l) => ({
+          lineId: l.id,
+          ordinal: l.ordinal,
+          itemCode: l.itemCode,
+          itemTitle: l.itemTitle || l.requirementText,
+          quotedQuantity: l.quotedQuantity,
+          unit: l.unit,
+          unitPrice: l.unitPrice,
+          currency: l.currency,
+          lineSubtotal: l.lineSubtotal,
+        })),
+        totals: review.totals,
       });
       return {
         workflowId,
@@ -327,70 +374,7 @@ export class ConversationWorkflowService {
       };
     }
 
-    // 4) Unknown / stale / physical-only / conflicting stock on PHYSICAL product lines only (never for services!)
-    const needsStockCheck = activeLines.filter(
-      (l) =>
-        l.itemKind === 'product_variant' &&
-        (l.stockStatus === 'stale' ||
-          l.stockStatus === 'conflict_erp' ||
-          l.stockStatus === 'on_hand_only' ||
-          l.stockStatus === 'unverified'),
-    );
-    if (needsStockCheck.length > 0 && !skipped.has(`verify_stock:${depVersion}`)) {
-      // Single bulk stock read for active decision lines (zero per-item GET fan-out!)
-      const bulkSnaps = await this.pricing.getStockSnapshotsBulk(ws, {
-        projection: effectiveAudience,
-        items: needsStockCheck
-          .filter((l) => Boolean(l.entityId))
-          .map((l) => ({
-            entityId: l.entityId!,
-            location: l.location,
-            requestedQuantity: l.quotedQuantity,
-          })),
-      });
-      const snapByKey = new Map(bulkSnaps.map((s) => [`${s.entityId}|${s.location}`, s]));
-
-      const action = await emitAction('verify_stock', review.revision, `${depVersion}:stock`, {
-          reason: needsStockCheck.some((l) => l.stockStatus === 'stale')
-            ? 'stale_stock_needs_reverification'
-            : 'unverified_stock_for_quote',
-          lineIds: needsStockCheck.map((l) => l.id),
-          allowedChoices: canVerifyStock ? ['verify_stock', 'skip'] : ['skip'],
-          canSkip: true,
-          canVerifyStock,
-          lines: needsStockCheck.map((l) => {
-            const snap = l.entityId ? snapByKey.get(`${l.entityId}|${l.location}`) : null;
-            return {
-              lineId: l.id,
-              ordinal: l.ordinal,
-              entityId: l.entityId,
-              itemCode: l.itemCode,
-              itemTitle: l.itemTitle || l.requirementText,
-              quotedQuantity: l.quotedQuantity,
-              unit: snap?.unit ?? l.unit ?? 'units',
-              location: l.location,
-              stockStatus: l.stockStatus,
-              availableQuantity: snap?.availableQuantity ?? null,
-              basis: snap?.basis ?? l.stockBasis ?? 'available_to_sell',
-              isStale: snap?.isStale ?? l.stockIsStale,
-              verifiedAt: snap?.verifiedAt ?? l.stockVerifiedAt,
-              erpConflictFlagged: snap?.erpConflictFlagged ?? false,
-              erpAuthoritativeQuantity: snap?.erpAuthoritativeQuantity ?? null,
-              stockRevision: snap?.revision ?? 0,
-            };
-          }),
-      });
-      return {
-        workflowId,
-        reviewId: review.id,
-        revision: review.revision,
-        state: 'needs_decision',
-        actionState: 'proposed',
-        nextAction: action,
-      };
-    }
-
-    // 5) Review is ready! Include conditional logo status & template recommendation right inside review_quote
+    // 5) Review is ready! Compact summary + 1-click Generate draft PDF
     const logoRes = await this.brandAssets.resolveSellerLogo(ws, review.sellerLogoAssetId);
     const shouldPromptLogo = logoRes.status === 'absent' && !review.sellerLogoSkipped && !skipped.has(`upload_logo:${depVersion}`);
     const action = await emitAction('review_quote', review.revision, `${depVersion}:review`, {
@@ -407,11 +391,14 @@ export class ConversationWorkflowService {
         logoError: logoRes.status === 'transient_error' ? logoRes.message : null,
         shouldPromptLogo,
         canUploadLogo: canUpdateLogo,
+        canVerifyStock,
         sellerLogoSkipped: review.sellerLogoSkipped,
-        buyerNameMissing: !review.buyerName,
+        buyerNameMissing: !currentBuyerName,
+        buyerPhoneMissing: !currentBuyerPhone,
         freightUnresolved: review.unresolvedDecisions.some((d) => d.code === 'freight_unresolved'),
         blockingCount: review.unresolvedDecisions.filter((d) => d.severity === 'blocking').length,
         unresolvedDecisions: review.unresolvedDecisions,
+        stockAdvisories,
         totals: review.totals,
     });
 
@@ -970,24 +957,26 @@ export class ConversationWorkflowService {
         throw apiError(HttpStatus.BAD_REQUEST, 'missing_quote_details', 'Provide quote detail fields to save.');
       }
       const d = input.quoteDetails;
+      const sparseBuyerDetails: Record<string, string | null> = {};
+      if (d.contactName !== undefined) sparseBuyerDetails.contactName = d.contactName;
+      if (d.email !== undefined) sparseBuyerDetails.email = d.email;
+      if (d.phone !== undefined) sparseBuyerDetails.phone = d.phone;
+      if (d.address !== undefined) sparseBuyerDetails.address = d.address;
+      if (d.taxId !== undefined) sparseBuyerDetails.taxId = d.taxId;
+      const sparseTerms: Record<string, string | number> = {};
+      if (d.validityDays !== undefined) sparseTerms.validityDays = d.validityDays;
+      if (d.paymentTerms !== undefined) sparseTerms.paymentTerms = d.paymentTerms;
+      if (d.deliveryTerms !== undefined) sparseTerms.deliveryTerms = d.deliveryTerms;
       await this.quotations.patchReview(ws, actor.userId, input.audience, reviewId, {
         expectedRevision: actionRow.revision,
         audience: input.audience,
-        buyerName: d.buyerName,
-        buyerDetails: {
-          contactName: d.contactName,
-          email: d.email,
-          address: d.address,
-          taxId: d.taxId,
-        },
-        terms: {
-          validityDays: d.validityDays,
-          paymentTerms: d.paymentTerms,
-          deliveryTerms: d.deliveryTerms,
-        },
-        sellerLogoSkipped: d.sellerLogoSkipped,
+        ...(d.buyerName !== undefined ? { buyerName: d.buyerName } : {}),
+        ...(Object.keys(sparseBuyerDetails).length > 0 ? { buyerDetails: sparseBuyerDetails } : {}),
+        ...(Object.keys(sparseTerms).length > 0 ? { terms: sparseTerms } : {}),
+        ...(d.sellerLogoSkipped !== undefined ? { sellerLogoSkipped: d.sellerLogoSkipped } : {}),
       });
-      receiptSummary = 'Updated quotation details.';
+      // Never embed raw phone numbers into receipts or audit metadata
+      receiptSummary = 'Saved client details.';
     }
 
     const receipt = {

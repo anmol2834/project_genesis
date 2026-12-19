@@ -426,7 +426,9 @@ export class AnswerRendererService {
     const primaryIntent = requirements[0]?.intent;
     const task: TurnTask =
       input.task ??
-      (primaryIntent === 'platform_help'
+      (primaryIntent === 'greeting'
+        ? 'greeting'
+        : primaryIntent === 'platform_help'
         ? 'platform_help'
         : primaryIntent === 'compose_email'
           ? 'compose_email'
@@ -446,6 +448,27 @@ export class AnswerRendererService {
 
     const structuredEnabled = isStructuredPresentationEnabled();
     const policyVersion = structuredEnabled ? BEHAVIOR_POLICY_VERSION : LEGACY_BEHAVIOR_POLICY_VERSION;
+
+    // 0) Pure social greeting fast path (zero retrieval, zero catalog cards, zero workflow)
+    if (task === 'greeting' || (requirements.length === 1 && requirements[0].intent === 'greeting')) {
+      const greetText =
+        input.language === 'hi'
+          ? 'नमस्ते! आज मैं आपकी कैसे मदद कर सकता हूँ?'
+          : input.language === 'hinglish'
+            ? 'Namaste! Aaj main aapki kaise madad kar sakta hoon?'
+            : 'Hi! How can I help today?';
+      return {
+        answerText: greetText,
+        text: greetText,
+        presentation: structuredEnabled
+          ? { version: 1, task: 'greeting', language: input.language, catalogMode: 'none', blocks: [{ type: 'paragraph', markdown: greetText }] }
+          : undefined,
+        usedSynthesis: false,
+        validationViolations: [],
+        policyVersion,
+        modelUsed: null,
+      };
+    }
 
     // 1) Pure acknowledgment fast path
     if (task === 'acknowledgment' || (requirements.length === 1 && requirements[0].intent === 'acknowledgment')) {
@@ -1335,6 +1358,8 @@ export class AnswerRendererService {
       .map((b) => b.entityId);
 
     const catalogMode: PresentationCatalogMode =
+      task === 'greeting' ||
+      task === 'acknowledgment' ||
       task === 'company_info' ||
       task === 'support_qa' ||
       task === 'platform_help' ||

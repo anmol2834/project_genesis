@@ -209,8 +209,11 @@ export function renderTotalsRows(totals: QuoteCanonicalTotals, locale = 'en-IN')
     rows.push(
       `<div class="t-row t-muted"><span>${esc(totals.taxLabel || 'Tax')}</span><span>Tax unconfirmed</span></div>`,
     );
+    const hasFreight = totals.freightMode === 'chargeable' && totals.freightAmount && Number(totals.freightAmount) > 0;
+    const preTaxTotal = totals.grandTotal ?? totals.subtotal;
+    const preTaxLabel = hasFreight ? 'Total (before tax)' : 'Subtotal (excl. unconfirmed tax)';
     rows.push(
-      `<div class="t-row t-grand"><span>Subtotal (excl. unconfirmed tax)</span><span class="mono">${fmtMoney(totals.subtotal, cur, locale)}</span></div>`,
+      `<div class="t-row t-grand"><span>${preTaxLabel}</span><span class="mono">${fmtMoney(preTaxTotal, cur, locale)}</span></div>`,
     );
   }
 

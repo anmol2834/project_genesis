@@ -420,6 +420,10 @@ describe('Chat Orchestration Counts & Conversational Quotation Context Probe', (
     const h = makeChatProbeHarness();
 
     h.resetCounters();
+    await h.conv.submitTurn(h.scope, { message: 'hello', attachmentIds: [], idempotencyKey: 'probe-hello-1' });
+    const greeting = h.readCounters();
+
+    h.resetCounters();
     await h.conv.submitTurn(h.scope, { message: 'How can you help me?', attachmentIds: [], idempotencyKey: 'probe-help-1' });
     const help = h.readCounters();
 
@@ -483,6 +487,8 @@ describe('Chat Orchestration Counts & Conversational Quotation Context Probe', (
     );
 
     // Performance regression budgets (vs baseline: help=21/6, price=18/5, browse=18/5+2 LLM, 3 lines=27/5)
+    expect(greeting.txExecCalls).toBeLessThanOrEqual(14);
+    expect(greeting.structuredSchemas).toEqual([]);
     expect(help.txExecCalls).toBeLessThanOrEqual(16);
     expect(help.structuredSchemas).toEqual([]);
     expect(price.txExecCalls).toBeLessThanOrEqual(14);
@@ -491,8 +497,17 @@ describe('Chat Orchestration Counts & Conversational Quotation Context Probe', (
     expect(browse.structuredSchemas).toEqual([]); // 0 LLM calls on clear catalog browse!
     expect(lines.txExecCalls).toBeLessThanOrEqual(16);
 
-    // Screenshot quotation bug regressions
+    // Screenshot quotation bug regressions + exact line & freight assertions
     expect(afterT1.createdReviewsCount).toBe(1);
+    const createdQuote = afterT1.lastReview as {
+      freightCharge?: { mode?: string; amount?: string };
+      lines?: Array<{ itemCode?: string; requestedQuantity?: string | null; quotedQuantity?: string | null }>;
+    };
+    expect(createdQuote?.lines?.[0]?.itemCode).toBe('DAHD0079');
+    expect(createdQuote?.lines?.[0]?.requestedQuantity).toBe('3');
+    expect(createdQuote?.lines?.[0]?.quotedQuantity).toBe('3');
+    expect(createdQuote?.freightCharge?.mode).toBe('chargeable');
+    expect(createdQuote?.freightCharge?.amount).toBe('1500');
     expect(t1.result?.workflow).toBeTruthy();
     expect(t2.answerText ?? '').not.toMatch(/what would you like me to create/i);
   });

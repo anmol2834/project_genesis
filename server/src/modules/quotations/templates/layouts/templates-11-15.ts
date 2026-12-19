@@ -233,11 +233,16 @@ export function render13ComparisonBrief(doc: QuoteDocument): string {
             <div>
               <div style="font-size:8px;text-transform:uppercase;color:#475569;font-weight:700;">Nominated Selection Summary (Option ${nominatedLetter})</div>
               <div class="strong" style="font-size:11.5px;">${esc(nominated.itemTitle)} (${esc(nominated.itemCode || `Option ${nominatedLetter}`)})</div>
+              ${
+                doc.totals.freightMode === 'chargeable' && doc.totals.freightAmount && Number(doc.totals.freightAmount) > 0
+                  ? `<div class="muted" style="font-size:8.8px;">${esc(doc.totals.freightLabel || 'Freight / Delivery')}: ${fmtMoney(doc.totals.freightAmount, cur, doc.locale)}</div>`
+                  : ''
+              }
               <div class="muted" style="font-size:8.8px;">Tax treatment: ${esc(doc.totals.taxConfirmed ? `${doc.totals.taxLabel} (${doc.totals.taxAmount ? fmtMoney(doc.totals.taxAmount, cur, doc.locale) : 'applicable'})` : 'Tax unconfirmed')}</div>
             </div>
             <div style="text-align:right;">
-              <div class="muted" style="font-size:8px;">Selected Option Net</div>
-              <div class="mono strong" style="font-size:16px;">${fmtMoney(nominated.lineSubtotal, cur, doc.locale)}</div>
+              <div class="muted" style="font-size:8px;">${doc.totals.freightMode === 'chargeable' && doc.totals.grandTotal ? 'Selected Total (Before Tax)' : 'Selected Option Net'}</div>
+              <div class="mono strong" style="font-size:16px;">${fmtMoney(doc.totals.freightMode === 'chargeable' && doc.totals.grandTotal ? doc.totals.grandTotal : nominated.lineSubtotal, cur, doc.locale)}</div>
             </div>
           </div>`
         : ''

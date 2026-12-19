@@ -42,6 +42,7 @@ import {
 } from "@/lib/conversations/api";
 import { conversationQueryKeys } from "@/lib/conversations/hooks";
 import {
+  createQuoteReview,
   decideQuoteApproval,
   formatCurrencyAmount,
   getQuoteDraftPdfUrl,
@@ -723,6 +724,18 @@ export function RfqQuotesCenterView() {
                     threadHref={rfq.threadId ? threadHref(rfq.threadId) : null}
                     onInspect={() => setInspectRfqId(rfq.id)}
                     onViewLinkedQuote={() => handleOpenLinkedQuote(rfq)}
+                    onPrepareQuote={async () => {
+                      try {
+                        const review = await createQuoteReview(workspaceId, {
+                          rfqJobId: rfq.id,
+                          audience,
+                        });
+                        invalidateVault();
+                        setSelectedReviewModal({ reviewId: review.id, readOnly: !rfq.isOwnJob });
+                      } catch (err) {
+                        showToast(describeApiError(err, "Could not prepare quote from this RFQ."));
+                      }
+                    }}
                     onOpenReview={(revId) =>
                       setSelectedReviewModal({ reviewId: revId, readOnly: !rfq.isOwnJob })
                     }
@@ -1095,6 +1108,7 @@ function RfqLibraryCard({
   threadHref,
   onInspect,
   onViewLinkedQuote,
+  onPrepareQuote,
   onOpenReview,
 }: {
   rfq: RfqLibraryItem;
@@ -1103,13 +1117,21 @@ function RfqLibraryCard({
   threadHref: string | null;
   onInspect: () => void;
   onViewLinkedQuote: () => void;
+  onPrepareQuote: () => Promise<void>;
   onOpenReview: (reviewId: string) => void;
 }) {
+  const [preparing, setPreparing] = React.useState(false);
   const primaryTitle =
     rfq.files.length > 0
       ? rfq.files.map((f) => f.fileName).join(", ")
       : `RFQ Batch #${rfq.id.slice(0, 8)}`;
 
+  const clientName = rfq.intelligence.clientNames[0] ?? null;
+  const unresolvedCount = rfq.clarificationCount + rfq.unmatchedCount + rfq.failedCount;
+  const linkedAmount = formatGrandTotalOrNull(
+    rfq.quoteLinkage.latestDraftGrandTotal,
+    rfq.quoteLinkage.latestDraftCurrency
+  );
   const qStatus = rfq.quoteLinkage.quotationStatus;
   const quoteBadge =
     qStatus === "quoted"
@@ -1119,7 +1141,7 @@ function RfqLibraryCard({
         }
       : qStatus === "in_review"
         ? { cls: styles.badgeViolet, label: "Quote In Review" }
-        : { cls: styles.badgeAmber, label: "No Quotation Yet" };
+        : { cls: styles.badgeAmber, label: "Awaiting Quote" };
 
   return (
     <article className={styles.recordCard}>
@@ -1130,12 +1152,18 @@ function RfqLibraryCard({
           </span>
           <div className={styles.recordTitleWrap}>
             <div className={styles.recordTitleRow}>
-              <h2 className={styles.recordTitle}>{primaryTitle}</h2>
+              <h2 className={styles.recordTitle}>{clientName ? `${clientName} — ${primaryTitle}` : primaryTitle}</h2>
             </div>
             <div className={styles.recordSubMeta}>
               <span>Uploaded {formatDisplayDate(rfq.createdAt)}</span>
               <span>·</span>
-              <span>{rfq.totalLines} lines ({rfq.verifiedCount} verified)</span>
+              <span>{rfq.verifiedCount}/{rfq.totalLines} lines matched</span>
+              {linkedAmount ? (
+                <>
+                  <span>·</span>
+                  <strong style={{ color: "var(--text-primary)" }}>{linkedAmount}</strong>
+                </>
+              ) : null}
               {!rfq.isOwnJob && rfq.createdByName ? (
                 <>
                   <span>·</span>
@@ -1158,28 +1186,19 @@ function RfqLibraryCard({
 
       <p className={styles.summaryBox}>{rfq.intelligence.shortSummary || rfq.summaryText || "RFQ batch parsed and indexed."}</p>
 
-      {/* Essential high-signal chips only (full fields inside Inspect RFQ modal) */}
-      {(rfq.intelligence.clientNames.length > 0 ||
-        rfq.intelligence.gstins.length > 0 ||
-        rfq.intelligence.emails.length > 0 ||
-        rfq.threadId) ? (
+      {/* Essential high-signal chips only (client phone & full metadata stay inside authorized Inspect RFQ detail view) */}
+      {(clientName || rfq.intelligence.gstins.length > 0 || rfq.threadId) ? (
         <div className={styles.entitiesStrip}>
-          {rfq.intelligence.clientNames.slice(0, 1).map((client) => (
-            <span key={client} className={styles.entityChip} title={client}>
+          {clientName ? (
+            <span key={clientName} className={styles.entityChip} title={clientName}>
               <Building2 size={12} aria-hidden="true" />
-              <span>{client}</span>
+              <span>{clientName}</span>
             </span>
-          ))}
+          ) : null}
           {rfq.intelligence.gstins.slice(0, 1).map((gstin) => (
             <span key={gstin} className={styles.entityChip} title="GSTIN">
               <ShieldCheck size={12} aria-hidden="true" />
               <span>{gstin}</span>
-            </span>
-          ))}
-          {rfq.intelligence.emails.slice(0, 1).map((em) => (
-            <span key={em} className={styles.entityChip} title={em}>
-              <Mail size={12} aria-hidden="true" />
-              <span>{em}</span>
             </span>
           ))}
           {rfq.threadId ? (
@@ -1205,53 +1224,68 @@ function RfqLibraryCard({
 
       <div className={styles.recordFooter}>
         <div className={styles.footerBtnGroup}>
-          <button type="button" onClick={onInspect} className={styles.smallPrimaryBtn}>
+          {rfq.quoteLinkage.latestDraftId ? (
+            <a
+              href={getQuoteDraftPdfUrl(workspaceId, rfq.quoteLinkage.latestDraftId, audience)}
+              download
+              className={styles.smallPrimaryBtn}
+            >
+              <Download size={12} aria-hidden="true" />
+              <span>Download draft</span>
+            </a>
+          ) : rfq.quoteLinkage.latestReviewId ? (
+            <button
+              type="button"
+              onClick={() => onOpenReview(rfq.quoteLinkage.latestReviewId!)}
+              className={styles.smallPrimaryBtn}
+            >
+              <ClipboardCheck size={12} aria-hidden="true" />
+              <span>Resume quote</span>
+            </button>
+          ) : unresolvedCount > 0 ? (
+            <button type="button" onClick={onInspect} className={styles.smallPrimaryBtn}>
+              <AlertCircle size={12} aria-hidden="true" />
+              <span>Resolve {unresolvedCount} {unresolvedCount === 1 ? "line" : "lines"}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={preparing || !rfq.isOwnJob || rfq.totalLines === 0}
+              onClick={() => {
+                setPreparing(true);
+                void onPrepareQuote().finally(() => setPreparing(false));
+              }}
+              className={styles.smallPrimaryBtn}
+            >
+              {preparing ? <Loader2 size={12} className="animate-spin" aria-hidden="true" /> : <ClipboardCheck size={12} aria-hidden="true" />}
+              <span>{preparing ? "Preparing…" : "Prepare quote"}</span>
+            </button>
+          )}
+
+          <button type="button" onClick={onInspect} className={styles.smallActionBtn}>
             <FileText size={12} aria-hidden="true" />
-            <span>Inspect RFQ &amp; Lines</span>
+            <span>Inspect</span>
           </button>
 
           {threadHref ? (
             <Link href={threadHref} className={styles.smallActionBtn}>
               <MessageSquare size={12} aria-hidden="true" />
-              <span>Open Thread</span>
+              <span>Thread</span>
             </Link>
           ) : null}
         </div>
 
         <div className={styles.footerBtnGroup}>
           {rfq.quoteLinkage.latestDraftId ? (
-            <>
-              <button
-                type="button"
-                onClick={onViewLinkedQuote}
-                className={styles.smallActionBtn}
-              >
-                <FileCheck2 size={12} aria-hidden="true" />
-                <span>View Linked Quote</span>
-              </button>
-              <a
-                href={getQuoteDraftPdfUrl(workspaceId, rfq.quoteLinkage.latestDraftId, audience)}
-                download
-                className={styles.smallActionBtn}
-              >
-                <Download size={12} aria-hidden="true" />
-                <span>PDF</span>
-              </a>
-            </>
-          ) : rfq.quoteLinkage.latestReviewId ? (
             <button
               type="button"
-              onClick={() => onOpenReview(rfq.quoteLinkage.latestReviewId!)}
+              onClick={onViewLinkedQuote}
               className={styles.smallActionBtn}
             >
-              <ClipboardCheck size={12} aria-hidden="true" />
-              <span>Open Review</span>
+              <FileCheck2 size={12} aria-hidden="true" />
+              <span>Linked Quote</span>
             </button>
-          ) : (
-            <span style={{ fontSize: "0.72rem", color: "var(--text-tertiary)" }}>
-              No quotation yet
-            </span>
-          )}
+          ) : null}
         </div>
       </div>
     </article>

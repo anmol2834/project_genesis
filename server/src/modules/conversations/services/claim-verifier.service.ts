@@ -151,6 +151,7 @@ export class ClaimVerifierService {
 
     try {
       switch (req.intent) {
+        case 'greeting':
         case 'acknowledgment':
         case 'platform_help':
         case 'attachment_summary':
@@ -1101,7 +1102,7 @@ export class ClaimVerifierService {
       gaps.push({
         requirementId: req.id,
         kind: 'identity_found_fact_missing',
-        message: `${avail.entity.code}: ${avail.reason}`,
+        message: `${avail.entity?.code ?? entityId}: ${avail.reason ?? 'Live sellable stock is unverified.'}`,
         retryable: false,
       });
     }

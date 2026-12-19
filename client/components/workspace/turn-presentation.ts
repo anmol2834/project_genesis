@@ -257,16 +257,21 @@ export function persistedTurnToMessages(turn: PersistedTurn): WorkspaceMessage[]
       rawBrowseItems = serverBrowseItems;
     }
   } else {
-    // Legacy turn fallback without presentation: conservative guard against hijacking emails or non-catalog prose
+    // Legacy turn fallback without presentation: conservative guard against hijacking greetings, emails, or non-catalog prose
+    const isSocialOnly = /^(?:hi+|hello+|hey+|namaste|namaskar|thanks|thank you|ok|okay|got it)[.!?,\s]*$/i.test(
+      turn.messageText.trim()
+    );
     rawBrowseItems =
-      serverBrowseItems.length > 0
-        ? serverBrowseItems
-        : !res?.workflow?.nextAction &&
-            !isLegacyEmailOrProseOnly(rawAnswer) &&
-            derivedBrowseItems.length > 0 &&
-            (derivedBrowseItems.length >= 2 || displayedEntitySet.size > 0)
-          ? derivedBrowseItems
-          : [];
+      isSocialOnly
+        ? []
+        : serverBrowseItems.length > 0
+          ? serverBrowseItems
+          : !res?.workflow?.nextAction &&
+              !isLegacyEmailOrProseOnly(rawAnswer) &&
+              derivedBrowseItems.length > 0 &&
+              (derivedBrowseItems.length >= 2 || displayedEntitySet.size > 0)
+            ? derivedBrowseItems
+            : [];
   }
 
   const browseItems: BrowseCatalogItemView[] = rawBrowseItems.map((it) => {

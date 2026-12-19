@@ -260,6 +260,7 @@ describe('Role capabilities and chat/workspace isolation', () => {
         templateVersion: '1.0.0',
         templateSelectionReason: 'default',
         buyerName: 'Acme Corp',
+        buyerDetails: { phone: '+91 98765 43210' },
         totals: { subtotal: '1000', discountTotal: '0', taxTotal: '180', grandTotal: '1180', currency: 'INR' },
         lines: [{ id: 'line-1', excluded: false, quotedQuantity: '2', itemKind: 'product_variant', stockStatus: 'available' }],
         unresolvedDecisions: [],

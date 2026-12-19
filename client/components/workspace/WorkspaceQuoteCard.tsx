@@ -5,7 +5,6 @@ import { createPortal } from "react-dom";
 import { motion } from "motion/react";
 import {
   AlertTriangle,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Download,
@@ -18,7 +17,6 @@ import {
   PackageCheck,
   RefreshCw,
   Save,
-  ShieldAlert,
   ShieldCheck,
   Trash2,
   X,
@@ -26,14 +24,12 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import type { Audience } from "@/lib/conversations/api";
 import {
-  confirmQuoteDraft,
   formatCurrencyAmount,
   getQuoteDraftPdfUrl,
   getQuoteReviewPreview,
   getSellerLogo,
   listQuoteTemplates,
   patchQuoteReview,
-  prepareQuoteConfirmation,
   removeSellerLogo,
   retryDraftPdf,
   uploadSellerLogo,
@@ -42,6 +38,11 @@ import {
   type SellerLogoResolution,
   type TemplateSelectionResponse,
 } from "@/lib/commercial/api";
+import {
+  extractVisibleSnapshot,
+  generateDraftPdfSafely,
+  type SnapshotDriftItem,
+} from "@/lib/commercial/generate-draft-pdf";
 import { commercialQueryKeys, useQuoteReview } from "@/lib/commercial/hooks";
 import { describeApiError } from "@/lib/api/errors";
 import { useCan } from "./WorkspaceAccessContext";
@@ -127,12 +128,13 @@ export function WorkspaceQuoteCard({
   const [showLogoUploaderOverride, setShowLogoUploaderOverride] = React.useState(false);
   const logoInputRef = React.useRef<HTMLInputElement | null>(null);
 
-  // Mandatory Explicit Confirmation Modal State (server challenge + digest)
-  const [confirmationChallenge, setConfirmationChallenge] = React.useState<PrepareConfirmationResponse | null>(null);
-  const [confirmChecked, setConfirmChecked] = React.useState(false);
+  // Safe 1-click Generate draft PDF state (stops with exact diff if server snapshot changed)
+  const [snapshotDrift, setSnapshotDrift] = React.useState<{
+    diffs: SnapshotDriftItem[];
+    challenge: PrepareConfirmationResponse;
+  } | null>(null);
   const [ackExclusions, setAckExclusions] = React.useState(false);
   const [confirming, setConfirming] = React.useState(false);
-  const [confirmIdempotencyKey, setConfirmIdempotencyKey] = React.useState<string | null>(null);
   const [retryingPdfDraftId, setRetryingPdfDraftId] = React.useState<string | null>(null);
 
   const loadLogo = React.useCallback(async () => {
@@ -244,40 +246,13 @@ export function WorkspaceQuoteCard({
     warrantyTermsDraft,
   ]);
 
-  /** Fields that would make the final quotation PDF incomplete if left empty. */
-  const missingFields = React.useMemo(() => {
+  /** Only client name and client phone are required for a personalized rough draft. */
+  const missingCoreBuyerFields = React.useMemo(() => {
     const out: string[] = [];
-    if (!buyerNameDraft.trim()) out.push("Buyer name");
-    if (!buyerContactDraft.trim()) out.push("Contact person");
-    if (!buyerEmailDraft.trim() && !buyerPhoneDraft.trim()) out.push("Buyer email or phone");
-    if (!buyerAddressDraft.trim()) out.push("Buyer address");
-    if (!validityDaysDraft.trim()) out.push("Validity");
-    if (!paymentTermsDraft.trim()) out.push("Payment terms");
-    if (!deliveryTermsDraft.trim()) out.push("Delivery terms");
-    if (!signatoryNameDraft.trim()) out.push("Signatory name");
+    if (!buyerNameDraft.trim()) out.push("Client name");
+    if (!buyerPhoneDraft.trim()) out.push("Client phone");
     return out;
-  }, [
-    buyerAddressDraft,
-    buyerContactDraft,
-    buyerEmailDraft,
-    buyerNameDraft,
-    buyerPhoneDraft,
-    deliveryTermsDraft,
-    paymentTermsDraft,
-    signatoryNameDraft,
-    validityDaysDraft,
-  ]);
-
-  const missingSellerFields = React.useMemo(() => {
-    const sp = review?.sellerProfile;
-    if (!sp) return [];
-    const out: string[] = [];
-    if (!sp.address?.trim()) out.push("Company address");
-    if (!sp.phone?.trim()) out.push("Company phone");
-    if (!sp.email?.trim()) out.push("Company email");
-    if (!sp.taxId?.trim()) out.push("Company GSTIN / Tax ID");
-    return out;
-  }, [review?.sellerProfile]);
+  }, [buyerNameDraft, buyerPhoneDraft]);
 
   const persistBuyerAndTermsDetails = async (silent = false): Promise<number | null> => {
     if (!review) return null;
@@ -329,18 +304,17 @@ export function WorkspaceQuoteCard({
     }
   };
 
-  // Close Preview / Confirmation Portal modals on Escape key
+  // Close Preview Portal modal on Escape key
   React.useEffect(() => {
-    if (!previewHtml && !confirmationChallenge) return;
+    if (!previewHtml) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (previewHtml) setPreviewHtml(null);
-        else if (confirmationChallenge && !confirming) setConfirmationChallenge(null);
+        setPreviewHtml(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [confirmationChallenge, confirming, previewHtml]);
+  }, [previewHtml]);
 
   const handleOpenPreview = async () => {
     if (!review || loadingPreview) return;
@@ -456,14 +430,9 @@ export function WorkspaceQuoteCard({
     setSignatoryTitleDraft(String(bd.signatoryTitle ?? ""));
     setWarrantyTermsDraft(String(tr.warrantyTerms ?? ""));
     setNotesDraft(String(tr.notes ?? ""));
-    const hasCoreMissing =
-      !review.buyerName?.trim() ||
-      !String(bd.contactName ?? "").trim() ||
-      (!String(bd.email ?? "").trim() && !String(bd.phone ?? "").trim()) ||
-      !String(bd.address ?? "").trim() ||
-      !String(tr.paymentTerms ?? "").trim();
-    if (isInitialSyncForReview && hasCoreMissing && review.drafts.length === 0) {
-      setDetailsExpanded(true);
+    // Keep optional buyer/terms drawer collapsed by default (no giant open checklist!)
+    if (isInitialSyncForReview) {
+      setDetailsExpanded(false);
     }
     const next: Record<string, { quotedQuantity: string; discountPct: number; excluded: boolean }> = {};
     for (const l of review.lines) {
@@ -539,63 +508,50 @@ export function WorkspaceQuoteCard({
     }
   };
 
-  const handleOpenVerificationModal = async () => {
-    if (!review) return;
+  const handleGenerateDraftPdf = async (acceptDrift = false) => {
+    if (!review || confirming) return;
+    setConfirming(true);
     setSaving(true);
     setSavingAction("verify_check");
     try {
-      let targetRevision = review.revision;
-      if (hasUnsavedDetails) {
-        const nextRev = await persistBuyerAndTermsDetails(true);
-        if (nextRev !== null) targetRevision = nextRev;
-      }
-      const prep = await prepareQuoteConfirmation(workspaceId, review.id, {
-        expectedRevision: targetRevision,
+      const visible = extractVisibleSnapshot(review, {
+        buyerName: buyerNameDraft,
+        buyerPhone: buyerPhoneDraft,
+      });
+      const result = await generateDraftPdfSafely({
+        workspaceId,
+        review,
         audience,
+        visibleSnapshot: visible,
+        hasDirtyEdits: hasUnsavedDetails,
+        flushDirtyEdits: () => persistBuyerAndTermsDetails(true),
+        acceptPreparedDiff: acceptDrift,
         acknowledgeUnresolvedExclusions: ackExclusions || review.lines.every((l) => !l.excluded || l.excludedAcknowledged),
+        reusedChallenge: acceptDrift ? snapshotDrift?.challenge ?? null : null,
       });
-      setConfirmationChallenge(prep);
-      setConfirmChecked(false);
-      setConfirmIdempotencyKey(`qdraft_${prep.challengeId}`);
-    } catch (err) {
-      onToast(describeApiError(err, "Cannot prepare confirmation yet — review blocking items or refreshed prices."));
-      void reviewQuery.refetch();
-    } finally {
-      setSaving(false);
-      setSavingAction(null);
-    }
-  };
-
-  const handleConfirmGenerateDraft = async () => {
-    if (!confirmationChallenge || !confirmChecked || !confirmIdempotencyKey) return;
-    setConfirming(true);
-    const challenge = confirmationChallenge;
-    try {
-      const res = await confirmQuoteDraft(workspaceId, challenge.reviewId, {
-        challengeId: challenge.challengeId,
-        expectedRevision: challenge.expectedRevision,
-        snapshotDigest: challenge.snapshotDigest,
-        idempotencyKey: confirmIdempotencyKey,
-        audience,
-      });
-      setConfirmationChallenge(null);
-      setConfirmChecked(false);
+      if (result.status === "snapshot_changed") {
+        setSnapshotDrift({ diffs: result.diffs, challenge: result.challenge });
+        onToast("Values changed on the server — review the update below before generating.");
+        return;
+      }
+      setSnapshotDrift(null);
       invalidateCommercial();
       await reviewQuery.refetch();
-      onDraftCreated?.(res.draft);
+      onDraftCreated?.(result.response.draft);
       onToast(
-        res.draft.pdfStatus === "failed"
-          ? `Quotation ${res.draft.draftCode} saved, but PDF rendering failed — click Retry PDF.`
-          : res.draft.approvalStatus === "pending_approval"
-            ? `Quotation ${res.draft.draftCode} PDF ready and sent to the Manager Approval queue.`
-            : `Quotation ${res.draft.draftCode} PDF generated and ready to download.`
+        result.response.draft.pdfStatus === "failed"
+          ? `Draft ${result.response.draft.draftCode} saved, but PDF rendering failed — click Retry PDF.`
+          : result.response.draft.approvalStatus === "pending_approval"
+            ? `Draft ${result.response.draft.draftCode} PDF ready (pending manager approval).`
+            : `Draft ${result.response.draft.draftCode} PDF ready to download.`
       );
     } catch (err) {
-      setConfirmationChallenge(null);
-      onToast(describeApiError(err, "Confirmation rejected — review updated values before retrying."));
+      onToast(describeApiError(err, "Could not generate draft PDF — review any blocking items."));
       void reviewQuery.refetch();
     } finally {
       setConfirming(false);
+      setSaving(false);
+      setSavingAction(null);
     }
   };
 
@@ -671,35 +627,62 @@ export function WorkspaceQuoteCard({
           </div>
         </div>
 
-        {/* Unresolved / warning callout */}
-        {review.unresolvedDecisions.length > 0 ? (
-          <div
-            style={{
-              borderRadius: "10px",
-              padding: "10px 12px",
-              background: blockingCount > 0 ? "var(--quote-conflict-bg)" : "var(--decision-amber-bg)",
-              border: `1px solid ${blockingCount > 0 ? "var(--quote-conflict-border)" : "var(--decision-amber-border)"}`,
-              display: "flex",
-              flexDirection: "column",
-              gap: "4px",
-              fontSize: "0.76rem",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: "6px", fontWeight: 700, color: blockingCount > 0 ? "var(--quote-conflict-fg)" : "var(--decision-amber-fg)" }}>
-              <AlertTriangle size={14} color={blockingCount > 0 ? "var(--quote-conflict-fg)" : "var(--decision-amber-accent)"} aria-hidden="true" />
-              <span>
-                {blockingCount > 0
-                  ? `${blockingCount} blocking decision(s) must be resolved or excluded before generating the quotation`
-                  : `${review.unresolvedDecisions.length} commercial condition(s) to verify`}
-              </span>
-            </div>
-            {review.unresolvedDecisions.slice(0, 6).map((item, idx) => (
-              <div key={`${item.lineId}-${idx}`} style={{ color: "var(--text-secondary)" }}>
-                • {item.message}
-              </div>
-            ))}
-          </div>
-        ) : null}
+        {/* Blocking issues shown clearly; advisory physical-goods stock shown quietly without blocking */}
+        {(() => {
+          const blockingItems = review.unresolvedDecisions.filter((u) => u.severity === "blocking");
+          const stockWarnings = review.unresolvedDecisions.filter(
+            (u) => u.severity !== "blocking" && u.code.startsWith("stock_")
+          );
+          const otherWarnings = review.unresolvedDecisions.filter(
+            (u) => u.severity !== "blocking" && !u.code.startsWith("stock_")
+          );
+          const hasPhysicalGoods = review.lines.some((l) => !l.excluded && l.itemKind === "product_variant");
+          return (
+            <>
+              {blockingItems.length > 0 ? (
+                <div
+                  style={{
+                    borderRadius: "10px",
+                    padding: "10px 12px",
+                    background: "var(--quote-conflict-bg)",
+                    border: "1px solid var(--quote-conflict-border)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "4px",
+                    fontSize: "0.76rem",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: "6px", fontWeight: 700, color: "var(--quote-conflict-fg)" }}>
+                    <AlertTriangle size={14} color="var(--quote-conflict-fg)" aria-hidden="true" />
+                    <span>{blockingItems.length} item(s) need attention before generating draft PDF</span>
+                  </div>
+                  {blockingItems.slice(0, 6).map((item, idx) => (
+                    <div key={`${item.lineId}-${idx}`} style={{ color: "var(--text-secondary)" }}>
+                      • {item.message}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+              {otherWarnings.length > 0 ? (
+                <div style={{ fontSize: "0.72rem", color: "var(--decision-amber-fg)", padding: "2px 4px" }}>
+                  {otherWarnings.slice(0, 3).map((w, i) => (
+                    <div key={`${w.lineId}-w-${i}`}>• {w.message}</div>
+                  ))}
+                </div>
+              ) : null}
+              {hasPhysicalGoods && stockWarnings.length > 0 ? (
+                <div
+                  data-testid="quote-stock-advisory"
+                  style={{ fontSize: "0.71rem", color: "var(--text-tertiary)", padding: "0 2px" }}
+                >
+                  {stockWarnings.some((w) => w.code === "stock_insufficient")
+                    ? stockWarnings.find((w) => w.code === "stock_insufficient")!.message + " (Availability subject to confirmation.)"
+                    : "Availability subject to confirmation."}
+                </div>
+              ) : null}
+            </>
+          );
+        })()}
 
         {/* Line items table */}
         <div className={styles.quoteItemsTableWrap}>
@@ -808,7 +791,7 @@ export function WorkspaceQuoteCard({
                     </span>
                   )}
 
-                  {line.entityId && !line.excluded ? (
+                  {line.entityId && !line.excluded && line.itemKind !== "service_offering" ? (
                     <button
                       type="button"
                       onClick={() =>
@@ -904,64 +887,12 @@ export function WorkspaceQuoteCard({
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
               <div>
                 <div style={{ fontWeight: 700, color: "var(--text-primary)" }}>
-                  {review.buyerName?.trim()
-                    ? `Buyer: ${review.buyerName.trim()}${buyerContactDraft.trim() ? ` · Attn: ${buyerContactDraft.trim()}` : ""}`
-                    : "Add Buyer & Quotation Details (for clean PDF header)"}
+                  {buyerNameDraft.trim() || "Client name needed"}
+                  {buyerPhoneDraft.trim() ? ` · ${buyerPhoneDraft.trim()}` : ""}
                 </div>
-                {!review.buyerName?.trim() ? (
-                  <div style={{ fontSize: "0.69rem", color: "var(--text-tertiary)" }}>
-                    Fill in buyer name, contact, address, or commercial terms so your quotation PDF is complete. Leave optional fields blank to omit them cleanly.
-                  </div>
-                ) : null}
-                {missingFields.length > 0 ? (
-                  <div
-                    data-testid="quote-missing-fields-summary"
-                    style={{ marginTop: "4px", display: "flex", flexWrap: "wrap", alignItems: "center", gap: "4px" }}
-                  >
-                    <span style={{ fontSize: "0.68rem", fontWeight: 600, color: "var(--decision-amber-fg)" }}>
-                      Missing for a complete PDF:
-                    </span>
-                    {missingFields.map((f) => (
-                      <span
-                        key={f}
-                        style={{
-                          fontSize: "0.66rem",
-                          padding: "1px 7px",
-                          borderRadius: "999px",
-                          background: "var(--decision-amber-bg)",
-                          color: "var(--decision-amber-fg)",
-                          border: "1px solid var(--decision-amber-border)",
-                        }}
-                      >
-                        {f}
-                      </span>
-                    ))}
-                  </div>
-                ) : (
-                  <div style={{ marginTop: "4px", fontSize: "0.68rem", color: "var(--quote-approved-fg)", fontWeight: 600 }}>
-                    All key buyer &amp; quotation details are filled in.
-                  </div>
-                )}
-                {missingSellerFields.length > 0 ? (
-                  <div style={{ marginTop: "4px", display: "flex", flexWrap: "wrap", alignItems: "center", gap: "4px" }}>
-                    <span style={{ fontSize: "0.68rem", fontWeight: 600, color: "var(--selected-violet-fg)" }}>
-                      Missing in Company Info:
-                    </span>
-                    {missingSellerFields.map((sf) => (
-                      <span
-                        key={sf}
-                        style={{
-                          fontSize: "0.66rem",
-                          padding: "1px 7px",
-                          borderRadius: "999px",
-                          background: "var(--selected-violet-bg)",
-                          color: "var(--selected-violet-fg)",
-                          border: "1px solid var(--selected-violet-border)",
-                        }}
-                      >
-                        {sf}
-                      </span>
-                    ))}
+                {missingCoreBuyerFields.length > 0 ? (
+                  <div style={{ marginTop: "2px", fontSize: "0.69rem", color: "var(--decision-amber-fg)" }}>
+                    Needed for draft: {missingCoreBuyerFields.join(" & ")}
                   </div>
                 ) : null}
               </div>
@@ -971,7 +902,7 @@ export function WorkspaceQuoteCard({
                 className={styles.composerToolBtn}
                 style={{ fontSize: "0.7rem", padding: "3px 9px" }}
               >
-                <span>{detailsExpanded ? "Hide fields" : "Edit buyer & terms"}</span>
+                <span>{detailsExpanded ? "Hide optional details" : "More details (optional)"}</span>
                 {detailsExpanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
               </button>
             </div>
@@ -1772,18 +1703,64 @@ export function WorkspaceQuoteCard({
               {canGenerateDraft && !editing ? (
                 <button
                   type="button"
-                  disabled={saving || blockingCount > 0}
-                  onClick={() => void handleOpenVerificationModal()}
+                  disabled={saving || confirming || blockingCount > 0}
+                  onClick={() => void handleGenerateDraftPdf(false)}
+                  data-testid="generate-draft-pdf-btn"
                   className={styles.sendActionBtn}
                   style={blockingCount > 0 ? { opacity: 0.5, cursor: "not-allowed" } : undefined}
                 >
-                  {savingAction === "verify_check" ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <ShieldCheck size={14} aria-hidden="true" />}
-                  <span>{savingAction === "verify_check" ? "Verifying Snapshot…" : "Verify & Generate Quote PDF"}</span>
+                  {confirming ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <ShieldCheck size={14} aria-hidden="true" />}
+                  <span>{confirming ? "Generating draft PDF…" : "Generate draft PDF"}</span>
                 </button>
               ) : null}
               </>
               )}
             </div>
+
+            {snapshotDrift ? (
+              <div
+                data-testid="snapshot-drift-banner"
+                role="alert"
+                style={{
+                  borderRadius: "10px",
+                  padding: "10px 12px",
+                  background: "var(--decision-amber-bg)",
+                  border: "1px solid var(--decision-amber-border)",
+                  color: "var(--decision-amber-fg)",
+                  fontSize: "0.74rem",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "6px",
+                }}
+              >
+                <strong>Values updated on the server since your last view:</strong>
+                {snapshotDrift.diffs.map((d) => (
+                  <div key={d.field}>
+                    • <strong>{d.field}:</strong> {d.expected} → <strong>{d.actual}</strong>
+                  </div>
+                ))}
+                <div style={{ display: "flex", gap: "8px", marginTop: "2px" }}>
+                  <button
+                    type="button"
+                    disabled={confirming}
+                    onClick={() => void handleGenerateDraftPdf(true)}
+                    className={styles.sendActionBtn}
+                    style={{ fontSize: "0.73rem", padding: "5px 12px" }}
+                  >
+                    Accept updated values &amp; Generate draft PDF
+                  </button>
+                  <button
+                    type="button"
+                    disabled={confirming}
+                    onClick={() => setSnapshotDrift(null)}
+                    className={styles.composerToolBtn}
+                    style={{ fontSize: "0.73rem" }}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            ) : null}
           </div>
         ) : null}
 
@@ -1863,220 +1840,6 @@ export function WorkspaceQuoteCard({
           </div>
         ) : null}
       </div>
-
-      {/* Mandatory Explicit Human Verification Modal (Portal to document.body so header & sidebars are blurred/dimmed behind backdrop) */}
-      {confirmationChallenge && typeof document !== "undefined"
-        ? createPortal(
-            <div
-              role="dialog"
-              aria-modal="true"
-              aria-label="Verify and Generate Quotation"
-              onClick={(e) => {
-                if (e.target === e.currentTarget && !confirming) {
-                  setConfirmationChallenge(null);
-                }
-              }}
-              style={{
-                position: "fixed",
-                inset: 0,
-                zIndex: 9999,
-                background: "rgba(15, 23, 42, 0.68)",
-                backdropFilter: "blur(6px)",
-                WebkitBackdropFilter: "blur(6px)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                padding: "16px",
-              }}
-            >
-              <div
-                style={{
-                  width: "100%",
-                  maxWidth: "560px",
-                  maxHeight: "90vh",
-                  overflowY: "auto",
-                  borderRadius: "18px",
-                  background: "var(--surface-card-elevated)",
-                  border: "1px solid var(--border-default)",
-                  boxShadow: "0 24px 64px rgba(15, 23, 42, 0.35)",
-                  padding: "20px",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "12px",
-                  fontSize: "0.82rem",
-                  color: "var(--text-primary)",
-                }}
-              >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: "8px", fontWeight: 700, fontSize: "0.96rem" }}>
-                    <ShieldAlert size={18} color="var(--selected-violet-accent)" aria-hidden="true" />
-                    <span>Verify &amp; Confirm Quotation</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmationChallenge(null)}
-                    aria-label="Close confirmation dialog"
-                    style={{ background: "none", border: "none", cursor: "pointer", padding: "4px", borderRadius: "6px" }}
-                  >
-                    <X size={16} />
-                  </button>
-                </div>
-
-                <div style={{ fontSize: "0.76rem", color: "var(--text-secondary)" }}>
-                  Review this server snapshot before generating the final quotation PDF. Generating the quotation does{" "}
-                  <strong>not</strong> send it to a buyer, reserve stock, or place an order.
-                </div>
-
-                <div
-                  style={{
-                    borderRadius: "10px",
-                    background: "var(--surface-sheet-muted, #f8fafc)",
-                    padding: "10px 12px",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: "4px",
-                    fontSize: "0.76rem",
-                  }}
-                >
-                  <div>
-                    <strong>Buyer:</strong> {confirmationChallenge.snapshot.buyerName || "Not set (omitted from PDF)"} ·{" "}
-                    <strong>Scope:</strong> {confirmationChallenge.snapshot.effectiveAudience}
-                  </div>
-                  <div>
-                    <strong>Included Lines:</strong> {confirmationChallenge.snapshot.includedLines.length} ·{" "}
-                    <strong>Excluded Lines:</strong> {confirmationChallenge.snapshot.excludedLines.length}
-                  </div>
-                  <div>
-                    <strong>Subtotal:</strong>{" "}
-                    {formatCurrencyAmount(
-                      confirmationChallenge.snapshot.totals.subtotal,
-                      confirmationChallenge.snapshot.currency
-                    )}{" "}
-                    · <strong>Tax:</strong>{" "}
-                    {confirmationChallenge.snapshot.totals.taxConfirmed
-                      ? `${confirmationChallenge.snapshot.totals.taxLabel} (${formatCurrencyAmount(
-                          confirmationChallenge.snapshot.totals.taxAmount,
-                          confirmationChallenge.snapshot.currency
-                        )})`
-                      : "Tax unconfirmed"}
-                  </div>
-                  <div>
-                    <strong>Grand Total:</strong>{" "}
-                    {formatCurrencyAmount(
-                      confirmationChallenge.snapshot.totals.grandTotal ?? confirmationChallenge.snapshot.totals.subtotal,
-                      confirmationChallenge.snapshot.currency
-                    )}
-                  </div>
-                  <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.7rem", color: "var(--text-tertiary)" }}>
-                    Revision r{confirmationChallenge.expectedRevision} · Digest {confirmationChallenge.snapshotDigest.slice(0, 16)}
-                  </div>
-                </div>
-
-                {missingFields.length > 0 ? (
-                  <div
-                    style={{
-                      padding: "8px 10px",
-                      borderRadius: "8px",
-                      background: "var(--decision-amber-bg)",
-                      border: "1px solid var(--decision-amber-border)",
-                      color: "var(--decision-amber-fg)",
-                      fontSize: "0.73rem",
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: "8px",
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <span>
-                      <strong>Optional PDF fields left blank:</strong> {missingFields.join(", ")}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setConfirmationChallenge(null);
-                        setDetailsExpanded(true);
-                      }}
-                      className={styles.composerToolBtn}
-                      style={{ fontSize: "0.7rem", padding: "2px 8px" }}
-                    >
-                      Fill missing info
-                    </button>
-                  </div>
-                ) : null}
-
-                {confirmationChallenge.approvalPolicy.required ? (
-                  <div
-                    style={{
-                      padding: "8px 10px",
-                      borderRadius: "8px",
-                      background: "var(--selected-violet-bg)",
-                      border: "1px solid var(--selected-violet-border)",
-                      color: "var(--selected-violet-fg)",
-                      fontSize: "0.75rem",
-                    }}
-                  >
-                    <strong>Manager Approval Required:</strong> {confirmationChallenge.approvalPolicy.reason}
-                  </div>
-                ) : null}
-
-                {/* Deliberate unchecked confirmation — never preselected */}
-                <label style={{ display: "flex", alignItems: "flex-start", gap: "8px", cursor: "pointer", fontSize: "0.78rem" }}>
-                  <input
-                    type="checkbox"
-                    checked={confirmChecked}
-                    onChange={(e) => setConfirmChecked(e.target.checked)}
-                    style={{ marginTop: "3px" }}
-                  />
-                  <span>
-                    I have verified the items, quantities, prices, stock statuses, tax status, and omissions above, and I confirm generating the final quotation PDF.
-                  </span>
-                </label>
-
-                {confirming ? (
-                  <ProxiPilotThinkingLoader
-                    variant="compact"
-                    label="Generating your final Quotation PDF…"
-                    sublabel="Locking verified snapshot & rendering clean A4 layout"
-                  />
-                ) : null}
-
-                <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", paddingTop: "6px" }}>
-                  <button
-                    type="button"
-                    disabled={confirming}
-                    onClick={() => {
-                      setConfirmationChallenge(null);
-                      setEditing(true);
-                    }}
-                    className={styles.composerToolBtn}
-                  >
-                    <span>Edit</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={confirming}
-                    onClick={() => setConfirmationChallenge(null)}
-                    className={styles.composerToolBtn}
-                  >
-                    <span>Cancel</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!confirmChecked || confirming}
-                    onClick={() => void handleConfirmGenerateDraft()}
-                    className={styles.sendActionBtn}
-                    style={!confirmChecked || confirming ? { opacity: 0.5, cursor: "not-allowed" } : undefined}
-                  >
-                    {confirming ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <CheckCircle2 size={14} aria-hidden="true" />}
-                    <span>{confirming ? "Generating Quote PDF…" : "Verify & Generate Quote PDF"}</span>
-                  </button>
-                </div>
-              </div>
-            </div>,
-            document.body
-          )
-        : null}
 
       {/* Lightweight Sandboxed HTML Template Preview Modal (Portal to document.body — dims header, left & right panels, click backdrop to close) */}
       {previewHtml && typeof document !== "undefined"

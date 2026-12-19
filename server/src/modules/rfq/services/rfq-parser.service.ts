@@ -348,8 +348,16 @@ export class RfqParserService {
         continue;
       }
 
-      // Single-cell section heading row inside a BOQ/RFQ table (e.g. "SECTION A: ELECTRICAL")
-      if (nonEmpty.length === 1 && nonEmpty[0].display.length <= 100 && !/\d{3,}/.test(nonEmpty[0].display) && !codeCol) {
+      // Single-cell section heading row inside a multi-column BOQ/RFQ table (e.g. "SECTION A: ELECTRICAL")
+      // Never treat a 1-column description list or a row containing an order quantity ("Sensor tap 2 qty") as a heading!
+      if (
+        cols.length > 1 &&
+        nonEmpty.length === 1 &&
+        nonEmpty[0].display.length <= 100 &&
+        !/\d{3,}/.test(nonEmpty[0].display) &&
+        !codeCol &&
+        extractQuantity(nonEmpty[0].display) === null
+      ) {
         currentSharedHeading = nonEmpty[0].display.trim();
         continue;
       }

@@ -764,6 +764,25 @@ export class ConversationService {
         await emitEvent('progress', `Queuing ${ctx.attachmentIds.length} attached RFQ file(s)`, { requirementId: req.id });
         const attStarted = Date.now();
         try {
+          const cf = req.commercialFacts ?? null;
+          const rfqFreight =
+            cf?.freightMode
+              ? {
+                  mode: cf.freightMode,
+                  amount: cf.freightAmount ?? (cf.freightMode === 'chargeable' ? req.shippingCharges ?? '0' : '0'),
+                  currency: cf.freightCurrency ?? 'INR',
+                  taxable: true,
+                  payer: 'buyer' as const,
+                }
+              : req.shippingCharges
+                ? {
+                    mode: 'chargeable' as const,
+                    amount: req.shippingCharges,
+                    currency: 'INR',
+                    taxable: true,
+                    payer: 'buyer' as const,
+                  }
+                : null;
           const rfqJob = await this.rfq.createFromAttachments(ws, scope.actorId, {
             attachmentIds: ctx.attachmentIds,
             threadId: ctx.threadId,
@@ -771,6 +790,20 @@ export class ConversationService {
             effectiveAudience: scope.effectiveAudience,
             idempotencyKey: `turn-rfq:${ctx.turnId}:${ctx.attachmentIds.join(',')}`,
             asyncExtract: true,
+            ...(cf || rfqFreight || req.buyerName || req.buyerPhone
+              ? {
+                  messageFacts: {
+                    buyerName: cf?.buyerName ?? req.buyerName ?? null,
+                    buyerPhone: cf?.buyerPhone ?? req.buyerPhone ?? null,
+                    buyerAddress: cf?.buyerAddress ?? req.buyerAddress ?? null,
+                    buyerTaxId: cf?.buyerTaxId ?? req.buyerTaxId ?? null,
+                    freightCharge: rfqFreight,
+                    paymentTerms: cf?.paymentTerms ?? null,
+                    discountPct: cf?.discountPct ?? null,
+                    quoteRequested: /\b(?:quot(?:e|ation)|estimate|proforma|price)\b/i.test(ctx.message),
+                  },
+                }
+              : {}),
           });
           rfqJobId = rfqJob.id;
           rfqSummary =
@@ -1176,34 +1209,28 @@ export class ConversationService {
             : undefined;
 
       const buyerName = commercialFacts?.buyerName ?? requirements.find((r) => r.buyerName)?.buyerName ?? null;
+      const buyerPhone = commercialFacts?.buyerPhone ?? requirements.find((r) => r.buyerPhone)?.buyerPhone ?? null;
       const buyerAddress = commercialFacts?.buyerAddress ?? requirements.find((r) => r.buyerAddress)?.buyerAddress ?? null;
       const buyerTaxId = commercialFacts?.buyerTaxId ?? requirements.find((r) => r.buyerTaxId)?.buyerTaxId ?? null;
       const buyerTaxIdPlaceholder =
         commercialFacts?.buyerTaxIdPlaceholder ?? requirements.find((r) => r.buyerTaxIdPlaceholder)?.buyerTaxIdPlaceholder ?? null;
 
+      const initialBuyerDetails: Record<string, string | null> = {};
+      if (buyerPhone) initialBuyerDetails.phone = buyerPhone;
+      if (buyerAddress) initialBuyerDetails.address = buyerAddress;
+      if (buyerTaxId) initialBuyerDetails.taxId = buyerTaxId; // NEVER stores placeholder like XXXXXXXX as verified!
+
       const review = await this.quotations.createReview(ws, scope.actorId, scope.effectiveAudience, {
         threadId: ctx.threadId,
         audience: scope.effectiveAudience,
         buyerName,
-        ...(buyerAddress || buyerTaxId
-          ? {
-              buyerDetails: {
-                address: buyerAddress,
-                taxId: buyerTaxId, // NEVER stores placeholder like XXXXXXXX as verified!
-              },
-            }
-          : {}),
+        ...(Object.keys(initialBuyerDetails).length > 0 ? { buyerDetails: initialBuyerDetails } : {}),
         ...(freightCharge ? { freightCharge } : {}),
         lines: reviewLines,
-        ...(shippingCharge || commercialFacts?.paymentTerms
+        ...(commercialFacts?.paymentTerms
           ? {
               terms: {
-                ...(commercialFacts?.paymentTerms ? { paymentTerms: commercialFacts.paymentTerms } : {}),
-                ...(shippingCharge
-                  ? {
-                      deliveryTerms: `Requested shipping / freight charges: ${freightCharge?.currency ?? 'INR'} ${shippingCharge}.`,
-                    }
-                  : {}),
+                paymentTerms: commercialFacts.paymentTerms,
               },
             }
           : {}),
@@ -1228,28 +1255,70 @@ export class ConversationService {
         { turnId: ctx.turnId },
       );
 
-      const lineSummary = review.lines
-        .map((l) => `- **${l.itemTitle ?? l.itemCode ?? l.requirementText}** (${l.itemCode ?? '—'}) · Qty: ${l.quotedQuantity ?? 'missing'}${l.unit ? ` ${l.unit}` : ''}${l.lineSubtotal ? ` · ${l.currency ?? ''} ${l.lineSubtotal}` : ''}`)
-        .join('\n');
-      const detailNotes: string[] = [];
-      if (buyerName) detailNotes.push(`- **Buyer:** ${buyerName}${buyerAddress ? ` · ${buyerAddress}` : ''}`);
-      if (buyerTaxId) detailNotes.push(`- **Buyer Tax ID:** ${buyerTaxId}`);
-      if (buyerTaxIdPlaceholder) {
-        detailNotes.push(`- **Tax ID unverified:** \`${buyerTaxIdPlaceholder}\` looks like a placeholder and was NOT saved as a verified GSTIN/Tax ID. Provide a real GSTIN if required.`);
+      const fmtBriefAmt = (amt: string | null | undefined, cur: string | null | undefined): string => {
+        if (!amt) return '—';
+        const num = Number(amt);
+        const code = (cur || 'INR').toUpperCase();
+        const formatted = Number.isFinite(num)
+          ? new Intl.NumberFormat(code === 'INR' ? 'en-IN' : 'en-US', { maximumFractionDigits: 2 }).format(num)
+          : amt;
+        return code === 'INR' ? `₹${formatted}` : `${code} ${formatted}`;
+      };
+      const curCode = review.totals?.currency ?? freightCharge?.currency ?? 'INR';
+      const totalAmt = review.totals?.grandTotal ?? review.totals?.subtotal ?? null;
+      const taxSuffix = review.totals?.taxConfirmed ? ' incl. tax' : ' before tax';
+      const freightNote =
+        freightCharge?.mode === 'chargeable' && freightCharge.amount
+          ? `Including ${fmtBriefAmt(freightCharge.amount, freightCharge.currency ?? curCode)} shipping, `
+          : freightCharge?.mode === 'included'
+            ? 'With shipping included, '
+            : freightCharge?.mode === 'waived'
+              ? 'With shipping waived, '
+              : '';
+      const placeholderNote = buyerTaxIdPlaceholder
+        ? ` (Note: \`${buyerTaxIdPlaceholder}\` looks like a placeholder and was not saved as a verified Tax ID.)`
+        : '';
+
+      const missingBuyer =
+        workflowContract.nextAction?.kind === 'provide_quote_details'
+          ? ((workflowContract.nextAction.payload?.missingFields as string[] | undefined) ?? [])
+          : [];
+      const nextStepQuestion =
+        workflowContract.nextAction?.kind === 'enter_quantities'
+          ? 'Please enter the quantity for the line(s) below.'
+          : missingBuyer.length === 1 && missingBuyer[0] === 'phone'
+            ? "What's the client's phone number?"
+            : missingBuyer.length === 1 && missingBuyer[0] === 'buyerName'
+              ? "What's the client's name?"
+              : missingBuyer.length >= 2
+                ? "What's the client's name and phone number?"
+                : workflowContract.nextAction?.kind === 'review_quote'
+                  ? 'Everything is ready — click **Generate draft PDF** below when you want to create the draft.'
+                  : 'Please resolve the highlighted item below to continue.';
+
+      if (review.lines.length === 1) {
+        const l0 = review.lines[0];
+        const qtyPart = l0.quotedQuantity ? `${l0.quotedQuantity} × ` : '';
+        const itemLabel = l0.itemCode ?? l0.itemTitle ?? l0.requirementText;
+        const forBuyer = buyerName ? ` for ${buyerName}` : '';
+        const totalSentence = totalAmt
+          ? `${freightNote}the total is ${fmtBriefAmt(totalAmt, curCode)}${taxSuffix}.`
+          : '';
+        directResponseText = `I’ve added ${qtyPart}${itemLabel}${forBuyer}. ${totalSentence}${placeholderNote} ${nextStepQuestion}`
+          .replace(/\s+/g, ' ')
+          .trim();
+      } else {
+        const lineSummary = review.lines
+          .map(
+            (l) =>
+              `- **${l.itemTitle ?? l.itemCode ?? l.requirementText}** (${l.itemCode ?? '—'}) · Qty: ${l.quotedQuantity ?? 'missing'}${l.unit ? ` ${l.unit}` : ''}${l.lineSubtotal ? ` · ${fmtBriefAmt(l.lineSubtotal, l.currency ?? curCode)}` : ''}`,
+          )
+          .join('\n');
+        const totalLine = totalAmt
+          ? `\n\n${freightNote ? `${freightNote[0].toUpperCase()}${freightNote.slice(1)}` : ''}Total: **${fmtBriefAmt(totalAmt, curCode)}**${taxSuffix}.`
+          : '';
+        directResponseText = `I’ve added **${review.lines.length} items**${buyerName ? ` for **${buyerName}**` : ''}:\n\n${lineSummary}${totalLine}${placeholderNote}\n\n${nextStepQuestion}`;
       }
-      if (freightCharge?.mode === 'chargeable' && freightCharge.amount) {
-        detailNotes.push(`- **Freight / Delivery:** ${freightCharge.currency ?? 'INR'} ${freightCharge.amount} (applied once to totals)`);
-      } else if (freightCharge?.mode === 'included' || freightCharge?.mode === 'waived') {
-        detailNotes.push(`- **Freight / Delivery:** ${freightCharge.mode}`);
-      }
-      const extraBlock = detailNotes.length > 0 ? `\n${detailNotes.join('\n')}\n` : '';
-      directResponseText =
-        `Prepared your quotation review with **${review.lines.length} line${review.lines.length === 1 ? '' : 's'}** retained:\n\n${lineSummary}${extraBlock}\n\n` +
-        (workflowContract.nextAction?.kind === 'resolve_shortfall'
-          ? 'Some lines exceed verified available stock — choose how to handle the shortfall below.'
-          : workflowContract.nextAction?.kind === 'verify_stock'
-            ? 'Review or skip stock verification below, then add any missing buyer details and proceed to final confirmation.'
-            : 'Inspect totals, fill any missing quotation details, choose a PDF design, and click **Verify & Generate Quote PDF** when ready.');
     } else if (isQuoteDiscovery) {
       // Phase 2: "Create a quotation for 10 air curtains, 2 metre models"
       // Preserve the quote task, requested quantity, and dimensional filter, and offer matching models when ambiguous!
@@ -1310,7 +1379,51 @@ export class ConversationService {
           .getReview(ws, ctx.memory.activeReviewId, scope.effectiveAudience, actorScope)
           .catch(() => null);
         if (activeRev) {
-          if (cmd.kind === 'update_quantity') {
+          if (cmd.kind === 'update_buyer_details') {
+            const sparseBuyerDetails: Record<string, string | null> = {};
+            const buyerChanged =
+              Boolean(cmd.buyerName) &&
+              Boolean(activeRev.buyerName) &&
+              cmd.buyerName!.trim().toLowerCase() !== activeRev.buyerName!.trim().toLowerCase();
+            if (buyerChanged) {
+              // When buyer identity changes cleanly, clear stale unrelated buyer details unless explicitly provided now
+              sparseBuyerDetails.contactName = null;
+              sparseBuyerDetails.email = cmd.buyerEmail ?? null;
+              sparseBuyerDetails.address = cmd.buyerAddress ?? null;
+              sparseBuyerDetails.taxId = cmd.buyerTaxId ?? null;
+            }
+            if (cmd.buyerPhone) sparseBuyerDetails.phone = cmd.buyerPhone;
+            if (cmd.buyerEmail) sparseBuyerDetails.email = cmd.buyerEmail;
+            if (cmd.buyerAddress) sparseBuyerDetails.address = cmd.buyerAddress;
+            if (cmd.buyerTaxId) sparseBuyerDetails.taxId = cmd.buyerTaxId;
+
+            const updated = await this.quotations.patchReview(ws, scope.actorId, scope.effectiveAudience, activeRev.id, {
+              expectedRevision: activeRev.revision,
+              audience: scope.effectiveAudience,
+              ...(cmd.buyerName ? { buyerName: cmd.buyerName } : {}),
+              ...(Object.keys(sparseBuyerDetails).length > 0 ? { buyerDetails: sparseBuyerDetails } : {}),
+            });
+            workflowContract = await this.workflows.computeContractForReview(
+              ws,
+              ctx.threadId,
+              updated.id,
+              scope.effectiveAudience,
+              scope.capabilities,
+              { turnId: ctx.turnId },
+            );
+            const stillMissing =
+              workflowContract.nextAction?.kind === 'provide_quote_details'
+                ? ((workflowContract.nextAction.payload?.missingFields as string[] | undefined) ?? [])
+                : [];
+            if (stillMissing.includes('buyerName')) {
+              directResponseText = 'Saved the phone number. What’s the client’s name?';
+            } else if (stillMissing.includes('phone')) {
+              directResponseText = `Updated client name to **${updated.buyerName}**. What’s the client’s phone number?`;
+            } else {
+              directResponseText = `Saved client details${updated.buyerName ? ` for **${updated.buyerName}**` : ''}. Your draft is ready — click **Generate draft PDF** below when you're ready.`;
+            }
+          } else if (cmd.kind === 'update_quantity') {
+            const activeUnexcluded = activeRev.lines.filter((l) => !l.excluded);
             const targetLine = cmd.targetOrdinal
               ? activeRev.lines.find((l) => l.ordinal === cmd.targetOrdinal)
               : cmd.targetCode
@@ -1321,7 +1434,13 @@ export class ConversationService {
                       metaReqCode?.toLowerCase() === cmd.targetCode!.toLowerCase()
                     );
                   })
-                : null;
+                : cmd.focusedLine
+                  ? (ctx.memory.activeFocusLineId
+                      ? activeUnexcluded.find((l) => l.id === ctx.memory.activeFocusLineId)
+                      : activeUnexcluded.length === 1
+                        ? activeUnexcluded[0]
+                        : null)
+                  : null;
             if (targetLine && cmd.newQuantity) {
               const prevQty = targetLine.quotedQuantity ?? targetLine.requestedQuantity ?? '—';
               const prevTotal = activeRev.totals?.grandTotal ?? '—';
@@ -1346,10 +1465,12 @@ export class ConversationService {
               );
               const refreshedLine = updated.lines.find((l) => l.id === targetLine.id);
               directResponseText =
-                `Updated line #${targetLine.ordinal} (**${targetLine.itemCode ?? targetLine.itemTitle}**): ` +
-                `quantity **${prevQty} → ${cmd.newQuantity}** (all other ${updated.lines.length - 1} line(s) preserved).\n` +
+                `Updated **${targetLine.itemCode ?? targetLine.itemTitle}** quantity **${prevQty} → ${cmd.newQuantity}**` +
+                `${updated.lines.length > 1 ? ` (other ${updated.lines.length - 1} line(s) preserved)` : ''}.\n` +
                 `- Line subtotal: ${refreshedLine?.currency ?? ''} ${refreshedLine?.lineSubtotal ?? '—'}\n` +
                 `- Quotation total: ${updated.totals?.currency ?? ''} ${prevTotal} → **${updated.totals?.grandTotal ?? '—'}**`;
+            } else if (cmd.focusedLine && activeUnexcluded.length > 1) {
+              directResponseText = `Which line should I update to **${cmd.newQuantity}**? Reply with the item code or line number (1–${activeUnexcluded.length}).`;
             }
           } else if (cmd.kind === 'apply_discount' && typeof cmd.discountPct === 'number') {
             const prevTotal = activeRev.totals?.grandTotal ?? '—';
@@ -1394,6 +1515,11 @@ export class ConversationService {
             directResponseText = `Updated payment terms: **${prevTerms}** → **${cmd.paymentTerms}** (all ${updated.lines.length} line(s) preserved, revision r${updated.revision}).`;
           } else if (cmd.kind === 'update_freight' && cmd.freightMode) {
             const prevTotal = activeRev.totals?.grandTotal ?? '—';
+            const existingDelivery = typeof activeRev.terms?.deliveryTerms === 'string' ? activeRev.terms.deliveryTerms : null;
+            const cleanedDelivery =
+              existingDelivery && /^Requested shipping \/ freight charges:/i.test(existingDelivery.trim())
+                ? null
+                : existingDelivery;
             const updated = await this.quotations.patchReview(ws, scope.actorId, scope.effectiveAudience, activeRev.id, {
               expectedRevision: activeRev.revision,
               audience: scope.effectiveAudience,
@@ -1404,6 +1530,14 @@ export class ConversationService {
                 taxable: true,
                 payer: 'buyer',
               },
+              ...(cleanedDelivery !== existingDelivery
+                ? {
+                    terms: {
+                      ...activeRev.terms,
+                      deliveryTerms: cleanedDelivery ?? undefined,
+                    },
+                  }
+                : {}),
             });
             workflowContract = await this.workflows.computeContractForReview(
               ws,

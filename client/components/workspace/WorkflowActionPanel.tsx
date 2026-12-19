@@ -91,6 +91,8 @@ export function WorkflowActionPanel({
   const [shortfallChoiceMap, setShortfallChoiceMap] = React.useState<
     Record<string, { choice: "partial" | "alternative" | "other_location" | "lead_time" | "defer"; partialQty: string; location: string }>
   >({});
+  const [clientNameInput, setClientNameInput] = React.useState("");
+  const [clientPhoneInput, setClientPhoneInput] = React.useState("");
   const [pdfStatus, setPdfStatus] = React.useState<DraftPdfStatusView | null>(null);
 
   const currentActionKey = action ? `${action.id}:${workflow?.revision ?? 0}` : null;
@@ -120,6 +122,9 @@ export function WorkflowActionPanel({
         const init: Record<string, { choice: "partial" | "alternative" | "other_location" | "lead_time" | "defer"; partialQty: string; location: string }> = {};
         for (const l of lines) init[l.lineId] = { choice: "partial", partialQty: l.quotedQuantity ?? "", location: "" };
         setShortfallChoiceMap(init);
+      } else if (action.kind === "provide_quote_details") {
+        setClientNameInput(String(action.payload.buyerName ?? ""));
+        setClientPhoneInput(String(action.payload.buyerPhone ?? ""));
       } else if (action.kind === "download_draft_pdf") {
         const draftId = String(action.payload.draftId ?? "");
         if (draftId) {
@@ -832,7 +837,162 @@ export function WorkflowActionPanel({
         </section>
       ) : null}
 
-      {/* 5) INLINE COLLABORATIVE QUOTE REVIEW (Template Picker + Conditional Logo + Verify & Generate Quote PDF) */}
+      {/* 4b) MINIMAL CLIENT DETAILS (1-field phone OR 2-field client name + phone) */}
+      {action?.kind === "provide_quote_details" && workflow ? (
+        (() => {
+          const missingFields = (action.payload.missingFields as string[] | undefined) ?? ["buyerName", "phone"];
+          const needsName = missingFields.includes("buyerName");
+          const needsPhone = missingFields.includes("phone");
+          const lines =
+            (action.payload.lines as Array<{
+              lineId: string;
+              itemCode?: string | null;
+              itemTitle?: string | null;
+              quotedQuantity?: string | null;
+              unit?: string | null;
+              lineSubtotal?: string | null;
+              currency?: string | null;
+            }>) ?? [];
+          const advisories =
+            (action.payload.stockAdvisories as Array<{ lineId: string; itemCode?: string | null; note: string }>) ?? [];
+          const totals = action.payload.totals as
+            | {
+                currency?: string | null;
+                subtotal?: string | null;
+                freightMode?: string | null;
+                freightAmount?: string | null;
+                grandTotal?: string | null;
+                taxConfirmed?: boolean;
+              }
+            | undefined;
+          const canSubmitDetails =
+            (!needsName || clientNameInput.trim().length >= 2) &&
+            (!needsPhone || clientPhoneInput.replace(/\D/g, "").length >= 7);
+
+          const submitDetails = async (e: React.FormEvent) => {
+            e.preventDefault();
+            if (!canSubmitDetails || isMutatingLocked) return;
+            setBusy(true);
+            setErrorMsg(null);
+            try {
+              const res = await commitWorkflowAction(workspaceId, threadId, action.id, {
+                expectedRevision: workflow.revision,
+                audience,
+                decision: "update_quote_details",
+                quoteDetails: {
+                  ...(needsName ? { buyerName: clientNameInput.trim() } : {}),
+                  ...(needsPhone ? { phone: clientPhoneInput.trim() } : {}),
+                },
+              });
+              onWorkflowUpdated(res.workflow);
+              onToast("Client details saved — ready to generate draft PDF.");
+            } catch (err) {
+              const msg = describeApiError(err, "Could not save client details.");
+              setErrorMsg(msg);
+              onToast(msg);
+            } finally {
+              setBusy(false);
+            }
+          };
+
+          return (
+            <form
+              onSubmit={(e) => void submitDetails(e)}
+              data-testid="workflow-provide-quote-details"
+              className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)] shadow-[var(--shadow-xs)]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-card-subtle)] px-3.5 py-2.5">
+                <div className="text-xs font-semibold text-[var(--text-primary)]">
+                  {needsName && needsPhone
+                    ? "Client details for your draft quote"
+                    : needsPhone
+                      ? "Client phone number"
+                      : "Client name"}
+                </div>
+                {totals?.grandTotal ? (
+                  <span className="font-mono text-[11px] font-semibold text-[var(--text-secondary)]">
+                    {totals.currency === "INR" ? "₹" : `${totals.currency ?? ""} `}
+                    {Number(totals.grandTotal).toLocaleString(totals.currency === "INR" ? "en-IN" : "en-US")}
+                    {totals.taxConfirmed ? "" : " before tax"}
+                  </span>
+                ) : null}
+              </div>
+
+              {lines.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-[var(--border-subtle)] bg-[var(--surface-sheet-muted)] px-3.5 py-2 text-[11px] text-[var(--text-secondary)]">
+                  {lines.slice(0, 3).map((l) => (
+                    <span key={l.lineId}>
+                      <strong className="text-[var(--text-primary)]">{l.quotedQuantity ?? "—"}</strong> ×{" "}
+                      <span className="font-mono">{l.itemCode || l.itemTitle}</span>
+                    </span>
+                  ))}
+                  {lines.length > 3 ? <span>+{lines.length - 3} more</span> : null}
+                  {totals?.freightMode === "chargeable" && totals.freightAmount ? (
+                    <span>
+                      · Shipping: {totals.currency === "INR" ? "₹" : `${totals.currency ?? ""} `}
+                      {totals.freightAmount}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+
+              <div className="flex flex-wrap items-end gap-2.5 px-3.5 py-3">
+                {needsName ? (
+                  <label className="flex min-w-[180px] flex-1 flex-col gap-1">
+                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">Client name</span>
+                    <input
+                      type="text"
+                      required
+                      disabled={isMutatingLocked}
+                      value={clientNameInput}
+                      onChange={(e) => setClientNameInput(e.target.value)}
+                      placeholder="e.g. Acme Corporation"
+                      data-testid="inline-client-name-input"
+                      className="h-9 w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-input)] px-3 text-xs text-[var(--text-primary)] outline-none focus:border-indigo-500"
+                    />
+                  </label>
+                ) : null}
+
+                {needsPhone ? (
+                  <label className="flex min-w-[180px] flex-1 flex-col gap-1">
+                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">Client phone</span>
+                    <input
+                      type="tel"
+                      required
+                      disabled={isMutatingLocked}
+                      value={clientPhoneInput}
+                      onChange={(e) => setClientPhoneInput(e.target.value)}
+                      placeholder="e.g. +91 98765 43210"
+                      data-testid="inline-client-phone-input"
+                      className="h-9 w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-input)] px-3 text-xs text-[var(--text-primary)] outline-none focus:border-indigo-500"
+                    />
+                  </label>
+                ) : null}
+
+                <button
+                  type="submit"
+                  disabled={isMutatingLocked || !canSubmitDetails}
+                  data-testid="inline-client-details-submit"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[var(--text-primary,#111827)] px-4 text-xs font-semibold text-[var(--surface-card,#ffffff)] disabled:opacity-40"
+                >
+                  {busy ? <Loader2 size={12} className="animate-spin" /> : null}
+                  <span>Continue</span>
+                  <ArrowRight size={12} />
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 pb-2.5 text-[10.5px] text-[var(--text-tertiary)]">
+                <span>You can also reply directly in chat.</span>
+                {advisories.length > 0 ? <span>Availability subject to confirmation.</span> : null}
+              </div>
+
+              {errorMsg ? <div className="px-3.5 pb-2.5 text-xs text-red-600">{errorMsg}</div> : null}
+            </form>
+          );
+        })()
+      ) : null}
+
+      {/* 5) INLINE COLLABORATIVE QUOTE REVIEW (Compact Summary + 1-Click Generate Draft PDF) */}
       {action?.kind === "review_quote" && workflow?.reviewId ? (
         <WorkspaceQuoteCard
           userId={userId}
@@ -892,7 +1052,7 @@ export function WorkflowActionPanel({
               </span>
               <div>
                 <div className="text-xs font-bold text-[var(--text-primary)]">
-                  {pdfStatus.approvalStatus === "pending_approval" ? "Quotation PDF (Pending Approval)" : "Final Quotation PDF"} ·{" "}
+                  {pdfStatus.approvalStatus === "pending_approval" ? "Draft Quotation PDF (Pending Approval)" : "Draft Quotation PDF"} ·{" "}
                   <span className="font-mono">{pdfStatus.draftCode}</span> (v{pdfStatus.versionNumber})
                 </div>
                 <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
@@ -923,7 +1083,7 @@ export function WorkflowActionPanel({
                   className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800"
                 >
                   <Download size={13} aria-hidden="true" />
-                  <span>Download Quotation PDF</span>
+                  <span>Download Draft PDF</span>
                 </a>
               ) : pdfStatus.pdfStatus === "failed" ? (
                 <button
