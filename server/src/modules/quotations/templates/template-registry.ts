@@ -3,7 +3,7 @@
  * compatibility validation, deterministic intelligent selector, and lightweight
  * static SVG thumbnail metadata (never triggers 20 live PDF renders per request).
  */
-import type { QuoteDocument, QuoteTemplateId } from './quote-document.model.js';
+import type { QuoteDocument, QuotePartyBlock, QuoteTemplateId } from './quote-document.model.js';
 import { isIssuedCommercialDocument } from './template-primitives.js';
 import {
   render01ExecutiveLetter,
@@ -446,16 +446,35 @@ export interface TemplateSelectionResult {
   version: string;
   mode: 'auto' | 'user_selected';
   reason: string;
+  signals: string[];
   alternatives: QuoteTemplateId[];
   gallery: TemplateCompatibilityHint[];
 }
 
+export type TemplateSelectionDocumentInput = Pick<
+  QuoteDocument,
+  'includedLines' | 'excludedLines' | 'totals' | 'incoterms' | 'referenceNumber' | 'buyer'
+> & {
+  seller?: Partial<QuotePartyBlock> | null;
+  shipTo?: Partial<QuotePartyBlock> | null;
+  projectTitle?: string | null;
+  terms?: Partial<QuoteDocument['terms']> | null;
+  portOfLoading?: string | null;
+  portOfDischarge?: string | null;
+};
+
 /**
- * Deterministic, compatibility-first template selection engine (Section 8).
- * Zero LLM calls required for normal quotation formatting.
+ * Enterprise, compatibility-first autonomous template selection engine.
+ *
+ * Inspects the full commercial structure of the final quotation (offering mix,
+ * line cardinality, billing model, tax verification & registration IDs,
+ * multi-site destinations, staged dispatch / freight, cross-border / Incoterms,
+ * RFQ compliance & tender scope, technical specs, volume tiers, alternatives,
+ * and header formality) to deterministically pick the optimal A4 layout out of
+ * 20 distinct templates with zero LLM latency and zero hardcoded business logic.
  */
 export function selectQuoteTemplate(
-  doc: Pick<QuoteDocument, 'includedLines' | 'excludedLines' | 'totals' | 'incoterms' | 'referenceNumber' | 'buyer'>,
+  doc: TemplateSelectionDocumentInput,
   opts?: {
     requestedTemplateId?: string | null;
     fromRfq?: boolean;
@@ -463,60 +482,245 @@ export function selectQuoteTemplate(
 ): TemplateSelectionResult {
   const lines = doc.includedLines;
   const lineCount = lines.length;
-  const uniqueSites = new Set(lines.map((l) => l.siteName?.trim()).filter(Boolean));
-  const hasServices = lines.some((l) => l.itemKind === 'service_offering');
-  const hasProducts = lines.some((l) => l.itemKind !== 'service_offering');
-  const hasHourly = lines.some((l) => /hour|hr|day|tm/i.test(l.billingBasis ?? ''));
-  const hasRecurring = lines.some((l) => /month|annual|year|subscri|retainer|seat/i.test(l.billingBasis ?? ''));
-  const hasRental = lines.some((l) => Boolean(l.rentalStartDate || l.securityDeposit || /rent|hire/i.test(l.billingBasis ?? '')));
-  const hasAmc = lines.some((l) => /amc|maintenance|support\s+coverage/i.test(`${l.itemTitle} ${l.billingBasis ?? ''}`));
-  const hasMilestones = lines.some((l) => Boolean(l.phaseName || l.milestonePct));
-  const hasTiers = lines.some((l) => Boolean(l.tierBreaks && l.tierBreaks.length > 0));
-  const hasDispatchLots = lines.some((l) => Boolean(l.dispatchLot || l.dispatchDate));
-  const hasCompliance = Boolean(opts?.fromRfq || lines.some((l) => Boolean(l.buyerRef || l.complianceStatus)));
-  const hasSpecs = lines.some((l) => Boolean(l.requestedSpec || l.offeredSpec));
-  const isInternational = Boolean(
-    doc.incoterms || (doc.totals.currency && doc.totals.currency !== 'INR' && doc.buyer.country && !/india/i.test(doc.buyer.country)),
+  const excludedCount = doc.excludedLines.length;
+  const allLineText = lines
+    .map((l) => `${l.itemTitle ?? ''} ${l.requirementText ?? ''} ${l.billingBasis ?? ''} ${l.unit ?? ''}`)
+    .join(' ');
+  const termsText = [
+    doc.terms?.paymentTerms ?? '',
+    doc.terms?.deliveryTerms ?? '',
+    doc.terms?.warrantyTerms ?? '',
+    doc.terms?.notes ?? '',
+    doc.projectTitle ?? '',
+    doc.referenceNumber ?? '',
+  ].join(' ');
+
+  // 1) Offering mix (products vs services vs hybrid supply + install)
+  const serviceTitleRe =
+    /\b(install(?:ation)?|commission(?:ing)?|setup|deployment|consulting|advisory|design|branding|development|audit|training|inspection|calibration|repair|service|labor|labour|manpower|engineering\s+services?)\b/i;
+  const isLineService = (l: QuoteDocument['includedLines'][number]) =>
+    l.itemKind === 'service_offering' ||
+    (/hour|hr|day|visit|month|retainer|seat|user|tm/i.test(l.billingBasis ?? '') && !l.itemCode) ||
+    (l.itemKind !== 'product_variant' && serviceTitleRe.test(`${l.itemTitle} ${l.requirementText}`));
+
+  const serviceLines = lines.filter(isLineService);
+  const productLines = lines.filter((l) => !isLineService(l));
+  const hasServices = serviceLines.length > 0;
+  const hasProducts = productLines.length > 0;
+  const hasInstallOrCommissioning =
+    hasProducts &&
+    (hasServices ||
+      lines.some((l) => /\b(install(?:ation)?|commission(?:ing)?|site\s+work|erection|mounting|cabling|labor|labour)\b/i.test(`${l.itemTitle} ${l.requirementText}`)) ||
+      /\b(supply\s*(?:&|and)\s*install|installation\s+included|commissioning\s+included)\b/i.test(termsText));
+
+  // 2) Multi-site / Multi-location
+  const uniqueSites = new Set(
+    lines
+      .flatMap((l) => [
+        l.siteName?.trim() || null,
+        l.location && l.location.trim().toLowerCase() !== 'default' ? l.location.trim() : null,
+      ])
+      .filter((x): x is string => Boolean(x)),
   );
-  const hasDetailedTax = Boolean(doc.totals.taxConfirmed && lines.some((l) => Boolean(l.hsnSacCode)));
+  const isMultiSite = uniqueSites.size > 1;
+
+  const normTokens = (s: string | null | undefined) => (s ?? '').replace(/[_-]+/g, ' ');
+
+  // 3) Specialized commercial models
+  const hasRental =
+    lines.some((l) =>
+      Boolean(
+        l.rentalStartDate ||
+          l.rentalEndDate ||
+          l.securityDeposit ||
+          /\b(rent|rental|hire|lease|leasing)\b/i.test(`${normTokens(l.billingBasis)} ${normTokens(l.itemTitle)} ${normTokens(l.requirementText)}`),
+      ),
+    ) || Boolean(doc.totals.refundableDepositTotal && Number(doc.totals.refundableDepositTotal) > 0);
+
+  const hasRecurring = lines.some((l) =>
+    /\b(month|monthly|quarter|quarterly|annual|annually|yearly|year|subscri(?:ption|be)|retainer|saas|per\s+seat|per\s+user|license|licence)\b/i.test(
+      `${normTokens(l.billingBasis)} ${normTokens(l.unit)} ${normTokens(l.itemTitle)}`,
+    ),
+  );
+
+  const hasAmc =
+    lines.some((l) =>
+      /\b(amc|annual\s+maintenance|preventive\s+maintenance|support\s+coverage|maintenance\s+contract|sla\s+support|camc)\b/i.test(
+        `${normTokens(l.itemTitle)} ${normTokens(l.requirementText)} ${normTokens(l.billingBasis)}`,
+      ),
+    ) || /\b(annual\s+maintenance|amc|preventive\s+maintenance|sla\s+coverage)\b/i.test(termsText);
+
+  const hasHourlyOrDaily = lines.some((l) =>
+    /\b(hour|hourly|hrs?|per\s+hour|day|daily|man\s+day|per\s+day|t\s*&\s*m|time\s+and\s+materials?)\b/i.test(
+      `${normTokens(l.billingBasis)} ${normTokens(l.unit)}`,
+    ),
+  );
+
+  const milestonePctHits = (doc.terms?.paymentTerms ?? '').match(/\b\d{1,3}\s*%/g) ?? [];
+  const hasMilestones =
+    lines.some((l) => Boolean(l.phaseName || l.milestonePct)) ||
+    milestonePctHits.length >= 2 ||
+    /\b(phase\s*[1-9]|milestone\s*[1-9]|staged\s+payment|tranche)\b/i.test(termsText);
+
+  const hasAlternatives = lines.some((l) => Boolean(l.optionGroup || l.isAlternativeExcludedFromTotal));
+  const hasTiers = lines.some((l) => Boolean(l.tierBreaks && l.tierBreaks.length > 0));
+
+  const hasSeparateShipTo = Boolean(
+    doc.shipTo?.address?.trim() &&
+      doc.shipTo.address.trim().toLowerCase() !== (doc.buyer.address ?? '').trim().toLowerCase(),
+  );
+  const hasDispatchPlan =
+    lines.some((l) => Boolean(l.dispatchLot || l.dispatchDate)) ||
+    /\b(dispatch\s+(?:plan|schedule|lot)|staged\s+(?:delivery|fulfillment|shipment)|lot\s*[1-9]|batch\s+delivery|partial\s+shipments?)\b/i.test(
+      termsText,
+    ) ||
+    (hasSeparateShipTo && doc.totals.freightMode === 'chargeable');
+
+  // 4) Cross-border / International
+  const sellerCountry = doc.seller?.country?.trim().toLowerCase() || '';
+  const buyerCountry = doc.buyer.country?.trim().toLowerCase() || '';
+  const foreignBuyer = Boolean(
+    buyerCountry && ((sellerCountry && buyerCountry !== sellerCountry) || (!sellerCountry && !/india/i.test(buyerCountry))),
+  );
+  const hasIncotermText = /\b(fob|cif|cfr|exw|ddp|dap|fca|cpt|cip|incoterms?|export\s+packing|port\s+of\s+loading|bill\s+of\s+lading)\b/i.test(
+    `${doc.incoterms ?? ''} ${termsText}`,
+  );
+  const isInternational = Boolean(
+    doc.incoterms ||
+      doc.portOfLoading ||
+      doc.portOfDischarge ||
+      hasIncotermText ||
+      (foreignBuyer && doc.totals.currency && doc.totals.currency.toUpperCase() !== 'INR'),
+  );
+
+  // 5) RFQ Compliance & Large Tender Dossier
+  const isTender =
+    lineCount >= 25 ||
+    (Boolean(opts?.fromRfq) && lineCount >= 18) ||
+    /\b(tender|rfp|nit\b|bid\s+(?:no|number|dossier|submission)|boq\s+bid)\b/i.test(termsText);
+  const hasCompliance = Boolean(
+    (opts?.fromRfq && (lineCount >= 4 || excludedCount > 0)) ||
+      lines.some((l) => Boolean(l.buyerRef || l.complianceStatus)),
+  );
+
+  // 6) Tax-detailed B2B commercial offer
+  const hasTaxComponents = Boolean(doc.totals.taxBreakdown && doc.totals.taxBreakdown.length > 0);
+  const hasHsnSac = lines.some((l) => Boolean(l.hsnSacCode));
+  const hasBothTaxIds = Boolean(doc.buyer.taxId?.trim() && doc.seller?.taxId?.trim());
+  const hasConfirmedTaxAmount = Boolean(doc.totals.taxConfirmed && doc.totals.taxAmount && Number(doc.totals.taxAmount) > 0);
+  const isTaxDetailedB2B =
+    !isInternational &&
+    doc.totals.taxConfirmed &&
+    (hasHsnSac || hasTaxComponents || hasBothTaxIds || (Boolean(doc.buyer.taxId?.trim()) && hasConfirmedTaxAmount));
+
+  // 7) Technical specs & Creative/Studio proposals
+  const hasExplicitSpecs = lines.some((l) => Boolean(l.requestedSpec || l.offeredSpec));
+  const techSpecSignals = (
+    allLineText.match(/\b(\d+\s*(?:w|kw|v|vac|hz|rpm|db|mm|cm|m3\/h|cfm|psi|bar|ip\d{2}|ss\s*304|ss\s*316|kva|amp|mah))\b/gi) ?? []
+  ).length;
+  const hasRichTechnicalSpecs = hasExplicitSpecs || (hasProducts && lineCount >= 3 && techSpecSignals >= 4);
+
+  const isCreativeStudio =
+    hasServices &&
+    !hasProducts &&
+    !hasAmc &&
+    !hasRecurring &&
+    !hasHourlyOrDaily &&
+    lineCount <= 16 &&
+    /\b(brand(?:ing)?|creative|design|ui\/?ux|website|campaign|video|shoot|identity|copywriting|studio|interior|architectural|custom\s+build)\b/i.test(
+      `${allLineText} ${termsText}`,
+    );
+
+  // 8) Formality signal (executive formal letter vs crisp visual product spotlight)
+  const hasFormalHeaderContext = Boolean(
+    doc.projectTitle?.trim() ||
+      doc.referenceNumber?.trim() ||
+      doc.buyer.contactName?.trim() ||
+      doc.buyer.address?.trim() ||
+      (doc.terms?.paymentTerms?.trim() && doc.terms?.validityDays),
+  );
+  const hasBulkWholesale = lineCount >= 10 && !isTender;
+
+  const detectedSignals: string[] = [];
+  if (isTender) detectedSignals.push(`large bid/tender (${lineCount} lines)`);
+  if (hasCompliance) detectedSignals.push('RFQ compliance traceability');
+  if (isInternational) detectedSignals.push('cross-border / international terms');
+  if (isMultiSite) detectedSignals.push(`${uniqueSites.size} delivery sites`);
+  if (hasRental) detectedSignals.push('equipment rental schedule');
+  if (hasRecurring) detectedSignals.push('recurring / subscription billing');
+  if (hasAmc) detectedSignals.push('AMC / maintenance coverage');
+  if (hasInstallOrCommissioning) detectedSignals.push('combined product supply & installation');
+  if (hasHourlyOrDaily && hasServices) detectedSignals.push('time & materials rate ledger');
+  if (hasMilestones) detectedSignals.push('phased milestones');
+  if (hasAlternatives) detectedSignals.push('mutually exclusive option comparison');
+  if (hasTiers) detectedSignals.push('quantity tier breaks');
+  if (hasDispatchPlan) detectedSignals.push('staged dispatch / shipping destination');
+  if (isTaxDetailedB2B) detectedSignals.push('verified B2B tax breakdown');
+  if (hasRichTechnicalSpecs) detectedSignals.push('technical specifications');
+  if (isCreativeStudio) detectedSignals.push('custom creative/studio deliverables');
+  if (hasBulkWholesale) detectedSignals.push(`high-SKU catalog (${lineCount} lines)`);
 
   const scored: TemplateCompatibilityHint[] = QUOTE_TEMPLATE_REGISTRY.map((tpl) => {
     let compatible = true;
     let incompatibilityReason: string | null = null;
     let score = 10;
 
+    // Hard structural compatibility gates
     if (lineCount > tpl.maxRecommendedLines) {
       compatible = false;
       incompatibilityReason = `Designed for up to ${tpl.maxRecommendedLines} line(s); this quote has ${lineCount}.`;
-    }
-    if (uniqueSites.size > 1 && !tpl.supportsMultiSite && lineCount > 10) {
-      score -= 10;
     }
     if (hasServices && !hasProducts && !tpl.supportsServices) {
       compatible = false;
       incompatibilityReason = 'Tailored for physical product supply rather than service engagements.';
     }
 
-    // Domain-aware deterministic scoring
-    if (tpl.id === '10-rfq-compliance' && hasCompliance) score += 45;
-    if (tpl.id === '20-tender-dossier' && lineCount >= 25) score += 38;
-    if (tpl.id === '02-precision-ledger' && lineCount >= 12) score += 42;
-    if (tpl.id === '11-multiple-sites' && uniqueSites.size > 1) score += 48;
-    if (tpl.id === '09-supply-install' && hasProducts && hasServices) score += 46;
-    if (tpl.id === '18-international-offer' && isInternational) score += 46;
-    if (tpl.id === '17-tax-breakdown' && (hasDetailedTax || doc.totals.taxConfirmed)) score += hasDetailedTax ? 40 : 22;
-    if (tpl.id === '15-rental-schedule' && hasRental) score += 50;
-    if (tpl.id === '14-time-materials' && hasHourly && hasServices) score += 44;
-    if (tpl.id === '07-recurring-plans' && hasRecurring) score += 46;
-    if (tpl.id === '08-maintenance-coverage' && hasAmc) score += 46;
-    if (tpl.id === '06-milestone-proposal' && hasMilestones) score += 44;
-    if (tpl.id === '12-quantity-tiers' && hasTiers) score += 45;
-    if (tpl.id === '16-dispatch-plan' && hasDispatchLots) score += 42;
-    if (tpl.id === '04-technical-schedule' && hasSpecs) score += 36;
-    if (tpl.id === '05-service-scope' && hasServices && !hasProducts) score += 38;
-    if (tpl.id === '03-product-spotlight' && hasProducts && !hasServices && lineCount >= 1 && lineCount <= 3) score += 30;
-    if (tpl.id === '01-executive-letter' && lineCount <= 8) score += 26;
-    if (tpl.id === '19-studio-proposal' && hasServices && lineCount <= 10) score += 20;
+    // Strict guardrails preventing specialized layouts from winning on ordinary quotes
+    if (tpl.id === '13-comparison-brief' && !hasAlternatives) score -= 50;
+    if (tpl.id === '15-rental-schedule' && !hasRental) score -= 50;
+    if (tpl.id === '07-recurring-plans' && !hasRecurring) score -= 50;
+    if (tpl.id === '08-maintenance-coverage' && !hasAmc) score -= 45;
+    if (tpl.id === '12-quantity-tiers' && !hasTiers) score -= 45;
+    if (tpl.id === '18-international-offer' && !isInternational) score -= 45;
+    if (tpl.id === '11-multiple-sites' && !isMultiSite) score -= 45;
+    if (tpl.id === '16-dispatch-plan' && !hasDispatchPlan) score -= 35;
+    if (isInternational && !tpl.supportsInternational) score -= 45;
+    if (isMultiSite && !tpl.supportsMultiSite && lineCount > 8) score -= 18;
+
+    // Weighted multi-signal scoring across all 20 distinct layouts
+    if (tpl.id === '15-rental-schedule' && hasRental) score += 62;
+    if (tpl.id === '13-comparison-brief' && hasAlternatives) score += 60;
+    if (tpl.id === '12-quantity-tiers' && hasTiers) score += 58;
+    if (tpl.id === '18-international-offer' && isInternational) score += 58;
+    if (tpl.id === '11-multiple-sites' && isMultiSite) score += 56;
+    if (tpl.id === '20-tender-dossier' && isTender) score += 55;
+    if (tpl.id === '10-rfq-compliance' && hasCompliance) score += isTender ? 44 : 52;
+    if (tpl.id === '07-recurring-plans' && hasRecurring && !hasAmc) score += 54;
+    if (tpl.id === '08-maintenance-coverage' && hasAmc) score += 58;
+    if (tpl.id === '09-supply-install' && hasInstallOrCommissioning) score += 52;
+    if (tpl.id === '14-time-materials' && hasHourlyOrDaily && hasServices) score += 50;
+    if (tpl.id === '06-milestone-proposal' && hasMilestones) score += hasServices ? 48 : 42;
+    if (tpl.id === '16-dispatch-plan' && hasDispatchPlan) score += 48;
+    if (tpl.id === '17-tax-breakdown' && isTaxDetailedB2B) {
+      score += hasHsnSac || hasBothTaxIds ? 47 : 40;
+    } else if (tpl.id === '17-tax-breakdown' && doc.totals.taxConfirmed && !isInternational) {
+      score += 22;
+    }
+    if (tpl.id === '02-precision-ledger' && hasBulkWholesale) score += 46;
+    if (tpl.id === '04-technical-schedule' && hasRichTechnicalSpecs) score += hasExplicitSpecs ? 45 : 34;
+    if (tpl.id === '19-studio-proposal' && isCreativeStudio) score += 46;
+    if (tpl.id === '05-service-scope' && hasServices && !hasProducts) score += 40;
+
+    // Default clean layouts for standard 1-9 line commercial quotes
+    if (tpl.id === '03-product-spotlight' && hasProducts && !hasServices && lineCount >= 1 && lineCount <= 3) {
+      score += hasFormalHeaderContext ? 28 : 36;
+    }
+    if (tpl.id === '01-executive-letter' && lineCount >= 1 && lineCount <= 9) {
+      score += hasFormalHeaderContext || lineCount >= 4 ? 34 : 26;
+    }
+    if (tpl.id === '01-executive-letter' && lineCount === 0) {
+      score += 25;
+    }
 
     return {
       id: tpl.id,
@@ -544,15 +748,20 @@ export function selectQuoteTemplate(
     .slice(0, 2)
     .map((r) => r.id);
 
+  const signalSummary =
+    detectedSignals.length > 0
+      ? detectedSignals.slice(0, 3).join(', ')
+      : `${lineCount} line${lineCount === 1 ? '' : 's'}${doc.totals.taxConfirmed ? ', verified tax' : ''}`;
   const reason = requested
-    ? `Selected explicitly by reviewer (${chosen.name}).`
-    : `Recommended ${chosen.name} — best fit for ${chosen.bestFit.toLowerCase()} (${lineCount} line${lineCount === 1 ? '' : 's'}${doc.totals.taxConfirmed ? ', verified tax' : ''}).`;
+    ? `Selected explicitly (${chosen.name}).`
+    : `Auto-selected ${chosen.name} — best fit for ${chosen.bestFit.toLowerCase()} (${signalSummary}).`;
 
   return {
     selectedId: chosen.id,
     version: chosen.version,
     mode: requested ? 'user_selected' : 'auto',
     reason,
+    signals: detectedSignals,
     alternatives,
     gallery: scored,
   };

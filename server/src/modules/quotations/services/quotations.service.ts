@@ -304,6 +304,101 @@ export class QuotationsService {
     });
   }
 
+  /**
+   * Resolves the optimal PDF template deterministically from the full current
+   * quotation state (lines, totals, seller/buyer tax & geography, terms, RFQ).
+   * Always runs automatically unless an explicit API override was requested.
+   */
+  private selectOptimalTemplateForState(params: {
+    lines: Array<{
+      ordinal: number;
+      itemCode: string | null;
+      itemTitle: string | null;
+      itemKind: string;
+      requirementText: string;
+      requestedQuantity: string | null;
+      quotedQuantity: string | null;
+      unit: string | null;
+      billingBasis: string | null;
+      unitPrice: string | null;
+      currency: string | null;
+      discountPct: string | number;
+      lineSubtotal: string | null;
+      stockStatus: string;
+      siteName?: string | null;
+      location?: string | null;
+      excluded: boolean;
+      gapReason?: string | null;
+      overrideReason?: string | null;
+    }>;
+    totals: QuoteDocument['totals'];
+    buyerName: string | null | undefined;
+    buyerDetails?: Record<string, unknown> | null;
+    seller?: QuotePartyBlock | null;
+    terms?: Record<string, unknown> | null;
+    fromRfq?: boolean;
+    requestedTemplateId?: string | null;
+  }) {
+    const bd = (params.buyerDetails ?? {}) as Record<string, string | null | undefined>;
+    const tr = (params.terms ?? {}) as Partial<QuoteDocument['terms']>;
+    return selectQuoteTemplate(
+      {
+        includedLines: params.lines
+          .filter((l) => !l.excluded)
+          .map((l) => ({
+            ordinal: l.ordinal,
+            itemCode: l.itemCode,
+            itemTitle: l.itemTitle || l.requirementText,
+            itemKind: l.itemKind,
+            requirementText: l.requirementText,
+            requestedQuantity: l.requestedQuantity,
+            quotedQuantity: l.quotedQuantity,
+            unit: l.unit,
+            billingBasis: l.billingBasis,
+            unitPrice: l.unitPrice,
+            currency: l.currency,
+            discountPct: String(l.discountPct ?? '0'),
+            lineGross: null,
+            lineDiscount: null,
+            lineSubtotal: l.lineSubtotal,
+            stockStatus: l.stockStatus,
+            siteName: l.siteName ?? null,
+            location: l.location ?? 'default',
+          })),
+        excludedLines: params.lines
+          .filter((l) => l.excluded)
+          .map((l) => ({
+            ordinal: l.ordinal,
+            requirementText: l.requirementText,
+            reason: l.gapReason || l.overrideReason || 'Excluded',
+          })),
+        totals: params.totals,
+        seller: params.seller ?? null,
+        buyer: {
+          legalName: params.buyerName?.trim() || 'Buyer',
+          contactName: bd.contactName ?? null,
+          email: bd.email ?? null,
+          phone: bd.phone ?? null,
+          address: bd.address ?? null,
+          cityStateZip: bd.cityStateZip ?? null,
+          country: bd.country ?? null,
+          taxId: bd.taxId ?? null,
+        },
+        shipTo:
+          bd.shipToName || bd.shipToAddress
+            ? {
+                legalName: bd.shipToName || params.buyerName || 'Ship-To',
+                address: bd.shipToAddress ?? null,
+              }
+            : null,
+        projectTitle: bd.projectTitle ?? null,
+        referenceNumber: bd.referenceNumber ?? null,
+        terms: tr,
+      },
+      { requestedTemplateId: params.requestedTemplateId ?? null, fromRfq: Boolean(params.fromRfq) },
+    );
+  }
+
   /* ------------------- Authoritative Line & Review Evaluation ------------ */
 
   private async evaluateLines(
@@ -1271,43 +1366,18 @@ export class QuotationsService {
       { freightCharge: initialFreight },
     );
 
-    // Deterministic intelligent template selection (Section 8)
-    const templatePick = selectQuoteTemplate(
-      {
-        includedLines: evaluatedInitial.lines
-          .filter((l) => !l.excluded)
-          .map((l) => ({
-            ordinal: l.ordinal,
-            itemCode: l.itemCode,
-            itemTitle: l.itemTitle || l.requirementText,
-            itemKind: l.itemKind,
-            requirementText: l.requirementText,
-            requestedQuantity: l.requestedQuantity,
-            quotedQuantity: l.quotedQuantity,
-            unit: l.unit,
-            billingBasis: l.billingBasis,
-            unitPrice: l.unitPrice,
-            currency: l.currency,
-            discountPct: l.discountPct,
-            lineGross: null,
-            lineDiscount: null,
-            lineSubtotal: l.lineSubtotal,
-            stockStatus: l.stockStatus,
-            siteName: l.siteName,
-            location: l.location,
-          })),
-        excludedLines: evaluatedInitial.lines
-          .filter((l) => l.excluded)
-          .map((l) => ({ ordinal: l.ordinal, requirementText: l.requirementText, reason: l.gapReason || 'Excluded' })),
-        totals: evaluatedInitial.totals,
-        buyer: {
-          legalName: resolvedBuyerName || 'Buyer',
-          country: resolvedBuyerDetails.country ?? null,
-        },
-        referenceNumber: resolvedBuyerDetails.referenceNumber ?? null,
-      },
-      { requestedTemplateId: input.templateId, fromRfq: Boolean(input.rfqJobId) },
-    );
+    const sellerProfile = await this.resolveSellerProfile(ws);
+    // Autonomous enterprise template selection based on complete quotation data
+    const templatePick = this.selectOptimalTemplateForState({
+      lines: evaluatedInitial.lines,
+      totals: evaluatedInitial.totals,
+      buyerName: resolvedBuyerName,
+      buyerDetails: resolvedBuyerDetails,
+      seller: sellerProfile,
+      terms: initialTerms,
+      fromRfq: Boolean(input.rfqJobId),
+      requestedTemplateId: input.templateId ?? null,
+    });
 
     const evaluated = {
       ...evaluatedInitial,
@@ -1843,14 +1913,9 @@ export class QuotationsService {
     }
 
     const taxSettings = await this.pricing.getTaxSettings(ws);
+    const sellerProfile = await this.resolveSellerProfile(ws);
     const nextBuyerScope = input.buyerScope !== undefined ? input.buyerScope : existing.buyerScope;
     const nextCurrency = input.currency !== undefined ? input.currency : existing.currency;
-    const nextTemplateId: QuoteTemplateId = input.templateId ?? existing.templateId ?? '01-executive-letter';
-    const nextTplDef = getQuoteTemplate(nextTemplateId);
-    const nextTemplateMode = input.templateId ? 'user_selected' : existing.templateSelectionMode;
-    const nextTemplateReason = input.templateId
-      ? `Selected explicitly by reviewer (${nextTplDef.name}).`
-      : existing.templateSelectionReason;
     const nextLogoSkipped =
       input.sellerLogoSkipped !== undefined ? input.sellerLogoSkipped : existing.sellerLogoSkipped;
     const nextLogoAssetId =
@@ -1864,7 +1929,7 @@ export class QuotationsService {
     const existingFreight = (existing.terms as { freightCharge?: FreightChargeInput } | null)?.freightCharge ?? null;
     const nextFreight: FreightChargeInput | null = input.freightCharge !== undefined ? input.freightCharge : existingFreight;
 
-    const evaluated = await this.evaluateLines(
+    const evaluatedInitial = await this.evaluateLines(
       ws,
       existing.effectiveAudience,
       nextBuyerScope,
@@ -1872,8 +1937,6 @@ export class QuotationsService {
       mergedRawLines,
       taxSettings,
       {
-        templateId: nextTemplateId,
-        templateVersion: nextTplDef.version,
         logoAssetHash: effectiveLogoHash,
         freightCharge: nextFreight,
       },
@@ -1888,6 +1951,33 @@ export class QuotationsService {
       ? { ...(existing.buyerDetails as Record<string, unknown>), ...input.buyerDetails }
       : existing.buyerDetails;
     const nextLocale = input.locale ?? existing.locale ?? 'en-IN';
+
+    // Re-evaluate optimal template automatically on EVERY review update so the layout
+    // adapts to added lines, tax/GSTIN, multi-site, services, freight, or international terms.
+    const explicitTemplateId = input.templateId ?? null;
+    const autoPick = this.selectOptimalTemplateForState({
+      lines: evaluatedInitial.lines,
+      totals: evaluatedInitial.totals,
+      buyerName: nextBuyerName,
+      buyerDetails: nextBuyerDetails as Record<string, unknown> | null,
+      seller: sellerProfile,
+      terms: nextTerms as Record<string, unknown>,
+      fromRfq: Boolean(existing.rfqJobId),
+      requestedTemplateId: explicitTemplateId,
+    });
+    const nextTemplateId: QuoteTemplateId = autoPick.selectedId;
+    const nextTplDef = getQuoteTemplate(nextTemplateId);
+    const nextTemplateMode = explicitTemplateId ? 'user_selected' : 'auto';
+    const nextTemplateReason = autoPick.reason;
+
+    const evaluated = {
+      ...evaluatedInitial,
+      dependencyVersions: {
+        ...evaluatedInitial.dependencyVersions,
+        templateId: nextTemplateId,
+        templateVersion: nextTplDef.version,
+      },
+    };
 
     await this.database.withTenant(
       ws,
@@ -2223,6 +2313,20 @@ export class QuotationsService {
       );
     }
 
+    // Final autonomous template verification against the complete, live-verified quotation state
+    const finalTemplatePick = this.selectOptimalTemplateForState({
+      lines: fresh.lines,
+      totals: fresh.totals,
+      buyerName: review.buyerName,
+      buyerDetails: review.buyerDetails as Record<string, unknown> | null,
+      seller: sellerProfile,
+      terms: review.terms as Record<string, unknown> | null,
+      fromRfq: Boolean(review.rfqJobId),
+      requestedTemplateId: review.templateSelectionMode === 'user_selected' ? review.templateId : null,
+    });
+    const finalTemplateId = finalTemplatePick.selectedId;
+    const finalTemplateVersion = finalTemplatePick.version;
+
     const snapshotPayload = {
       reviewId,
       revision: review.revision,
@@ -2233,8 +2337,9 @@ export class QuotationsService {
       seller: sellerProfile,
       sellerLogoAssetId: resolvedLogo.status === 'present' ? resolvedLogo.metadata.id : null,
       logoAssetHash,
-      templateId: review.templateId,
-      templateVersion: review.templateVersion,
+      templateId: finalTemplateId,
+      templateVersion: finalTemplateVersion,
+      templateSelectionReason: finalTemplatePick.reason,
       locale: review.locale ?? 'en-IN',
       currency: fresh.currency,
       terms: review.terms,
@@ -3722,43 +3827,21 @@ export class QuotationsService {
       };
     }
     const review = await this.getReview(ws, reviewId, effectiveAudience, actor);
-    const pick = selectQuoteTemplate(
-      {
-        includedLines: review.lines
-          .filter((l) => !l.excluded)
-          .map((l) => ({
-            ordinal: l.ordinal,
-            itemCode: l.itemCode,
-            itemTitle: l.itemTitle || l.requirementText,
-            itemKind: l.itemKind,
-            requirementText: l.requirementText,
-            requestedQuantity: l.requestedQuantity,
-            quotedQuantity: l.quotedQuantity,
-            unit: l.unit,
-            billingBasis: l.billingBasis,
-            unitPrice: l.unitPrice,
-            currency: l.currency,
-            discountPct: l.discountPct,
-            lineGross: null,
-            lineDiscount: null,
-            lineSubtotal: l.lineSubtotal,
-            stockStatus: l.stockStatus,
-            siteName: l.siteName,
-            location: l.location,
-          })),
-        excludedLines: review.lines
-          .filter((l) => l.excluded)
-          .map((l) => ({ ordinal: l.ordinal, requirementText: l.requirementText, reason: l.gapReason || 'Excluded' })),
-        totals: review.totals,
-        buyer: { legalName: review.buyerName || 'Buyer' },
-      },
-      { requestedTemplateId: review.templateId, fromRfq: Boolean(review.rfqJobId) },
-    );
-    return pick;
+    const seller = await this.resolveSellerProfile(ws);
+    return this.selectOptimalTemplateForState({
+      lines: review.lines,
+      totals: review.totals,
+      buyerName: review.buyerName,
+      buyerDetails: review.buyerDetails as Record<string, unknown> | null,
+      seller,
+      terms: review.terms as Record<string, unknown> | null,
+      fromRfq: Boolean(review.rfqJobId),
+      requestedTemplateId: review.templateSelectionMode === 'user_selected' ? review.templateId : null,
+    });
   }
 
   /**
-   * Lightweight internal HTML preview for the chosen design (Section 8).
+   * Lightweight internal HTML preview for the auto-selected optimal design.
    * Carries NO official quotation number until explicit confirmation.
    */
   async renderReviewPreviewHtml(
@@ -3774,8 +3857,17 @@ export class QuotationsService {
       ? await this.brandAssets.resolveSellerLogo(ws, review.sellerLogoAssetId)
       : { status: 'absent' as const };
     const buyerDetails = (review.buyerDetails ?? {}) as Record<string, string | null | undefined>;
-    const tplId = templateIdOverride ?? review.templateId ?? '01-executive-letter';
-    const tplDef = getQuoteTemplate(tplId);
+    const autoPick = this.selectOptimalTemplateForState({
+      lines: review.lines,
+      totals: review.totals,
+      buyerName: review.buyerName,
+      buyerDetails: review.buyerDetails as Record<string, unknown> | null,
+      seller,
+      terms: review.terms as Record<string, unknown> | null,
+      fromRfq: Boolean(review.rfqJobId),
+      requestedTemplateId: templateIdOverride ?? (review.templateSelectionMode === 'user_selected' ? review.templateId : null),
+    });
+    const tplDef = getQuoteTemplate(autoPick.selectedId);
 
     const includedLines = review.lines
       .filter((l) => !l.excluded)

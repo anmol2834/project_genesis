@@ -452,3 +452,205 @@ describe('Section 4 & 10: Structured Line Parsing, Ordinal Edit & Production RLS
     await expect(dbService.onApplicationBootstrap()).rejects.toThrow(/BYPASSRLS|superuser/i);
   });
 });
+
+describe('Autonomous 20-Template Selection Engine', () => {
+  const baseTotals = {
+    currency: 'INR',
+    mixedCurrencies: [],
+    grossSubtotal: '27800',
+    discountTotal: '0',
+    subtotal: '27800',
+    taxConfirmed: false,
+    taxInclusive: false,
+    taxLabel: 'Tax',
+    taxRate: null,
+    taxAmount: null,
+    grandTotal: '27800',
+    unconfirmedReasons: ['tax_unconfirmed'],
+  };
+
+  const makeLine = (ordinal: number, overrides: Partial<QuoteDocument['includedLines'][number]> = {}) => ({
+    ordinal,
+    itemCode: `SKU-${ordinal}`,
+    itemTitle: `Commercial Unit ${ordinal}`,
+    itemKind: 'product_variant',
+    requirementText: `Commercial Unit ${ordinal}`,
+    requestedQuantity: '2',
+    quotedQuantity: '2',
+    unit: 'units',
+    billingBasis: 'per_unit',
+    unitPrice: '13900',
+    currency: 'INR',
+    discountPct: '0',
+    lineGross: '27800',
+    lineDiscount: '0',
+    lineSubtotal: '27800',
+    stockStatus: 'unverified',
+    ...overrides,
+  });
+
+  it('automatically selects the optimal template across diverse commercial structures', () => {
+    // 1. Compact direct 1-item product quote -> 03-product-spotlight
+    const spotlight = selectQuoteTemplate({
+      includedLines: [makeLine(1)],
+      excludedLines: [],
+      totals: baseTotals,
+      buyer: { legalName: 'Acme Corp', phone: '+91 98765 43210' },
+    });
+    expect(spotlight.selectedId).toBe('03-product-spotlight');
+    expect(spotlight.mode).toBe('auto');
+
+    // 2. Formal 5-item quote with buyer address & terms -> 01-executive-letter
+    const execLetter = selectQuoteTemplate({
+      includedLines: [1, 2, 3, 4, 5].map((i) => makeLine(i)),
+      excludedLines: [],
+      totals: baseTotals,
+      buyer: { legalName: 'Acme Corp', contactName: 'R. Verma', address: '12 Industrial Park' },
+      terms: { paymentTerms: 'Net 30 days', validityDays: 15 },
+    });
+    expect(execLetter.selectedId).toBe('01-executive-letter');
+
+    // 3. Verified B2B GST quote with buyer & seller GSTIN -> 17-tax-breakdown
+    const taxB2b = selectQuoteTemplate({
+      includedLines: [makeLine(1, { hsnSacCode: '8421' }), makeLine(2, { hsnSacCode: '8421' })],
+      excludedLines: [],
+      totals: {
+        ...baseTotals,
+        taxConfirmed: true,
+        taxLabel: 'GST 18%',
+        taxAmount: '5004',
+        grandTotal: '32804',
+        taxBreakdown: [
+          { label: 'CGST', ratePct: '9', amount: '2502' },
+          { label: 'SGST', ratePct: '9', amount: '2502' },
+        ],
+      },
+      seller: { legalName: 'Seller Co', taxId: '24AAAAA0000A1Z5' },
+      buyer: { legalName: 'Buyer Co', taxId: '27BBBBB1111B1Z2' },
+    });
+    expect(taxB2b.selectedId).toBe('17-tax-breakdown');
+
+    // 4. Wholesale 14-SKU catalog -> 02-precision-ledger (landscape)
+    const wholesale = selectQuoteTemplate({
+      includedLines: Array.from({ length: 14 }, (_, i) => makeLine(i + 1)),
+      excludedLines: [],
+      totals: baseTotals,
+      buyer: { legalName: 'Wholesale Hub' },
+    });
+    expect(wholesale.selectedId).toBe('02-precision-ledger');
+
+    // 5. Large 28-line tender/bid -> 20-tender-dossier
+    const tender = selectQuoteTemplate({
+      includedLines: Array.from({ length: 28 }, (_, i) => makeLine(i + 1)),
+      excludedLines: [],
+      totals: baseTotals,
+      buyer: { legalName: 'Municipal Corp' },
+      referenceNumber: 'TENDER-2026-88',
+    });
+    expect(tender.selectedId).toBe('20-tender-dossier');
+
+    // 6. Hybrid supply + installation -> 09-supply-install
+    const hybrid = selectQuoteTemplate({
+      includedLines: [
+        makeLine(1),
+        makeLine(2, { itemKind: 'service_offering', itemCode: 'SVC-INST', itemTitle: 'On-site Installation & Commissioning' }),
+      ],
+      excludedLines: [],
+      totals: baseTotals,
+      buyer: { legalName: 'Metro Towers' },
+    });
+    expect(hybrid.selectedId).toBe('09-supply-install');
+
+    // 7. Multi-site destinations -> 11-multiple-sites
+    const multiSite = selectQuoteTemplate({
+      includedLines: [
+        makeLine(1, { siteName: 'Mumbai Plant' }),
+        makeLine(2, { siteName: 'Pune Warehouse' }),
+      ],
+      excludedLines: [],
+      totals: baseTotals,
+      buyer: { legalName: 'MultiSite Group' },
+    });
+    expect(multiSite.selectedId).toBe('11-multiple-sites');
+
+    // 8. Cross-border international quote -> 18-international-offer
+    const intl = selectQuoteTemplate({
+      includedLines: [makeLine(1, { currency: 'USD' })],
+      excludedLines: [],
+      totals: { ...baseTotals, currency: 'USD', taxConfirmed: true },
+      seller: { legalName: 'Export Co', country: 'India' },
+      buyer: { legalName: 'Global Buyer LLC', country: 'United States' },
+      incoterms: 'CIF',
+    });
+    expect(intl.selectedId).toBe('18-international-offer');
+
+    // 9. Equipment rental with deposit -> 15-rental-schedule
+    const rental = selectQuoteTemplate({
+      includedLines: [makeLine(1, { billingBasis: 'per_day_rental', rentalStartDate: '2026-12-25', securityDeposit: '5000' })],
+      excludedLines: [],
+      totals: { ...baseTotals, refundableDepositTotal: '5000' },
+      buyer: { legalName: 'Event Co' },
+    });
+    expect(rental.selectedId).toBe('15-rental-schedule');
+
+    // 10. Recurring SaaS / retainer -> 07-recurring-plans
+    const recurring = selectQuoteTemplate({
+      includedLines: [makeLine(1, { itemKind: 'service_offering', itemTitle: 'Enterprise Workspace Plan', billingBasis: 'per_seat_monthly' })],
+      excludedLines: [],
+      totals: baseTotals,
+      buyer: { legalName: 'Tech Corp' },
+    });
+    expect(recurring.selectedId).toBe('07-recurring-plans');
+
+    // 11. AMC maintenance coverage -> 08-maintenance-coverage
+    const amc = selectQuoteTemplate({
+      includedLines: [makeLine(1, { itemKind: 'service_offering', itemTitle: 'Annual Maintenance Contract (AMC)', billingBasis: 'per_visit' })],
+      excludedLines: [],
+      totals: baseTotals,
+      buyer: { legalName: 'Facility Care' },
+    });
+    expect(amc.selectedId).toBe('08-maintenance-coverage');
+
+    // 12. Hourly Time & Materials -> 14-time-materials
+    const tm = selectQuoteTemplate({
+      includedLines: [makeLine(1, { itemKind: 'service_offering', itemTitle: 'Senior Engineering Advisory', billingBasis: 'per_hour' })],
+      excludedLines: [],
+      totals: baseTotals,
+      buyer: { legalName: 'Consulting Client' },
+    });
+    expect(tm.selectedId).toBe('14-time-materials');
+
+    // 13. Creative Studio Proposal -> 19-studio-proposal
+    const studio = selectQuoteTemplate({
+      includedLines: [
+        makeLine(1, { itemKind: 'service_offering', itemCode: null, itemTitle: 'Brand Identity & UI/UX Design', billingBasis: 'fixed' }),
+      ],
+      excludedLines: [],
+      totals: baseTotals,
+      buyer: { legalName: 'Launch Brand' },
+    });
+    expect(studio.selectedId).toBe('19-studio-proposal');
+
+    // 14. Staged dispatch plan (separate Ship-To + chargeable shipping) -> 16-dispatch-plan
+    const dispatch = selectQuoteTemplate({
+      includedLines: [makeLine(1)],
+      excludedLines: [],
+      totals: { ...baseTotals, freightMode: 'chargeable', freightAmount: '1500' },
+      buyer: { legalName: 'Buyer HQ', address: '10 Corporate Road, Mumbai' },
+      shipTo: { legalName: 'Buyer Depot', address: 'Plot 88, Bhiwandi Logistics Park' },
+    });
+    expect(dispatch.selectedId).toBe('16-dispatch-plan');
+
+    // 15. RFQ compliance (from RFQ with 5 lines) -> 10-rfq-compliance
+    const rfq = selectQuoteTemplate(
+      {
+        includedLines: [1, 2, 3, 4, 5].map((i) => makeLine(i)),
+        excludedLines: [],
+        totals: baseTotals,
+        buyer: { legalName: 'Procurement Corp' },
+      },
+      { fromRfq: true },
+    );
+    expect(rfq.selectedId).toBe('10-rfq-compliance');
+  });
+});

@@ -31,7 +31,6 @@ import {
   issueQuoteDraft,
   listQuoteLinkedDocuments,
   listQuoteNotes,
-  listQuoteTemplates,
   patchQuoteReview,
   reviseQuoteReview,
   type PrepareConfirmationResponse,
@@ -40,7 +39,6 @@ import {
   type QuoteNoteView,
   type QuoteReviewDetail,
   type QuoteTypedCommandPayload,
-  type TemplateGalleryItem,
 } from "@/lib/commercial/api";
 import {
   extractVisibleSnapshot,
@@ -143,7 +141,6 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
 
   const [review, setReview] = React.useState<QuoteReviewDetail | null>(null);
   const [previewHtml, setPreviewHtml] = React.useState<string>("");
-  const [templates, setTemplates] = React.useState<TemplateGalleryItem[]>([]);
   const [notes, setNotes] = React.useState<QuoteNoteView[]>([]);
   const [linkedDocs, setLinkedDocs] = React.useState<QuoteLinkedDocumentView[]>([]);
 
@@ -185,14 +182,13 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
   ]);
 
   const fetchWorkspaceData = React.useCallback(async () => {
-    const [rev, preview, tplRes, docList, noteList] = await Promise.all([
+    const [rev, preview, docList, noteList] = await Promise.all([
       getQuoteReview(workspace.id, quoteId, audience),
       getQuoteReviewPreview(workspace.id, quoteId, audience),
-      listQuoteTemplates(workspace.id, audience, quoteId),
       listQuoteLinkedDocuments(workspace.id, quoteId, audience).catch(() => []),
       canReadInternal ? listQuoteNotes(workspace.id, quoteId, audience).catch(() => []) : Promise.resolve([]),
     ]);
-    return { rev, preview, tplRes, docList, noteList };
+    return { rev, preview, docList, noteList };
   }, [workspace.id, quoteId, audience, canReadInternal]);
 
   const syncFormFromReview = React.useCallback((rev: QuoteReviewDetail) => {
@@ -219,10 +215,9 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
     setError(null);
     setConflictMsg(null);
     try {
-      const { rev, preview, tplRes, docList, noteList } = await fetchWorkspaceData();
+      const { rev, preview, docList, noteList } = await fetchWorkspaceData();
       setReview(rev);
       setPreviewHtml(preview.html);
-      setTemplates(tplRes.gallery ?? []);
       setLinkedDocs(docList);
       setNotes(noteList);
       syncFormFromReview(rev);
@@ -236,11 +231,10 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
   React.useEffect(() => {
     let cancelled = false;
     void fetchWorkspaceData()
-      .then(({ rev, preview, tplRes, docList, noteList }) => {
+      .then(({ rev, preview, docList, noteList }) => {
         if (cancelled) return;
         setReview(rev);
         setPreviewHtml(preview.html);
-        setTemplates(tplRes.gallery ?? []);
         setLinkedDocs(docList);
         setNotes(noteList);
         syncFormFromReview(rev);
@@ -752,7 +746,7 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
                       className={styles.btn}
                       onClick={() => setOptionalDetailsOpen((v) => !v)}
                     >
-                      {optionalDetailsOpen ? "Hide optional terms, freight & template" : "Optional: Terms, Freight & PDF Template"}
+                      {optionalDetailsOpen ? "Hide optional terms & freight" : "Optional: Payment Terms & Freight"}
                     </button>
                   </div>
 
@@ -793,22 +787,6 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
                           disabled={freightModeInput !== "chargeable"}
                           onChange={(e) => setFreightAmountInput(e.target.value)}
                         />
-                      </label>
-                      <label className={styles.field}>
-                        <span className={styles.fieldLabel}>PDF Template (20 Layouts)</span>
-                        <select
-                          className={styles.select}
-                          value={review.templateId ?? "01-executive-letter"}
-                          onChange={(e) =>
-                            void runUnifiedCommand({ kind: "update_template", templateId: e.target.value })
-                          }
-                        >
-                          {templates.map((t) => (
-                            <option key={t.id} value={t.id}>
-                              {t.number}. {t.name} — {t.bestFit}
-                            </option>
-                          ))}
-                        </select>
                       </label>
                     </div>
                   )}

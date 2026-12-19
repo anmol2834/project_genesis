@@ -12,7 +12,6 @@ import {
   Eye,
   FileCheck2,
   ImagePlus,
-  LayoutTemplate,
   Loader2,
   PackageCheck,
   RefreshCw,
@@ -28,7 +27,6 @@ import {
   getQuoteDraftPdfUrl,
   getQuoteReviewPreview,
   getSellerLogo,
-  listQuoteTemplates,
   patchQuoteReview,
   removeSellerLogo,
   retryDraftPdf,
@@ -36,7 +34,6 @@ import {
   type ConfirmDraftResponse,
   type PrepareConfirmationResponse,
   type SellerLogoResolution,
-  type TemplateSelectionResponse,
 } from "@/lib/commercial/api";
 import {
   extractVisibleSnapshot,
@@ -113,13 +110,10 @@ export function WorkspaceQuoteCard({
   const [saving, setSaving] = React.useState(false);
   const [stockEntityId, setStockEntityId] = React.useState<{ entityId: string; qty: string | null } | null>(null);
 
-  // 20-Template Selector & Lightweight HTML Preview State
-  const [templateCatalog, setTemplateCatalog] = React.useState<TemplateSelectionResponse | null>(null);
-  const [galleryOpen, setGalleryOpen] = React.useState(false);
+  // Lightweight HTML Preview State (layout is automatically selected by backend)
   const [previewHtml, setPreviewHtml] = React.useState<string | null>(null);
   const [previewMeta, setPreviewMeta] = React.useState<{ templateName: string; orientation: string } | null>(null);
   const [loadingPreview, setLoadingPreview] = React.useState(false);
-  const [switchingTemplateId, setSwitchingTemplateId] = React.useState<string | null>(null);
 
   // Conditional Seller Logo State (present | absent | transient_error)
   const [sellerLogo, setSellerLogo] = React.useState<SellerLogoResolution | null>(null);
@@ -149,18 +143,6 @@ export function WorkspaceQuoteCard({
 
   React.useEffect(() => {
     let cancelled = false;
-    listQuoteTemplates(workspaceId, audience, reviewId)
-      .then((res) => {
-        if (!cancelled) setTemplateCatalog(res);
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [audience, review?.revision, reviewId, workspaceId]);
-
-  React.useEffect(() => {
-    let cancelled = false;
     getSellerLogo(workspaceId)
       .then((res) => {
         if (!cancelled) {
@@ -177,26 +159,6 @@ export function WorkspaceQuoteCard({
       cancelled = true;
     };
   }, [workspaceId]);
-
-  const handleSelectTemplate = async (templateId: string) => {
-    if (!review || switchingTemplateId) return;
-    setSwitchingTemplateId(templateId);
-    const tplName = templateCatalog?.gallery.find((t) => t.id === templateId)?.name ?? "selected";
-    try {
-      await patchQuoteReview(workspaceId, review.id, {
-        expectedRevision: review.revision,
-        audience,
-        templateId,
-      });
-      invalidateCommercial();
-      await reviewQuery.refetch();
-      onToast(`Selected PDF template: ${tplName}`);
-    } catch (err) {
-      onToast(describeApiError(err, "Could not select template."));
-    } finally {
-      setSwitchingTemplateId(null);
-    }
-  };
 
   const hasUnsavedDetails = React.useMemo(() => {
     if (!review) return false;
@@ -323,8 +285,7 @@ export function WorkspaceQuoteCard({
       if (hasUnsavedDetails) {
         await persistBuyerAndTermsDetails(true);
       }
-      const activeId = review.templateId ?? templateCatalog?.selectedId;
-      const res = await getQuoteReviewPreview(workspaceId, review.id, audience, activeId);
+      const res = await getQuoteReviewPreview(workspaceId, review.id, audience);
       setPreviewHtml(res.html);
       setPreviewMeta({ templateName: res.templateName, orientation: res.orientation });
     } catch (err) {
@@ -1421,191 +1382,28 @@ export function WorkspaceQuoteCard({
           </div>
         ) : null}
 
-        {/* 20-Template Selector & Lightweight HTML Preview (Section 8) */}
-        {templateCatalog ? (
-          <div
-            data-testid="quote-template-selector"
-            style={{
-              width: "100%",
-              minWidth: 0,
-              boxSizing: "border-box",
-              borderRadius: "12px",
-              border: "1px solid var(--border-subtle)",
-              background: "var(--surface-sheet-muted, #f8fafc)",
-              padding: "12px 14px",
-              display: "flex",
-              flexDirection: "column",
-              gap: "10px",
-              fontSize: "0.74rem",
-            }}
-          >
-            {(() => {
-              const activeTemplateId = review.templateId ?? templateCatalog.selectedId;
-              const activeDef =
-                templateCatalog.gallery.find((t) => t.id === activeTemplateId) ??
-                templateCatalog.gallery[0];
-              const altDefs = templateCatalog.alternatives
-                .map((id) => templateCatalog.gallery.find((t) => t.id === id))
-                .filter((t): t is NonNullable<typeof t> => Boolean(t && t.id !== activeTemplateId));
-              return (
-                <>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: "7px", flexWrap: "wrap" }}>
-                      <LayoutTemplate size={14} color="var(--selected-violet-accent)" aria-hidden="true" />
-                      <span style={{ fontWeight: 700, color: "var(--text-primary)" }}>
-                        PDF Layout: {activeDef?.name ?? activeTemplateId}
-                      </span>
-                      <span
-                        style={{
-                          fontSize: "0.67rem",
-                          padding: "1px 6px",
-                          borderRadius: "999px",
-                          background: "var(--selected-violet-bg)",
-                          color: "var(--selected-violet-fg)",
-                          fontWeight: 600,
-                        }}
-                      >
-                        {activeDef?.orientation === "landscape" ? "A4 Landscape" : "A4 Portrait"}
-                      </span>
-                      {activeTemplateId === templateCatalog.selectedId ? (
-                        <span style={{ fontSize: "0.68rem", color: "var(--quote-approved-fg)", fontWeight: 600 }}>Recommended</span>
-                      ) : null}
-                    </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                      <button
-                        type="button"
-                        disabled={loadingPreview}
-                        onClick={() => void handleOpenPreview()}
-                        data-testid="quote-template-preview-btn"
-                        className={styles.composerToolBtn}
-                        style={{ fontSize: "0.71rem", padding: "3px 9px" }}
-                      >
-                        {loadingPreview ? <Loader2 size={11} className="animate-spin" /> : <Eye size={11} aria-hidden="true" />}
-                        <span>Preview</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setGalleryOpen((o) => !o)}
-                        data-testid="quote-template-gallery-toggle"
-                        className={styles.composerToolBtn}
-                        style={{ fontSize: "0.71rem", padding: "3px 9px" }}
-                      >
-                        <span>All {templateCatalog.gallery.length} templates</span>
-                        {galleryOpen ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
-                      </button>
-                    </div>
-                  </div>
-
-                  {templateCatalog.reason ? (
-                    <div style={{ fontSize: "0.7rem", color: "var(--text-tertiary)" }}>
-                      {templateCatalog.reason}
-                    </div>
-                  ) : null}
-
-                  {altDefs.length > 0 ? (
-                    <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
-                      <span style={{ fontSize: "0.69rem", color: "var(--text-tertiary)" }}>Quick alternatives:</span>
-                      {altDefs.slice(0, 2).map((alt) => (
-                        <button
-                          key={alt.id}
-                          type="button"
-                          disabled={!alt.compatible || switchingTemplateId !== null}
-                          onClick={() => void handleSelectTemplate(alt.id)}
-                          className={styles.composerToolBtn}
-                          style={{ fontSize: "0.7rem", padding: "2px 8px" }}
-                        >
-                          {switchingTemplateId === alt.id ? "Applying…" : alt.name}
-                        </button>
-                      ))}
-                    </div>
-                  ) : null}
-
-                  {switchingTemplateId ? (
-                    <ProxiPilotThinkingLoader
-                      variant="compact"
-                      label={`Applying ${templateCatalog.gallery.find((t) => t.id === switchingTemplateId)?.name ?? "selected"} layout…`}
-                      sublabel="Updating layout & quotation template"
-                    />
-                  ) : loadingPreview ? (
-                    <ProxiPilotThinkingLoader
-                      variant="compact"
-                      label="Preparing live quotation preview…"
-                      sublabel="Rendering layout with your latest saved details"
-                    />
-                  ) : null}
-
-                  {galleryOpen ? (
-                    <div
-                      data-testid="quote-template-gallery"
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 215px), 1fr))",
-                        gap: "8px",
-                        marginTop: "4px",
-                        maxHeight: "300px",
-                        overflowY: "auto",
-                        paddingRight: "2px",
-                        minWidth: 0,
-                        width: "100%",
-                        boxSizing: "border-box",
-                      }}
-                    >
-                      {templateCatalog.gallery.map((tpl) => {
-                        const isSelected = tpl.id === activeTemplateId;
-                        const isSwitchingThis = switchingTemplateId === tpl.id;
-                        return (
-                          <button
-                            key={tpl.id}
-                            type="button"
-                            disabled={!tpl.compatible || switchingTemplateId !== null}
-                            onClick={() => void handleSelectTemplate(tpl.id)}
-                            title={tpl.compatible ? `${tpl.bestFit} — ${tpl.composition}` : tpl.incompatibilityReason || "Not compatible with this quote"}
-                            style={{
-                              minWidth: 0,
-                              width: "100%",
-                              boxSizing: "border-box",
-                              textAlign: "left",
-                              padding: "9px 10px",
-                              borderRadius: "9px",
-                              border: isSwitchingThis || isSelected ? "1.5px solid var(--selected-violet-accent)" : "1px solid var(--border-default)",
-                              background: isSwitchingThis || isSelected ? "var(--selected-violet-bg)" : "var(--surface-tile)",
-                              opacity: tpl.compatible ? 1 : 0.48,
-                              cursor: tpl.compatible ? "pointer" : "not-allowed",
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: "3px",
-                            }}
-                          >
-                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px", minWidth: 0 }}>
-                              <span style={{ fontWeight: 700, fontSize: "0.72rem", color: "var(--text-primary)", minWidth: 0 }}>
-                                {tpl.name}
-                              </span>
-                              <span style={{ display: "inline-flex", alignItems: "center", gap: "3px", flexShrink: 0, fontSize: "0.62rem", color: isSwitchingThis ? "var(--selected-violet-fg)" : "var(--text-tertiary)", textTransform: "uppercase" }}>
-                                {isSwitchingThis ? <Loader2 size={10} className="animate-spin" aria-hidden="true" /> : null}
-                                {isSwitchingThis ? "Applying" : tpl.orientation === "landscape" ? "Land" : "Port"}
-                              </span>
-                            </div>
-                            <span style={{ fontSize: "0.67rem", color: "var(--text-secondary)", lineHeight: 1.3 }}>
-                              {tpl.compatible ? tpl.bestFit : tpl.incompatibilityReason || "Requires additional fields"}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : null}
-                </>
-              );
-            })()}
-          </div>
+        {/* Server-Computed Totals (PDF layout is chosen automatically from the final quotation contents) */}
+        {loadingPreview ? (
+          <ProxiPilotThinkingLoader
+            variant="compact"
+            label="Preparing live quotation preview…"
+            sublabel="Auto-formatting layout with your latest quotation details"
+          />
         ) : null}
 
-        {/* Server-Computed Totals (Never invented tax or currency; shows Gross, Discount, Net Subtotal, Tax) */}
         <div className={styles.quoteSummaryFooter}>
           <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
             <span className={styles.taxNoteMeta}>
               {totals.discountTotal && Number(totals.discountTotal) > 0 && totals.grossSubtotal
                 ? `Gross ${formatCurrencyAmount(totals.grossSubtotal, cur)} − Discount ${formatCurrencyAmount(totals.discountTotal, cur)} = Net ${formatCurrencyAmount(totals.subtotal, cur)}`
                 : `Subtotal ${formatCurrencyAmount(totals.subtotal, cur)}`}
+              {(() => {
+                const fc = (review.terms as { freightCharge?: { mode?: string; amount?: string | null; currency?: string | null } } | null)?.freightCharge;
+                if (fc?.mode === "chargeable" && fc.amount && Number(fc.amount) > 0) {
+                  return ` · Shipping ${formatCurrencyAmount(fc.amount, fc.currency ?? cur)}`;
+                }
+                return "";
+              })()}
               {" · "}
               {totals.taxConfirmed
                 ? `${totals.taxLabel} (${formatCurrencyAmount(totals.taxAmount, cur)})`
@@ -1625,7 +1423,7 @@ export function WorkspaceQuoteCard({
 
           <div className={styles.grandTotalBlock}>
             <span className={styles.grandTotalLabel}>
-              {totals.taxConfirmed ? "Total" : "Subtotal (Tax unconfirmed)"}
+              {totals.taxConfirmed ? "Total" : "Total (before tax)"}
             </span>
             <span className={styles.grandTotalNumber}>
               {formatCurrencyAmount(totals.grandTotal ?? totals.subtotal, cur)}
@@ -1679,6 +1477,16 @@ export function WorkspaceQuoteCard({
                   </>
                 ) : (
                   <>
+                    <button
+                      type="button"
+                      disabled={loadingPreview}
+                      onClick={() => void handleOpenPreview()}
+                      data-testid="quote-template-preview-btn"
+                      className={styles.composerToolBtn}
+                    >
+                      {loadingPreview ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <Eye size={13} aria-hidden="true" />}
+                      <span>{loadingPreview ? "Loading Preview…" : "Preview PDF"}</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => setEditing(true)}
