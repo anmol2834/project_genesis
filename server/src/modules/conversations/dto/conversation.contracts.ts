@@ -5,6 +5,8 @@
 import { z } from 'zod';
 import type { MeasureOperator } from '../../knowledge/domain/measure-registry.js';
 import type { Projection, RetrievalRouteName } from '../../knowledge/services/knowledge-retrieval.service.js';
+import type { ActiveScheduleContext, SchedulePlan } from '../../schedules/domain/schedule-planner.js';
+import type { ScheduleProposalCandidate, ScheduleSourceRef } from '../../schedules/dto/schedule.contracts.js';
 
 export type Audience = Projection; // 'buyer' | 'internal'
 export type ConversationChannel = 'workspace_chat' | 'whatsapp' | 'email';
@@ -43,6 +45,15 @@ export type RequirementIntent =
   | 'offer_eligibility'
   | 'attachment_summary'
   | 'rfq_attachment'
+  | 'schedule_create'
+  | 'schedule_read'
+  | 'schedule_update'
+  | 'schedule_cancel'
+  | 'schedule_complete'
+  | 'schedule_snooze'
+  | 'schedule_accept_proposal'
+  | 'schedule_dismiss_proposal'
+  | 'schedule_document_extract'
   | 'general_lookup';
 
 export type TurnTask =
@@ -59,6 +70,9 @@ export type TurnTask =
   | 'quote_document_action'
   | 'attachment_summary'
   | 'attachment_rfq'
+  | 'schedule_action'
+  | 'schedule_read'
+  | 'schedule_mixed'
   | 'pagination'
   | 'clarification'
   | 'acknowledgment';
@@ -144,6 +158,73 @@ export type PresentationBlock =
       title?: string | null;
       mode: PresentationCatalogMode;
       entityIds: string[];
+    }
+  | {
+      type: 'schedule_receipt';
+      action: 'created' | 'updated' | 'rescheduled' | 'cancelled' | 'completed' | 'snoozed';
+      entryId: string;
+      occurrenceKey: string;
+      version: number;
+      title: string;
+      eventKind: string;
+      categoryKey: string;
+      platformKey: string;
+      localStartDate: string;
+      localStartTime: string | null;
+      durationMinutes: number | null;
+      timezone: string;
+      readableTime: string;
+      reminderText: string | null;
+      omittedPastDefaultReminder?: boolean;
+      meetingLink?: string | null;
+      sourceLocator?: string | null;
+      canUndo: boolean;
+    }
+  | {
+      type: 'schedule_proposal';
+      proposalId: string;
+      revision: number;
+      state: 'awaiting_details' | 'pending_consent' | 'accepted' | 'dismissed' | 'expired';
+      reasonSummary: string;
+      candidate: ScheduleProposalCandidate;
+      missingFields: string[];
+      sourceRef?: ScheduleSourceRef | null;
+      readableTime: string | null;
+    }
+  | {
+      type: 'schedule_agenda';
+      title: string;
+      dateLabel: string;
+      timezone: string;
+      items: Array<{
+        entryId: string;
+        occurrenceKey: string;
+        title: string;
+        eventKind: string;
+        categoryKey: string;
+        platformKey: string;
+        localStartDate: string;
+        localStartTime: string | null;
+        readableTime: string;
+        reminderEnabled: boolean;
+        status: string;
+      }>;
+    }
+  | {
+      type: 'schedule_clarification';
+      proposalId?: string | null;
+      question: string;
+      preservedDate?: string | null;
+      preservedTitle?: string | null;
+      missingFields: string[];
+      options?: string[];
+    }
+  | {
+      type: 'schedule_conflict';
+      message: string;
+      candidate: ScheduleProposalCandidate;
+      conflicts: Array<{ startAt: string; endAt: string; title: string | null; isPrivate: boolean }>;
+      freeSlots: Array<{ startTime: string; endTime: string; startAt: string; endAt: string }>;
     };
 
 export interface TurnPresentation {
@@ -167,6 +248,9 @@ export interface WorkspaceHelpReadiness {
   canApproveQuotes: boolean;
   emailDeliveryConnected: boolean;
   schedulesBackendActive: boolean;
+  canManageSchedules?: boolean;
+  inAppRemindersActive?: boolean;
+  externalCalendarSyncConnected?: boolean;
 }
 
 export type WorkflowActionKind =
@@ -344,6 +428,7 @@ export interface Requirement {
   ambiguousReference?: string | null;
   structuredSelection?: boolean;
   ordinalEdit?: { ordinal: number; newQuantity: string; unit?: string | null } | null;
+  schedulePlan?: SchedulePlan | null;
 }
 
 export interface TrustedScope {
@@ -536,6 +621,7 @@ export interface ThreadMemoryState {
   lastTask?: TurnTask | null;
   lastTopic?: string | null;
   lastArtifact?: ThreadArtifactMemory | null;
+  scheduleFocus?: ActiveScheduleContext | null;
   recentTurns?: Array<{
     turnId: string;
     task?: TurnTask;

@@ -208,6 +208,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/auth/password/mfa/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Verify current password to inspect, turn on, or turn off 2FA in Cognito */
+        post: operations["PasswordAuthController_mfaStart_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/password/mfa/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Complete 2FA activation or turn-off verification using the 6-digit code */
+        post: operations["PasswordAuthController_mfaConfirm_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/workspaces": {
         parameters: {
             query?: never;
@@ -250,7 +284,7 @@ export interface paths {
         get: operations["WorkspacesController_byId_v1"];
         put?: never;
         post?: never;
-        delete?: never;
+        delete: operations["WorkspacesController_deleteOrganization_v1"];
         options?: never;
         head?: never;
         patch: operations["WorkspacesController_update_v1"];
@@ -352,6 +386,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/workspaces/{workspaceId}/invitations/{invitationId}/resend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["WorkspacesController_resendInvitation_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me/workspaces": {
         parameters: {
             query?: never;
@@ -393,6 +443,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** Inspect invitation status without leaking target details to unverified callers */
         post: operations["InvitationsController_preview_v1"];
         delete?: never;
         options?: never;
@@ -409,6 +460,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** Atomically join the workspace after Cognito/Google email verification */
         post: operations["InvitationsController_accept_v1"];
         delete?: never;
         options?: never;
@@ -442,6 +494,23 @@ export interface paths {
         };
         /** Readiness probe checking PostgreSQL, Redis, and Storage */
         get: operations["HealthController_ready"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/health/knowledge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Safe aggregate operational telemetry for the knowledge ingestion and indexing pipeline */
+        get: operations["HealthController_knowledgeHealth"];
         put?: never;
         post?: never;
         delete?: never;
@@ -518,6 +587,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/workspaces/{workspaceId}/customers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["CustomersController_list_v1"];
+        put?: never;
+        post: operations["CustomersController_create_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/customers/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["CustomersController_resolve_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/customers/{customerId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["CustomersController_get_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["CustomersController_update_v1"];
+        trace?: never;
+    };
     "/api/v1/workspaces/{workspaceId}/rfqs": {
         parameters: {
             query?: never;
@@ -528,6 +645,22 @@ export interface paths {
         get: operations["RfqController_list_v1"];
         put?: never;
         post: operations["RfqController_create_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/rfqs/library": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["RfqController_listLibrary_v1"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -838,6 +971,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/workspaces/{workspaceId}/quotations/library": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["QuotationsController_listLibrary_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/workspaces/{workspaceId}/quotations/drafts": {
         parameters: {
             query?: never;
@@ -934,6 +1083,102 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/workspaces/{workspaceId}/quotations/reviews/{reviewId}/command": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["QuotationsController_applyCommand_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/quotations/reviews/{reviewId}/revise": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["QuotationsController_reviseReview_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/quotations/reviews/{reviewId}/compare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["QuotationsController_compareVersions_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/quotations/reviews/{reviewId}/notes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["QuotationsController_listNotes_v1"];
+        put?: never;
+        post: operations["QuotationsController_addNote_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/quotations/reviews/{reviewId}/documents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["QuotationsController_listLinkedDocuments_v1"];
+        put?: never;
+        post: operations["QuotationsController_addLinkedDocument_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/quotations/drafts/{draftId}/issue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["QuotationsController_issueDraft_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/workspaces/{workspaceId}/approvals": {
         parameters: {
             query?: never;
@@ -960,6 +1205,310 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["ApprovalsController_decide_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["SchedulesController_listRange_v1"];
+        put?: never;
+        post: operations["SchedulesController_createEntry_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules/upcoming": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["SchedulesController_listUpcoming_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules/availability": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["SchedulesController_findFreeSlots_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules/preferences": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["SchedulesController_getPreferences_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["SchedulesController_updatePreferences_v1"];
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules/proposals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["SchedulesController_listProposals_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules/proposals/{proposalId}/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["SchedulesController_acceptProposal_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules/proposals/{proposalId}/dismiss": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["SchedulesController_dismissProposal_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules/inbox": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["SchedulesController_listInbox_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules/inbox/{notificationId}/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["SchedulesController_markNotificationRead_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules/inbox/{notificationId}/dismiss": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["SchedulesController_dismissNotification_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules/inbox/{notificationId}/snooze": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["SchedulesController_snoozeNotification_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules/changes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["SchedulesController_getChangesSince_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules/events/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["SchedulesController_streamRecipientEvents_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules/legacy-import/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["SchedulesController_previewLegacyImport_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules/legacy-import/commit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["SchedulesController_commitLegacyImport_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules/{entryId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["SchedulesController_getEntryDetail_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["SchedulesController_patchEntry_v1"];
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules/{entryId}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["SchedulesController_cancelEntry_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules/{entryId}/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["SchedulesController_completeEntry_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/schedules/{entryId}/snooze": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["SchedulesController_snoozePersonalReminder_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1270,6 +1819,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/workspaces/{workspaceId}/knowledge/readiness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["KnowledgeController_readiness_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/workspaces/{workspaceId}/knowledge/upload-limits": {
         parameters: {
             query?: never;
@@ -1478,6 +2043,38 @@ export interface paths {
         patch: operations["KnowledgeController_sheet_v1"];
         trace?: never;
     };
+    "/api/v1/workspaces/{workspaceId}/knowledge/imports/{importId}/sheets/{sheetId}/catalog-kind": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["KnowledgeController_sheetCatalogKind_v1"];
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/knowledge/imports/{importId}/regions/{regionId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["KnowledgeController_regionOutcome_v1"];
+        trace?: never;
+    };
     "/api/v1/workspaces/{workspaceId}/knowledge/imports/{importId}/publish-mode": {
         parameters: {
             query?: never;
@@ -1584,6 +2181,70 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["KnowledgeController_replay_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/knowledge/admin/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["KnowledgeController_auditSources_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/knowledge/admin/sources/{sourceId}/dry-run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["KnowledgeController_dryRunSource_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/knowledge/admin/sources/{sourceId}/shadow-reindex": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["KnowledgeController_shadowReindexSource_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workspaces/{workspaceId}/knowledge/admin/sources/{sourceId}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["KnowledgeController_rollbackSourceGeneration_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2105,6 +2766,54 @@ export interface operations {
             };
         };
     };
+    PasswordAuthController_mfaStart_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    password: string;
+                    /** @enum {string} */
+                    intent: "check" | "enable" | "disable";
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    PasswordAuthController_mfaConfirm_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    code: string;
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     WorkspacesController_create_v1: {
         parameters: {
             query?: never;
@@ -2158,6 +2867,29 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    WorkspacesController_deleteOrganization_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    confirm: string;
+                };
+            };
+        };
         responses: {
             200: {
                 headers: {
@@ -2341,6 +3073,25 @@ export interface operations {
         };
     };
     WorkspacesController_revokeInvitation_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                invitationId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    WorkspacesController_resendInvitation_v1: {
         parameters: {
             query?: never;
             header?: never;
@@ -2549,6 +3300,24 @@ export interface operations {
             };
         };
     };
+    HealthController_knowledgeHealth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Operational indicators (no tenant data or credentials) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     DiagnosticsController_enqueue_v1: {
         parameters: {
             query?: never;
@@ -2680,6 +3449,167 @@ export interface operations {
             };
         };
     };
+    CustomersController_list_v1: {
+        parameters: {
+            query?: {
+                q?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    CustomersController_create_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * @default organization
+                     * @enum {string}
+                     */
+                    customerType?: "organization" | "individual";
+                    legalName: string;
+                    tradingName?: string | null;
+                    contactName?: string | null;
+                    email?: (string | null) | "";
+                    phone?: string | null;
+                    billingAddress?: string | null;
+                    shippingAddress?: string | null;
+                    serviceAddress?: string | null;
+                    stateName?: string | null;
+                    stateCode?: string | null;
+                    /** @default India */
+                    country?: string;
+                    taxId?: string | null;
+                    eligiblePriceScope?: string | null;
+                    contractRef?: string | null;
+                    /** @default true */
+                    isReusable?: boolean;
+                    metadata?: {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    CustomersController_resolve_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    legalName?: string;
+                    taxId?: string;
+                    email?: string;
+                    phone?: string;
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    CustomersController_get_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                customerId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    CustomersController_update_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                customerId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * @default organization
+                     * @enum {string}
+                     */
+                    customerType?: "organization" | "individual";
+                    legalName?: string;
+                    tradingName?: string | null;
+                    contactName?: string | null;
+                    email?: (string | null) | "";
+                    phone?: string | null;
+                    billingAddress?: string | null;
+                    shippingAddress?: string | null;
+                    serviceAddress?: string | null;
+                    stateName?: string | null;
+                    stateCode?: string | null;
+                    /** @default India */
+                    country?: string;
+                    taxId?: string | null;
+                    eligiblePriceScope?: string | null;
+                    contractRef?: string | null;
+                    /** @default true */
+                    isReusable?: boolean;
+                    metadata?: {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     RfqController_list_v1: {
         parameters: {
             query?: {
@@ -2721,11 +3651,39 @@ export interface operations {
                      */
                     audience?: "buyer" | "internal";
                     idempotencyKey?: string;
+                    /** @default false */
+                    asyncExtract?: boolean;
                 };
             };
         };
         responses: {
             201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    RfqController_listLibrary_v1: {
+        parameters: {
+            query?: {
+                audience?: "buyer" | "internal";
+                q?: string;
+                status?: "all" | "queued" | "running" | "completed" | "partial" | "failed" | "cancelled";
+                quoteStatus?: "all" | "quoted" | "in_review" | "not_generated";
+                threadId?: string;
+                dateFrom?: string;
+                dateTo?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3131,6 +4089,8 @@ export interface operations {
                     threadId?: string | null;
                     /** Format: uuid */
                     rfqJobId?: string | null;
+                    /** Format: uuid */
+                    customerId?: string | null;
                     buyerName?: string | null;
                     buyerScope?: string | null;
                     buyerDetails?: {
@@ -3157,6 +4117,24 @@ export interface operations {
                     /** @enum {string} */
                     templateId?: "01-executive-letter" | "02-precision-ledger" | "03-product-spotlight" | "04-technical-schedule" | "05-service-scope" | "06-milestone-proposal" | "07-recurring-plans" | "08-maintenance-coverage" | "09-supply-install" | "10-rfq-compliance" | "11-multiple-sites" | "12-quantity-tiers" | "13-comparison-brief" | "14-time-materials" | "15-rental-schedule" | "16-dispatch-plan" | "17-tax-breakdown" | "18-international-offer" | "19-studio-proposal" | "20-tender-dossier";
                     locale?: string;
+                    freightCharge?: {
+                        /**
+                         * @default inapplicable
+                         * @enum {string}
+                         */
+                        mode?: "included" | "chargeable" | "waived" | "inapplicable" | "unresolved";
+                        amount?: string | null;
+                        currency?: string | null;
+                        /** @default false */
+                        taxable?: boolean;
+                        /** @enum {string} */
+                        payer?: "buyer" | "seller" | "shared";
+                        scope?: string | null;
+                        reason?: string | null;
+                        /** Format: uuid */
+                        evidenceId?: string | null;
+                    };
+                    idempotencyKey?: string;
                     terms?: {
                         validityDays?: number;
                         paymentTerms?: string;
@@ -3172,6 +4150,7 @@ export interface operations {
                         rfqLineId?: string | null;
                         /** Format: uuid */
                         entityId?: string | null;
+                        requestedCode?: string | null;
                         itemCode?: string | null;
                         itemTitle?: string | null;
                         /**
@@ -3195,6 +4174,34 @@ export interface operations {
                         /** @enum {string|null} */
                         shortfallResolution?: "partial" | "alternative" | "other_location" | "lead_time" | "defer" | null;
                         overrideReason?: string | null;
+                        proposedCandidates?: {
+                            /** Format: uuid */
+                            entityId: string;
+                            code: string;
+                            title: string;
+                            score?: number;
+                            route?: string;
+                            reason?: string;
+                        }[];
+                        acceptSubstitution?: {
+                            /** Format: uuid */
+                            proposedEntityId: string;
+                            reason?: string;
+                            sourceLineRevision?: number;
+                        };
+                        requiredSpecs?: {
+                            fieldKey: string;
+                            label?: string;
+                            /**
+                             * @default >=
+                             * @enum {string}
+                             */
+                            operator?: ">=" | "<=" | "=" | "contains";
+                            valueNumeric?: number;
+                            valueText?: string;
+                            unit?: string | null;
+                        }[];
+                        acknowledgeSpecVariance?: boolean;
                     }[];
                 };
             };
@@ -3247,6 +4254,9 @@ export interface operations {
                      * @enum {string}
                      */
                     audience?: "buyer" | "internal";
+                    idempotencyKey?: string;
+                    /** Format: uuid */
+                    customerId?: string | null;
                     buyerName?: string | null;
                     buyerScope?: string | null;
                     buyerDetails?: {
@@ -3271,6 +4281,23 @@ export interface operations {
                     /** Format: uuid */
                     sellerLogoAssetId?: string | null;
                     locale?: string;
+                    freightCharge?: {
+                        /**
+                         * @default inapplicable
+                         * @enum {string}
+                         */
+                        mode?: "included" | "chargeable" | "waived" | "inapplicable" | "unresolved";
+                        amount?: string | null;
+                        currency?: string | null;
+                        /** @default false */
+                        taxable?: boolean;
+                        /** @enum {string} */
+                        payer?: "buyer" | "seller" | "shared";
+                        scope?: string | null;
+                        reason?: string | null;
+                        /** Format: uuid */
+                        evidenceId?: string | null;
+                    };
                     cancel?: boolean;
                     terms?: {
                         validityDays?: number;
@@ -3294,6 +4321,13 @@ export interface operations {
                         /** @enum {string|null} */
                         shortfallResolution?: "partial" | "alternative" | "other_location" | "lead_time" | "defer" | null;
                         overrideReason?: string | null;
+                        acceptSubstitution?: {
+                            /** Format: uuid */
+                            proposedEntityId: string;
+                            reason?: string;
+                            sourceLineRevision?: number;
+                        };
+                        acknowledgeSpecVariance?: boolean;
                     }[];
                     addLines?: {
                         /** Format: uuid */
@@ -3303,6 +4337,7 @@ export interface operations {
                         rfqLineId?: string | null;
                         /** Format: uuid */
                         entityId?: string | null;
+                        requestedCode?: string | null;
                         itemCode?: string | null;
                         itemTitle?: string | null;
                         /**
@@ -3326,6 +4361,34 @@ export interface operations {
                         /** @enum {string|null} */
                         shortfallResolution?: "partial" | "alternative" | "other_location" | "lead_time" | "defer" | null;
                         overrideReason?: string | null;
+                        proposedCandidates?: {
+                            /** Format: uuid */
+                            entityId: string;
+                            code: string;
+                            title: string;
+                            score?: number;
+                            route?: string;
+                            reason?: string;
+                        }[];
+                        acceptSubstitution?: {
+                            /** Format: uuid */
+                            proposedEntityId: string;
+                            reason?: string;
+                            sourceLineRevision?: number;
+                        };
+                        requiredSpecs?: {
+                            fieldKey: string;
+                            label?: string;
+                            /**
+                             * @default >=
+                             * @enum {string}
+                             */
+                            operator?: ">=" | "<=" | "=" | "contains";
+                            valueNumeric?: number;
+                            valueText?: string;
+                            unit?: string | null;
+                        }[];
+                        acknowledgeSpecVariance?: boolean;
                     }[];
                 };
             };
@@ -3400,6 +4463,33 @@ export interface operations {
         };
         responses: {
             201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_listLibrary_v1: {
+        parameters: {
+            query?: {
+                audience?: "buyer" | "internal";
+                q?: string;
+                threadId?: string;
+                rfqJobId?: string;
+                approvalStatus?: string;
+                linkedToRfq?: "all" | "rfq_only" | "direct_only";
+                dateFrom?: string;
+                dateTo?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3533,6 +4623,320 @@ export interface operations {
             };
         };
     };
+    QuotationsController_applyCommand_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                reviewId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    expectedRevision: number;
+                    /**
+                     * @default buyer
+                     * @enum {string}
+                     */
+                    audience?: "buyer" | "internal";
+                    idempotencyKey?: string;
+                    command: {
+                        /** @enum {string} */
+                        kind: "update_quantity";
+                        /** Format: uuid */
+                        lineId?: string;
+                        ordinal?: number;
+                        quotedQuantity: string;
+                        unit?: string | null;
+                    } | {
+                        /** @enum {string} */
+                        kind: "apply_discount";
+                        /** Format: uuid */
+                        lineId?: string;
+                        discountPct: number;
+                    } | {
+                        /** @enum {string} */
+                        kind: "replace_item";
+                        /** Format: uuid */
+                        lineId: string;
+                        /** Format: uuid */
+                        entityId: string;
+                        itemCode?: string | null;
+                        itemTitle?: string | null;
+                        requestedCode?: string | null;
+                        reason?: string;
+                    } | {
+                        /** @enum {string} */
+                        kind: "update_terms";
+                        validityDays?: number;
+                        paymentTerms?: string;
+                        deliveryTerms?: string;
+                        warrantyTerms?: string;
+                        notes?: string;
+                    } | {
+                        /** @enum {string} */
+                        kind: "update_freight";
+                        freightCharge?: {
+                            /**
+                             * @default inapplicable
+                             * @enum {string}
+                             */
+                            mode?: "included" | "chargeable" | "waived" | "inapplicable" | "unresolved";
+                            amount?: string | null;
+                            currency?: string | null;
+                            /** @default false */
+                            taxable?: boolean;
+                            /** @enum {string} */
+                            payer?: "buyer" | "seller" | "shared";
+                            scope?: string | null;
+                            reason?: string | null;
+                            /** Format: uuid */
+                            evidenceId?: string | null;
+                        };
+                    } | {
+                        /** @enum {string} */
+                        kind: "update_buyer";
+                        /** Format: uuid */
+                        customerId?: string | null;
+                        buyerName?: string | null;
+                        buyerDetails?: {
+                            contactName?: string | null;
+                            email?: string | null;
+                            phone?: string | null;
+                            address?: string | null;
+                            cityStateZip?: string | null;
+                            country?: string | null;
+                            taxId?: string | null;
+                            referenceNumber?: string | null;
+                            projectTitle?: string | null;
+                            shipToName?: string | null;
+                            shipToAddress?: string | null;
+                            signatoryName?: string | null;
+                            signatoryTitle?: string | null;
+                        };
+                    } | {
+                        /** @enum {string} */
+                        kind: "update_template";
+                        /** @enum {string} */
+                        templateId: "01-executive-letter" | "02-precision-ledger" | "03-product-spotlight" | "04-technical-schedule" | "05-service-scope" | "06-milestone-proposal" | "07-recurring-plans" | "08-maintenance-coverage" | "09-supply-install" | "10-rfq-compliance" | "11-multiple-sites" | "12-quantity-tiers" | "13-comparison-brief" | "14-time-materials" | "15-rental-schedule" | "16-dispatch-plan" | "17-tax-breakdown" | "18-international-offer" | "19-studio-proposal" | "20-tender-dossier";
+                    } | {
+                        /** @enum {string} */
+                        kind: "exclude_line";
+                        /** Format: uuid */
+                        lineId: string;
+                        excluded: boolean;
+                        reason?: string;
+                    };
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_reviseReview_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                reviewId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * @default buyer
+                     * @enum {string}
+                     */
+                    audience?: "buyer" | "internal";
+                    reason?: string;
+                };
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_compareVersions_v1: {
+        parameters: {
+            query?: {
+                audience?: "buyer" | "internal";
+            };
+            header?: never;
+            path: {
+                reviewId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_listNotes_v1: {
+        parameters: {
+            query?: {
+                audience?: "buyer" | "internal";
+            };
+            header?: never;
+            path: {
+                reviewId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_addNote_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                reviewId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    body: string;
+                    /**
+                     * @default internal_only
+                     * @enum {string}
+                     */
+                    visibility?: "internal_only" | "team";
+                    /** Format: uuid */
+                    draftId?: string | null;
+                };
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_listLinkedDocuments_v1: {
+        parameters: {
+            query?: {
+                audience?: "buyer" | "internal";
+            };
+            header?: never;
+            path: {
+                reviewId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_addLinkedDocument_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                reviewId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @enum {string} */
+                    documentRole: "rfq_source" | "quote_draft_pdf" | "quote_issued_pdf" | "purchase_order" | "proforma" | "invoice" | "supporting";
+                    title: string;
+                    fileName?: string | null;
+                    versionLabel?: string | null;
+                    /**
+                     * @default internal
+                     * @enum {string}
+                     */
+                    audience?: "buyer" | "internal";
+                    /** Format: uuid */
+                    sourceRefId?: string | null;
+                    metadata?: {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    QuotationsController_issueDraft_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                draftId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * @default buyer
+                     * @enum {string}
+                     */
+                    audience?: "buyer" | "internal";
+                    idempotencyKey?: string;
+                    /** @default false */
+                    approveAndIssue?: boolean;
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     ApprovalsController_list_v1: {
         parameters: {
             query?: {
@@ -3568,6 +4972,668 @@ export interface operations {
                     /** @enum {string} */
                     decision: "approved" | "rejected" | "revision_requested";
                     note?: string;
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_listRange_v1: {
+        parameters: {
+            query: {
+                from: string;
+                to: string;
+                categoryKey?: string;
+                includeCancelled?: boolean;
+                includeShared?: boolean;
+                timezone?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_createEntry_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    requestId?: string;
+                    title: string;
+                    notes?: string | null;
+                    /** @default client-meeting */
+                    categoryKey?: string;
+                    categoryLabel?: string;
+                    /**
+                     * @default meeting
+                     * @enum {string}
+                     */
+                    eventKind?: "meeting" | "reminder" | "deadline" | "dispatch" | "task" | "custom";
+                    /**
+                     * @default meet
+                     * @enum {string}
+                     */
+                    platformKey?: "meet" | "zoom" | "teams" | "phone" | "in-person" | "dispatch" | "warehouse" | "rfq-review" | "audit" | "reminder";
+                    /**
+                     * @default private
+                     * @enum {string}
+                     */
+                    privacy?: "private" | "workspace_shared";
+                    isBlocking?: boolean;
+                    /** @default false */
+                    allDay?: boolean;
+                    /** @default false */
+                    dateOnly?: boolean;
+                    localStartDate: string;
+                    localEndDate?: string | null;
+                    localStartTime?: string | null;
+                    durationMinutes?: number | null;
+                    /** @default Asia/Kolkata */
+                    timezone?: string;
+                    rrule?: string | null;
+                    location?: string | null;
+                    /** Format: uri */
+                    meetingLink?: string | null;
+                    clientLabel?: string | null;
+                    /** @default true */
+                    reminderEnabled?: boolean;
+                    reminderRules?: {
+                        /** @default default_in_app */
+                        ruleKey?: string;
+                        /**
+                         * @default in_app
+                         * @enum {string}
+                         */
+                        channel?: "in_app";
+                        offsetMinutes?: number | null;
+                        absoluteTimeLocal?: string | null;
+                    }[];
+                    /**
+                     * @default manual
+                     * @enum {string}
+                     */
+                    origin?: "manual" | "chat_explicit" | "chat_inferred" | "document_po" | "document_rfq" | "document_other" | "quotation" | "legacy_import";
+                    sourceRef?: {
+                        sourceKind: string;
+                        sourceId: string;
+                        sourceVersion?: string | null;
+                        sourceLocator?: string | null;
+                        excerpt?: string | null;
+                    } | null;
+                    obligationFingerprint?: string | null;
+                    /** @default false */
+                    allowConflictOverlap?: boolean;
+                    participantMemberIds?: string[];
+                };
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_listUpcoming_v1: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_findFreeSlots_v1: {
+        parameters: {
+            query: {
+                date: string;
+                durationMinutes?: number;
+                timezone?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_getPreferences_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_updatePreferences_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    defaultTimezone?: string;
+                    defaultMeetingDurationMinutes?: number;
+                    defaultReminderOffsetMinutes?: number;
+                    defaultDeadlineReminderTime?: string;
+                    proactiveSuggestionsEnabled?: boolean;
+                    inAppRemindersEnabled?: boolean;
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_listProposals_v1: {
+        parameters: {
+            query?: {
+                filter?: "active" | "all";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_acceptProposal_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                proposalId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    requestId?: string;
+                    expectedRevision?: number;
+                    overrides?: {
+                        title?: string;
+                        localStartDate?: string;
+                        localStartTime?: string | null;
+                        durationMinutes?: number | null;
+                        timezone?: string;
+                        notes?: string | null;
+                        reminderEnabled?: boolean;
+                        reminderOffsetMinutes?: number;
+                        allowConflictOverlap?: boolean;
+                    };
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_dismissProposal_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                proposalId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    requestId?: string;
+                    expectedRevision?: number;
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_listInbox_v1: {
+        parameters: {
+            query?: {
+                limit?: number;
+                unreadOnly?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_markNotificationRead_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notificationId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_dismissNotification_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notificationId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_snoozeNotification_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notificationId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @default 15 */
+                    snoozeMinutes?: number;
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_getChangesSince_v1: {
+        parameters: {
+            query?: {
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_streamRecipientEvents_v1: {
+        parameters: {
+            query?: {
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_previewLegacyImport_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @default Asia/Kolkata */
+                    timezone?: string;
+                    items: {
+                        legacyId: string;
+                        /** @enum {string} */
+                        sourceKey: "schedule_v4" | "schedule_v3" | "reminders_v1";
+                        title: string;
+                        categoryKey?: string;
+                        platformKey?: string;
+                        dateKey?: string;
+                        startHour?: number;
+                        startMinute?: number;
+                        durationMinutes?: number;
+                        dateTimeLabel?: string;
+                        reminderSet?: boolean;
+                        notes?: string;
+                    }[];
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_commitLegacyImport_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @default Asia/Kolkata */
+                    timezone?: string;
+                    items: {
+                        legacyId: string;
+                        /** @enum {string} */
+                        sourceKey: "schedule_v4" | "schedule_v3" | "reminders_v1";
+                        title: string;
+                        categoryKey?: string;
+                        platformKey?: string;
+                        dateKey?: string;
+                        startHour?: number;
+                        startMinute?: number;
+                        durationMinutes?: number;
+                        dateTimeLabel?: string;
+                        reminderSet?: boolean;
+                        notes?: string;
+                    }[];
+                };
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_getEntryDetail_v1: {
+        parameters: {
+            query?: {
+                occurrenceKey?: string;
+            };
+            header?: never;
+            path: {
+                entryId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_patchEntry_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                entryId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    requestId?: string;
+                    expectedVersion: number;
+                    /**
+                     * @default series
+                     * @enum {string}
+                     */
+                    scope?: "single" | "this_and_future" | "series";
+                    occurrenceKey?: string;
+                    title?: string;
+                    notes?: string | null;
+                    categoryKey?: string;
+                    categoryLabel?: string;
+                    /** @enum {string} */
+                    eventKind?: "meeting" | "reminder" | "deadline" | "dispatch" | "task" | "custom";
+                    /** @enum {string} */
+                    platformKey?: "meet" | "zoom" | "teams" | "phone" | "in-person" | "dispatch" | "warehouse" | "rfq-review" | "audit" | "reminder";
+                    /** @enum {string} */
+                    privacy?: "private" | "workspace_shared";
+                    isBlocking?: boolean;
+                    allDay?: boolean;
+                    dateOnly?: boolean;
+                    localStartDate?: string;
+                    localEndDate?: string | null;
+                    localStartTime?: string | null;
+                    durationMinutes?: number | null;
+                    timezone?: string;
+                    rrule?: string | null;
+                    location?: string | null;
+                    /** Format: uri */
+                    meetingLink?: string | null;
+                    clientLabel?: string | null;
+                    reminderEnabled?: boolean;
+                    reminderRules?: {
+                        /** @default default_in_app */
+                        ruleKey?: string;
+                        /**
+                         * @default in_app
+                         * @enum {string}
+                         */
+                        channel?: "in_app";
+                        offsetMinutes?: number | null;
+                        absoluteTimeLocal?: string | null;
+                    }[];
+                    /** @default false */
+                    allowConflictOverlap?: boolean;
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_cancelEntry_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                entryId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    requestId?: string;
+                    expectedVersion: number;
+                    /**
+                     * @default series
+                     * @enum {string}
+                     */
+                    scope?: "single" | "this_and_future" | "series";
+                    occurrenceKey?: string;
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_completeEntry_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                entryId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    requestId?: string;
+                    expectedVersion: number;
+                    /**
+                     * @default series
+                     * @enum {string}
+                     */
+                    scope?: "single" | "this_and_future" | "series";
+                    occurrenceKey?: string;
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    SchedulesController_snoozePersonalReminder_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                entryId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    requestId?: string;
+                    occurrenceKey?: string;
+                    /** @default 15 */
+                    snoozeMinutes?: number;
                 };
             };
         };
@@ -4139,6 +6205,7 @@ export interface operations {
                         buyerName?: string | null;
                         contactName?: string | null;
                         email?: string | null;
+                        phone?: string | null;
                         address?: string | null;
                         taxId?: string | null;
                         validityDays?: number;
@@ -4151,6 +6218,23 @@ export interface operations {
                 };
             };
         };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    KnowledgeController_readiness_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             200: {
                 headers: {
@@ -4531,6 +6615,63 @@ export interface operations {
             };
         };
     };
+    KnowledgeController_sheetCatalogKind_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                importId: string;
+                sheetId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    expectedRevision: number;
+                    /** @enum {string} */
+                    catalogKind: "product" | "service" | "mixed";
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    KnowledgeController_regionOutcome_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                importId: string;
+                regionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    expectedRevision: number;
+                    /** @enum {string} */
+                    outcome: "awaiting_review" | "excluded";
+                    reason?: string;
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     KnowledgeController_mode_v1: {
         parameters: {
             query?: never;
@@ -4686,6 +6827,88 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    KnowledgeController_auditSources_v1: {
+        parameters: {
+            query?: {
+                sourceId?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    KnowledgeController_dryRunSource_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sourceId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    KnowledgeController_shadowReindexSource_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sourceId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    KnowledgeController_rollbackSourceGeneration_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sourceId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    targetGeneration?: number;
+                };
+            };
+        };
         responses: {
             200: {
                 headers: {

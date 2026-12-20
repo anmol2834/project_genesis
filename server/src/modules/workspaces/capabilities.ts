@@ -27,6 +27,9 @@ export const WORKSPACE_CAPABILITIES = [
   'billing.read',
   'billing.manage',
   'conversations.view_all',
+  'schedules.read',
+  'schedules.manage_own',
+  'schedules.manage_shared',
 ] as const;
 
 export type WorkspaceCapability = (typeof WORKSPACE_CAPABILITIES)[number];
@@ -62,6 +65,9 @@ export const ROLE_CAPABILITIES: Record<WorkspaceRole, readonly WorkspaceCapabili
     'billing.read',
     'billing.manage',
     'conversations.view_all',
+    'schedules.read',
+    'schedules.manage_own',
+    'schedules.manage_shared',
   ],
   // Members can converse using buyer-safe knowledge, manage their own personal security/2FA,
   // and prepare quotation drafts in their own isolated chat threads.
@@ -75,6 +81,8 @@ export const ROLE_CAPABILITIES: Record<WorkspaceRole, readonly WorkspaceCapabili
     'knowledge.read',
     'quotes.review',
     'quotes.generate_draft',
+    'schedules.read',
+    'schedules.manage_own',
   ],
 };
 

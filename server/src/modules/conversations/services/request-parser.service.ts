@@ -21,6 +21,7 @@ import type { RequestBudget, SpanRecorder } from '../../../common/utils/request-
 import { parseIndianNumberExpression } from '../../knowledge/domain/measure-registry.js';
 import { detectCurrencyIn, parseBasis } from '../../knowledge/domain/values.js';
 import { normalizeIdentifierCode } from '../../knowledge/services/knowledge-retrieval.service.js';
+import { planScheduleFromTurn, type SchedulePlan } from '../../schedules/domain/schedule-planner.js';
 import type {
   AnswerLanguage,
   HardPredicate,
@@ -1529,7 +1530,7 @@ export class RequestParserService {
     message: string,
     attachmentIds: string[],
     memory: ThreadMemoryState,
-    runtime?: { budget?: RequestBudget; telemetry?: SpanRecorder },
+    runtime?: { budget?: RequestBudget; telemetry?: SpanRecorder; anchorNowUtc?: Date; timezone?: string },
   ): Promise<{
     task: TurnTask;
     language: AnswerLanguage;
@@ -1576,6 +1577,135 @@ export class RequestParserService {
     const isEmail = isEmailComposeRequest(trimmed);
     const isEdit = !isEmail && isEditDraftRequest(trimmed, memory);
     const responseFormat = extractResponseFormatSpec(trimmed, memory, isEmail, isEdit);
+
+    // 0b) Scheduling interceptor — runs BEFORE ACK_RE, attachment_summary, rfq_attachment,
+    //     measure_filter, catalog_browse, and quote shortcuts!
+    const lastTurnId = memory.recentTurns?.[memory.recentTurns.length - 1]?.turnId ?? null;
+    const schedulePlan = planScheduleFromTurn({
+      message: trimmed,
+      attachmentIds,
+      anchorNowUtc: runtime?.anchorNowUtc ?? new Date(),
+      timezone: runtime?.timezone ?? null,
+      context: {
+        ...(memory.scheduleFocus ?? {}),
+        lastTurnId,
+        hasCompetingQuoteAction: Boolean(
+          memory.lastPendingActionId &&
+            memory.lastPendingActionKind &&
+            memory.lastPendingActionKind !== 'download_draft_pdf',
+        ),
+      },
+    });
+
+    const mapScheduleIntent = (plan: SchedulePlan): RequirementIntent => {
+      if (plan.extractFromAttachment) return 'schedule_document_extract';
+      switch (plan.intent) {
+        case 'create':
+          return 'schedule_create';
+        case 'list':
+        case 'inspect':
+        case 'find_free_time':
+          return 'schedule_read';
+        case 'update':
+        case 'reschedule':
+        case 'change_reminder':
+          return 'schedule_update';
+        case 'cancel':
+          return 'schedule_cancel';
+        case 'complete':
+          return 'schedule_complete';
+        case 'snooze':
+          return 'schedule_snooze';
+        case 'accept_proposal':
+          return 'schedule_accept_proposal';
+        case 'dismiss_proposal':
+          return 'schedule_dismiss_proposal';
+        default:
+          return 'schedule_read';
+      }
+    };
+
+    // Pure schedule-only turn (direct command, read, follow-up clarification, proposal consent, or PO deadline schedule)
+    if (
+      schedulePlan.intent !== 'none' &&
+      schedulePlan.decision !== 'suppress' &&
+      schedulePlan.isScheduleOnly &&
+      !schedulePlan.isMixedWithOtherTask
+    ) {
+      const reqIntent = mapScheduleIntent(schedulePlan);
+      const task: TurnTask =
+        schedulePlan.decision === 'read' ? 'schedule_read' : 'schedule_action';
+      return {
+        task,
+        language,
+        responseFormat: {
+          ...responseFormat,
+          format: 'paragraph',
+          forbidTables: true,
+        },
+        requirements: [
+          {
+            id: 'req-schedule-1',
+            originalSpans: [{ start: 0, end: trimmed.length, text: trimmed }],
+            rawText: trimmed,
+            intent: reqIntent,
+            queryMode: 'no_retrieval',
+            requestedFields: ['schedule'],
+            entityRefs: attachmentIds.map((id) => ({ raw: id, kind: 'document_ref' as const })),
+            hardPredicates: [],
+            preferences: [],
+            alternatives: [],
+            exclusions: [],
+            dependencies: [],
+            schedulePlan,
+          },
+        ],
+        updatedConstraints: memory.activeConstraints,
+      };
+    }
+
+    // Independent mixed turn (e.g., "Create a quote for SKU-123, 2 units, and remind me at 4 PM tomorrow to follow up.")
+    if (
+      schedulePlan.intent !== 'none' &&
+      schedulePlan.decision !== 'suppress' &&
+      schedulePlan.isMixedWithOtherTask &&
+      schedulePlan.remainingNonScheduleText
+    ) {
+      const primaryParsed = await this.parseTurn(
+        schedulePlan.remainingNonScheduleText,
+        attachmentIds,
+        memory,
+        runtime,
+      );
+      const scheduleReq: Requirement = {
+        id: `req-schedule-${primaryParsed.requirements.length + 1}`,
+        originalSpans: [
+          {
+            start: trimmed.length - (schedulePlan.scheduleClauseText?.length ?? 0),
+            end: trimmed.length,
+            text: schedulePlan.scheduleClauseText ?? trimmed,
+          },
+        ],
+        rawText: schedulePlan.scheduleClauseText ?? trimmed,
+        intent: mapScheduleIntent(schedulePlan),
+        queryMode: 'no_retrieval',
+        requestedFields: ['schedule'],
+        entityRefs: [],
+        hardPredicates: [],
+        preferences: [],
+        alternatives: [],
+        exclusions: [],
+        dependencies: [],
+        schedulePlan,
+      };
+      return {
+        task: 'schedule_mixed',
+        language: primaryParsed.language,
+        responseFormat: primaryParsed.responseFormat,
+        requirements: [...primaryParsed.requirements, scheduleReq],
+        updatedConstraints: primaryParsed.updatedConstraints,
+      };
+    }
 
     // 1) Pure acknowledgment with no attachments -> no-retrieval fast path
     if (attachmentIds.length === 0 && ACK_RE.test(trimmed)) {

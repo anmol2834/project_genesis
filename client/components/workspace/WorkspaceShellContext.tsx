@@ -36,6 +36,12 @@ import {
 } from "./workspace-data";
 import { useAllKnowledgeSources, useKnowledgeOverview, useKnowledgeReadiness } from "@/lib/knowledge/hooks";
 import { useConversationThreads } from "@/lib/conversations/hooks";
+import {
+  useScheduleMutations,
+  useScheduleRealtimeStream,
+  useUpcomingSchedules,
+} from "@/lib/schedules/hooks";
+import type { ScheduleNotificationView, ScheduleProposalView } from "@/lib/schedules/api";
 import { WorkspaceSidebar, type CenterViewMode } from "./WorkspaceSidebar";
 import { WorkspaceInspector } from "./WorkspaceInspector";
 import styles from "./WorkspaceDashboard.module.scss";
@@ -94,6 +100,12 @@ interface WorkspaceShellContextValue {
   markCategoryUploaded: (slug: KnowledgeCategorySlug) => void;
   schedules: ScheduleReminderItem[];
   schedulesLoading: boolean;
+  schedulesError: boolean;
+  retrySchedules: () => void;
+  unreadNotifications: readonly ScheduleNotificationView[];
+  pendingScheduleProposals: readonly ScheduleProposalView[];
+  dismissScheduleNotification: (notificationId: string) => void;
+  snoozeScheduleNotification: (entryId: string, minutes: number, occurrenceKey?: string | null) => void;
   setSchedules: React.Dispatch<React.SetStateAction<ScheduleReminderItem[]>>;
   members: MemberView[];
   chatThreads: ChatThreadSummary[];
@@ -294,56 +306,85 @@ export function WorkspaceShellProvider({
     },
     []
   );
-  const remindersStorageKey = `proxipilot.reminders.v1.${userId}.${workspaceId}`;
-  const [schedules, setSchedulesState] = React.useState<ScheduleReminderItem[]>([]);
-  const [loadedRemindersKey, setLoadedRemindersKey] = React.useState<string | null>(null);
-  const schedulesLoading = loadedRemindersKey !== remindersStorageKey;
+  const upcomingSchedulesQuery = useUpcomingSchedules(userId, workspaceId, true);
+  const scheduleMutations = useScheduleMutations(userId, workspaceId);
 
-  React.useEffect(() => {
-    let active = true;
-    const timer = window.setTimeout(() => {
-      if (!active) return;
-      let hydrated: ScheduleReminderItem[] = [];
-      try {
-        const raw = window.localStorage.getItem(remindersStorageKey);
-        if (raw) {
-          const parsed = JSON.parse(raw) as unknown;
-          if (Array.isArray(parsed)) {
-            hydrated = parsed.filter(
-              (item): item is ScheduleReminderItem =>
-                Boolean(item && typeof item === "object" && "id" in item && "title" in item)
-            );
-          }
-        }
-      } catch {
-        hydrated = [];
-      }
-      setSchedulesState(hydrated);
-      setLoadedRemindersKey(remindersStorageKey);
-    }, 260);
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, [remindersStorageKey]);
+  const schedulesLoading = upcomingSchedulesQuery.isLoading;
+  const schedulesError = upcomingSchedulesQuery.isError;
+  const retrySchedules = React.useCallback(() => {
+    void upcomingSchedulesQuery.refetch();
+  }, [upcomingSchedulesQuery]);
+
+  const unreadNotifications = React.useMemo<readonly ScheduleNotificationView[]>(
+    () => upcomingSchedulesQuery.data?.unreadNotifications ?? [],
+    [upcomingSchedulesQuery.data?.unreadNotifications]
+  );
+  const pendingScheduleProposals = React.useMemo<readonly ScheduleProposalView[]>(
+    () => upcomingSchedulesQuery.data?.pendingProposals ?? [],
+    [upcomingSchedulesQuery.data?.pendingProposals]
+  );
+
+  const schedules = React.useMemo<ScheduleReminderItem[]>(() => {
+    const upcoming = upcomingSchedulesQuery.data?.upcoming ?? [];
+    return upcoming.map((occ) => {
+      const kindMap: Record<string, ScheduleReminderItem["kind"]> = {
+        meeting: "Meeting",
+        dispatch: "Shipping",
+        task: "Follow-up",
+        reminder: "Reminder",
+        deadline: "Deadline",
+      };
+      const timeLabel = occ.allDay
+        ? `${occ.localStartDate} · All day`
+        : occ.localStartTime
+          ? `${occ.localStartDate} · ${occ.localStartTime}`
+          : occ.localStartDate;
+      return {
+        id: `${occ.entryId}:${occ.occurrenceKey}`,
+        entryId: occ.entryId,
+        occurrenceKey: occ.occurrenceKey,
+        localStartDate: occ.localStartDate,
+        timezone: occ.timezone,
+        title: occ.title,
+        kind: kindMap[occ.eventKind] ?? "Event",
+        dateTimeLabel: timeLabel,
+        participantOrClient: occ.categoryLabel || occ.categoryKey,
+        reminderEnabled: occ.reminderEnabled,
+        alarms: {
+          googleCalendar: false,
+          clockAlarm: occ.reminderEnabled,
+          emailReminder: false,
+        },
+        status: occ.status === "confirmed" ? "Scheduled" : "Active",
+      };
+    });
+  }, [upcomingSchedulesQuery.data?.upcoming]);
 
   const setSchedules = React.useCallback<
     React.Dispatch<React.SetStateAction<ScheduleReminderItem[]>>
   >(
-    (updater) => {
-      setSchedulesState((prev) => {
-        const next = typeof updater === "function" ? updater(prev) : updater;
-        if (typeof window !== "undefined") {
-          try {
-            window.localStorage.setItem(remindersStorageKey, JSON.stringify(next));
-          } catch {
-            // ignore storage errors
-          }
-        }
-        return next;
+    () => {
+      void upcomingSchedulesQuery.refetch();
+    },
+    [upcomingSchedulesQuery]
+  );
+
+  const dismissScheduleNotification = React.useCallback(
+    (notificationId: string) => {
+      scheduleMutations.dismissNotif.mutate(notificationId);
+    },
+    [scheduleMutations.dismissNotif]
+  );
+
+  const snoozeScheduleNotification = React.useCallback(
+    (entryId: string, minutes: number, occurrenceKey?: string | null) => {
+      scheduleMutations.snooze.mutate({
+        entryId,
+        snoozeMinutes: minutes,
+        occurrenceKey: occurrenceKey ?? undefined,
       });
     },
-    [remindersStorageKey]
+    [scheduleMutations.snooze]
   );
 
   const membersQuery = useQuery({
@@ -391,6 +432,12 @@ export function WorkspaceShellProvider({
   const showToast = React.useCallback((message: string) => {
     setToastState({ id: Date.now(), text: message });
   }, []);
+
+  useScheduleRealtimeStream(userId, workspaceId, true, (notif) => {
+    if (notif?.title) {
+      showToast(`Reminder: ${notif.title}`);
+    }
+  });
 
   React.useEffect(() => {
     if (!toastState) return;
@@ -744,6 +791,12 @@ export function WorkspaceShellProvider({
       markCategoryUploaded,
       schedules,
       schedulesLoading,
+      schedulesError,
+      retrySchedules,
+      unreadNotifications,
+      pendingScheduleProposals,
+      dismissScheduleNotification,
+      snoozeScheduleNotification,
       setSchedules,
       members,
       chatThreads,
@@ -788,6 +841,12 @@ export function WorkspaceShellProvider({
       markCategoryUploaded,
       schedules,
       schedulesLoading,
+      schedulesError,
+      retrySchedules,
+      unreadNotifications,
+      pendingScheduleProposals,
+      dismissScheduleNotification,
+      snoozeScheduleNotification,
       setSchedules,
       members,
       chatThreads,
@@ -864,13 +923,23 @@ export function WorkspaceShellProvider({
             membersLoading={membersLoading}
             schedules={schedules}
             schedulesLoading={schedulesLoading}
+            schedulesError={schedulesError}
+            onRetrySchedules={retrySchedules}
+            unreadNotifications={unreadNotifications}
+            pendingProposalsCount={pendingScheduleProposals.length}
+            onDismissNotification={dismissScheduleNotification}
+            onSnoozeNotification={snoozeScheduleNotification}
             activeSection={
               isMembersRoute ? "members" : isSettingsRoute ? "settings" : null
             }
             onViewAllReminders={() => navigateView("schedules")}
             onSelectReminder={(sch) => {
-              navigateView("schedules");
-              showToast(`${sch.dateTimeLabel} · ${sch.title}`);
+              const qs = new URLSearchParams();
+              if (sch.localStartDate) qs.set("date", sch.localStartDate);
+              if (sch.entryId) qs.set("eventId", sch.entryId);
+              if (sch.occurrenceKey) qs.set("occurrenceKey", sch.occurrenceKey);
+              const queryStr = qs.toString();
+              router.push(queryStr ? `${scheduleRoute}?${queryStr}` : scheduleRoute);
             }}
             onOpenAddMember={() => navigateView("members")}
             onOpenSettings={() => navigateView("settings")}
@@ -1072,13 +1141,24 @@ export function WorkspaceShellProvider({
           membersLoading={membersLoading}
           schedules={schedules}
           schedulesLoading={schedulesLoading}
+          schedulesError={schedulesError}
+          onRetrySchedules={retrySchedules}
+          unreadNotifications={unreadNotifications}
+          pendingProposalsCount={pendingScheduleProposals.length}
+          onDismissNotification={dismissScheduleNotification}
+          onSnoozeNotification={snoozeScheduleNotification}
           activeSection={
             isMembersRoute ? "members" : isSettingsRoute ? "settings" : null
           }
           onViewAllReminders={() => navigateView("schedules")}
           onSelectReminder={(sch) => {
-            navigateView("schedules");
-            showToast(`${sch.dateTimeLabel} · ${sch.title}`);
+            setMobileInspectorOpen(false);
+            const qs = new URLSearchParams();
+            if (sch.localStartDate) qs.set("date", sch.localStartDate);
+            if (sch.entryId) qs.set("eventId", sch.entryId);
+            if (sch.occurrenceKey) qs.set("occurrenceKey", sch.occurrenceKey);
+            const queryStr = qs.toString();
+            router.push(queryStr ? `${scheduleRoute}?${queryStr}` : scheduleRoute);
           }}
           onOpenAddMember={() => {
             setMobileInspectorOpen(false);

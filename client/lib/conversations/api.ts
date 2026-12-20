@@ -31,6 +31,7 @@ export interface EvidenceRef {
 }
 
 export type TurnTask =
+  | "greeting"
   | "platform_help"
   | "company_info"
   | "support_qa"
@@ -40,8 +41,12 @@ export type TurnTask =
   | "catalog_browse"
   | "exact_lookup"
   | "start_or_resume_quote"
+  | "quote_document_action"
   | "attachment_summary"
   | "attachment_rfq"
+  | "schedule_action"
+  | "schedule_read"
+  | "schedule_mixed"
   | "pagination"
   | "clarification"
   | "acknowledgment";
@@ -103,6 +108,116 @@ export type PresentationBlock =
       title?: string | null;
       mode: PresentationCatalogMode;
       entityIds: string[];
+    }
+  | {
+      type: "schedule_receipt";
+      action: "created" | "updated" | "rescheduled" | "cancelled" | "completed" | "snoozed";
+      entryId: string;
+      occurrenceKey: string;
+      version: number;
+      title: string;
+      eventKind: string;
+      categoryKey: string;
+      platformKey: string;
+      localStartDate: string;
+      localStartTime: string | null;
+      durationMinutes: number | null;
+      timezone: string;
+      readableTime: string;
+      reminderText: string | null;
+      omittedPastDefaultReminder?: boolean;
+      meetingLink?: string | null;
+      sourceLocator?: string | null;
+      canUndo: boolean;
+    }
+  | {
+      type: "schedule_proposal";
+      proposalId: string;
+      revision: number;
+      state: "awaiting_details" | "pending_consent" | "accepted" | "dismissed" | "expired";
+      reasonSummary: string;
+      candidate: {
+        title: string;
+        eventKind: "meeting" | "reminder" | "deadline" | "dispatch" | "task" | "custom";
+        categoryKey: string;
+        categoryLabel: string;
+        platformKey: string;
+        localStartDate: string | null;
+        localStartTime: string | null;
+        durationMinutes: number | null;
+        dateOnly: boolean;
+        allDay: boolean;
+        timezone: string;
+        reminderEnabled: boolean;
+        reminderOffsetMinutes: number | null;
+        notes: string | null;
+        clientLabel: string | null;
+        location: string | null;
+        rrule: string | null;
+        sourceRole?: string | null;
+      };
+      missingFields: string[];
+      sourceRef?: {
+        sourceKind: string;
+        sourceId: string;
+        sourceVersion?: string | null;
+        sourceLocator?: string | null;
+        excerpt?: string | null;
+      } | null;
+      readableTime: string | null;
+    }
+  | {
+      type: "schedule_agenda";
+      title: string;
+      dateLabel: string;
+      timezone: string;
+      items: Array<{
+        entryId: string;
+        occurrenceKey: string;
+        title: string;
+        eventKind: string;
+        categoryKey: string;
+        platformKey: string;
+        localStartDate: string;
+        localStartTime: string | null;
+        readableTime: string;
+        reminderEnabled: boolean;
+        status: string;
+      }>;
+    }
+  | {
+      type: "schedule_clarification";
+      proposalId?: string | null;
+      question: string;
+      preservedDate?: string | null;
+      preservedTitle?: string | null;
+      missingFields: string[];
+      options?: string[];
+    }
+  | {
+      type: "schedule_conflict";
+      message: string;
+      candidate: {
+        title: string;
+        eventKind: "meeting" | "reminder" | "deadline" | "dispatch" | "task" | "custom";
+        categoryKey: string;
+        categoryLabel: string;
+        platformKey: string;
+        localStartDate: string | null;
+        localStartTime: string | null;
+        durationMinutes: number | null;
+        dateOnly: boolean;
+        allDay: boolean;
+        timezone: string;
+        reminderEnabled: boolean;
+        reminderOffsetMinutes: number | null;
+        notes: string | null;
+        clientLabel: string | null;
+        location: string | null;
+        rrule: string | null;
+      };
+      conflicts: Array<{ startAt: string; endAt: string; title: string | null; isPrivate: boolean }>;
+      freeSlots: Array<{ startTime: string; endTime: string; startAt: string; endAt: string }>;
     };
 
 export interface TurnPresentation {

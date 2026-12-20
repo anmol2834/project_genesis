@@ -625,36 +625,6 @@
   font-weight: 700;
 }
 
-.avatarStackRow {
-  display: flex;
-  align-items: center;
-}
-
-.avatarBubble {
-  width: 18px;
-  height: 18px;
-  border-radius: 9999px;
-  border: 1.5px solid var(--surface-card);
-  font-size: 0.54rem;
-  font-weight: 700;
-  color: #ffffff;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  margin-left: -4px;
-
-  &:first-child {
-    margin-left: 0;
-  }
-}
-
-.avatarPlus {
-  margin-left: 4px;
-  font-size: 0.63rem;
-  font-weight: 600;
-  color: var(--text-muted);
-}
-
 .cardActionBtn {
   width: 100%;
   height: 25px;

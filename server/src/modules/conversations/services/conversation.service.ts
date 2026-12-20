@@ -12,7 +12,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
+import { HttpStatus, Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { sql } from 'drizzle-orm';
 import { apiError } from '../../../common/utils/api-error.js';
 import { RequestBudget, SpanRecorder } from '../../../common/utils/request-telemetry.js';
@@ -21,6 +21,7 @@ import { audit, jsonb, one, q, redact, textArray, uuidArray } from '../../knowle
 import { KnowledgeRetrievalService } from '../../knowledge/services/knowledge-retrieval.service.js';
 import { QuotationsService } from '../../quotations/services/quotations.service.js';
 import { RfqService } from '../../rfq/services/rfq.service.js';
+import { ScheduleChatOrchestrator } from '../../schedules/services/schedule-chat-orchestrator.js';
 import type {
   AggregateProofReceipt,
   Audience,
@@ -96,6 +97,7 @@ export class ConversationService {
     @Inject(ResultSessionService) private readonly resultSessions: ResultSessionService,
     @Inject(QuotationsService) private readonly quotations: QuotationsService,
     @Inject(ConversationWorkflowService) private readonly workflows: ConversationWorkflowService,
+    @Optional() @Inject(ScheduleChatOrchestrator) private readonly scheduleOrchestrator?: ScheduleChatOrchestrator,
   ) {}
 
   /* ------------------------------------------------------ Threads ------- */
@@ -661,9 +663,14 @@ export class ConversationService {
 
     await emitEvent('progress', 'Understanding your request', { revision: ctx.revision });
 
-    // 1) Parse into validated requirements (with bounded planner deadline)
+    // 1) Parse into validated requirements (with bounded planner deadline & trusted turn clock)
+    const anchorNowUtc = new Date(scope.currentTime || Date.now());
     const parsed = await telemetry.measure('parse_turn', () =>
-      this.parser.parseTurn(ctx.message, ctx.attachmentIds, ctx.memory, { budget, telemetry }),
+      this.parser.parseTurn(ctx.message, ctx.attachmentIds, ctx.memory, {
+        budget,
+        telemetry,
+        anchorNowUtc,
+      }),
     );
     const requirements = parsed.requirements;
 
@@ -754,6 +761,32 @@ export class ConversationService {
           ],
           clarification: null,
           actions: [{ kind: 'retry_requirement', label: `Retry "${req.rawText.slice(0, 40)}"`, targetId: req.id }],
+          displayedItems: [],
+          sourceVersions: [],
+          recoveryReason: null,
+        };
+      }
+
+      if (req.intent.startsWith('schedule_')) {
+        return {
+          requirement: req,
+          status: 'verified',
+          branchOutcomes: [
+            {
+              requirementId: req.id,
+              route: 'no_retrieval',
+              status: 'ok',
+              candidates: 0,
+              coverage: 'complete',
+              duration: 0,
+              safeError: null,
+            },
+          ],
+          supportedClaims: [],
+          conditionalClaims: [],
+          gaps: [],
+          clarification: null,
+          actions: [],
           displayedItems: [],
           sourceVersions: [],
           recoveryReason: null,
@@ -1753,11 +1786,33 @@ export class ConversationService {
       parsed.task === 'platform_help' || parsed.task === 'compose_email' || parsed.task === 'edit_draft';
     const workspaceHelp = needsHelpReadiness ? await this.loadWorkspaceHelpReadiness(ws, scope) : undefined;
 
-    // Inspect attachment bytes read-only when summarizing files without triggering RFQ workflow
-    const attachmentSummaryData =
-      parsed.task === 'attachment_summary' && ctx.attachmentIds.length > 0
-        ? await this.rfq.inspectAttachmentsForSummary(ws, scope.actorId, ctx.attachmentIds)
+    // Inspect attachment bytes read-only when summarizing files or extracting PO/document deadlines
+    const scheduleReq = requirements.find((r) => r.intent.startsWith('schedule_') && r.schedulePlan);
+    const needsAttachmentInspection =
+      (parsed.task === 'attachment_summary' || Boolean(scheduleReq?.schedulePlan?.extractFromAttachment)) &&
+      ctx.attachmentIds.length > 0;
+    const attachmentSummaryData = needsAttachmentInspection
+      ? await this.rfq.inspectAttachmentsForSummary(ws, scope.actorId, ctx.attachmentIds)
+      : null;
+
+    // Pre-execute read-only schedule queries outside write locks
+    const scheduleReadOutcome =
+      scheduleReq?.schedulePlan &&
+      scheduleReq.schedulePlan.decision === 'read' &&
+      this.scheduleOrchestrator &&
+      scope.actorId
+        ? await this.scheduleOrchestrator.executeReadPlan(
+            ws,
+            { userId: scope.actorId, capabilities: scope.capabilities },
+            scheduleReq.schedulePlan,
+            anchorNowUtc,
+            ctx.memory.scheduleFocus ?? null,
+          )
         : null;
+
+    if (scheduleReadOutcome && parsed.task === 'schedule_read') {
+      directResponseText = scheduleReadOutcome.answerText;
+    }
 
     // Filter displayed catalog memory strictly to authorized sellable entity kinds
     const selectableDisplayed = rawDisplayed.filter(
@@ -1856,13 +1911,23 @@ export class ConversationService {
         ? preliminaryBrowseItems.filter((item) => isSelectableCatalogKind(item.entityKind))
         : [];
 
+    const isPureScheduleTurn = parsed.task === 'schedule_action' || parsed.task === 'schedule_read';
     const turnResult: TurnResult = {
       revision: ctx.revision,
       status: turnStatus,
-      task: rendered.presentation?.task ?? parsed.task,
-      answerText: rendered.answerText,
+      task: isPureScheduleTurn ? parsed.task : (rendered.presentation?.task ?? parsed.task),
+      answerText: scheduleReadOutcome && isPureScheduleTurn ? scheduleReadOutcome.answerText : rendered.answerText,
       answerLanguage: parsed.language,
-      presentation: rendered.presentation,
+      presentation:
+        scheduleReadOutcome && isPureScheduleTurn
+          ? {
+              version: 1,
+              task: parsed.task,
+              language: parsed.language,
+              catalogMode: 'none',
+              blocks: scheduleReadOutcome.blocks,
+            }
+          : rendered.presentation,
       requirements,
       branchOutcomes: allBranches,
       supportedClaims: allSupported,
@@ -1877,13 +1942,13 @@ export class ConversationService {
         failedRequirements: failedCount,
         degraded,
       },
-      displayedEntityIds: catalogMode === 'none' ? [] : displayedEntityIds,
+      displayedEntityIds: isPureScheduleTurn || catalogMode === 'none' ? [] : displayedEntityIds,
       rfqJobId,
       sourceVersions: [...allSourceVersions],
-      resultSession: activeSessionMeta,
-      workflow: workflowContract,
-      browseItems: visibleBrowseItems.length > 0 ? visibleBrowseItems : undefined,
-      aggregateProofs: allAggregateProofs.length > 0 ? allAggregateProofs : undefined,
+      resultSession: isPureScheduleTurn ? null : activeSessionMeta,
+      workflow: isPureScheduleTurn ? null : workflowContract,
+      browseItems: !isPureScheduleTurn && visibleBrowseItems.length > 0 ? visibleBrowseItems : undefined,
+      aggregateProofs: !isPureScheduleTurn && allAggregateProofs.length > 0 ? allAggregateProofs : undefined,
       policyVersion: rendered.policyVersion,
     };
 
@@ -2007,6 +2072,7 @@ export class ConversationService {
       lastTask: (turnResult.task ?? parsed.task) as TurnTask,
       lastTopic: ctx.message.slice(0, 80),
       lastArtifact: nextLastArtifact,
+      scheduleFocus: scheduleReadOutcome?.nextScheduleFocus ?? ctx.memory.scheduleFocus ?? null,
       recentTurns: nextRecentTurns,
       activeConstraints: parsed.updatedConstraints ?? ctx.memory.activeConstraints,
     };
@@ -2059,6 +2125,131 @@ export class ConversationService {
             )
             WHERE r.workspace_id = ${ws} AND r.turn_id = ${ctx.turnId}
               AND r.revision = ${ctx.revision} AND r.requirement_id = x.requirement_id`);
+        }
+
+        // Guard: when a turn will commit schedule writes or proposals, lock the turn row first
+        // and verify it has NOT been cancelled before executing schedule mutations in the same tx.
+        const hasScheduleMutation = Boolean(
+          scheduleReq?.schedulePlan &&
+            scheduleReq.schedulePlan.decision !== 'read' &&
+            scheduleReq.schedulePlan.decision !== 'suppress' &&
+            this.scheduleOrchestrator &&
+            scope.actorId,
+        );
+        const hasDocMilestoneProposal = Boolean(
+          !hasScheduleMutation &&
+            parsed.task === 'attachment_summary' &&
+            attachmentSummaryData &&
+            attachmentSummaryData.files.length > 0 &&
+            this.scheduleOrchestrator &&
+            scope.actorId,
+        );
+
+        if (hasScheduleMutation || hasDocMilestoneProposal) {
+          const activeTurnLock = await one<{ id: string }>(
+            tx,
+            sql`SELECT id FROM conversation_turns
+                WHERE workspace_id = ${ws} AND id = ${ctx.turnId}
+                  AND cancelled_at IS NULL AND status IN ('running', 'processing', 'queued')
+                FOR UPDATE`,
+          );
+          if (!activeTurnLock) {
+            return null;
+          }
+        }
+
+        // Execute schedule write / proposal / document milestone extraction atomically inside this guarded tx
+        if (hasScheduleMutation && scheduleReq?.schedulePlan && this.scheduleOrchestrator && scope.actorId) {
+          const attPassages = (attachmentSummaryData?.files ?? []).map((f, idx) => ({
+            fileName: f.fileName,
+            documentId: ctx.attachmentIds[idx] ?? f.fileName,
+            passages: f.previewLines.map((line, lIdx) => ({
+              text: line,
+              locator: `${f.fileName} line ${lIdx + 1}`,
+            })),
+          }));
+          const schedRes = await this.scheduleOrchestrator.executeActionPlanInTx(
+            tx,
+            ws,
+            { userId: scope.actorId, capabilities: scope.capabilities },
+            {
+              threadId: ctx.threadId,
+              turnId: ctx.turnId,
+              requestId: ctx.requestId,
+              language: parsed.language,
+              nowUtc: anchorNowUtc,
+              prevFocus: nextMemory.scheduleFocus ?? null,
+              attachmentPassages: attPassages,
+            },
+            scheduleReq.schedulePlan,
+          );
+          nextMemory.scheduleFocus = schedRes.nextScheduleFocus;
+
+          if (parsed.task === 'schedule_action') {
+            turnResult.answerText = schedRes.answerText;
+            turnResult.presentation = {
+              version: 1,
+              task: 'schedule_action',
+              language: parsed.language,
+              catalogMode: 'none',
+              blocks: schedRes.blocks,
+            };
+            rendered.answerText = schedRes.answerText;
+          } else if (parsed.task === 'schedule_mixed') {
+            // Preserve the primary quote/catalog reply & append the independent schedule outcome separately!
+            turnResult.answerText = `${turnResult.answerText}\n\n${schedRes.answerText}`;
+            rendered.answerText = turnResult.answerText;
+            const existingBlocks = turnResult.presentation?.blocks ?? [{ type: 'paragraph', markdown: rendered.answerText }];
+            turnResult.presentation = {
+              version: 1,
+              task: 'schedule_mixed',
+              language: parsed.language,
+              catalogMode: turnResult.presentation?.catalogMode ?? 'none',
+              blocks: [...existingBlocks, ...schedRes.blocks],
+            };
+          }
+        } else if (
+          parsed.task === 'attachment_summary' &&
+          attachmentSummaryData &&
+          attachmentSummaryData.files.length > 0 &&
+          this.scheduleOrchestrator &&
+          scope.actorId
+        ) {
+          // Proactive document deadline suggestion (gated by all 6 gates + user preferences)
+          const attPassages = attachmentSummaryData.files.map((f, idx) => ({
+            fileName: f.fileName,
+            documentId: ctx.attachmentIds[idx] ?? f.fileName,
+            passages: f.previewLines.map((line, lIdx) => ({
+              text: line,
+              locator: `${f.fileName} line ${lIdx + 1}`,
+            })),
+          }));
+          const docProp = await this.scheduleOrchestrator.evaluateProactiveDocumentSuggestionInTx(
+            tx,
+            ws,
+            { userId: scope.actorId, capabilities: scope.capabilities },
+            {
+              threadId: ctx.threadId,
+              turnId: ctx.turnId,
+              nowUtc: anchorNowUtc,
+              files: attPassages,
+            },
+          );
+          if (docProp) {
+            nextMemory.scheduleFocus = {
+              ...(nextMemory.scheduleFocus ?? {}),
+              activeProposalId: docProp.proposalId,
+              activeProposalTurnId: ctx.turnId,
+            };
+            const existingBlocks = turnResult.presentation?.blocks ?? [{ type: 'paragraph', markdown: turnResult.answerText }];
+            turnResult.presentation = {
+              version: 1,
+              task: turnResult.presentation?.task ?? parsed.task,
+              language: parsed.language,
+              catalogMode: turnResult.presentation?.catalogMode ?? 'none',
+              blocks: [...existingBlocks, docProp.block],
+            };
+          }
         }
 
         const updatedTurn = await one<{
@@ -2510,7 +2701,10 @@ export class ConversationService {
         canReviewQuotes: scope.capabilities.includes('quotes.review'),
         canApproveQuotes: scope.capabilities.includes('quotes.approve'),
         emailDeliveryConnected: false,
-        schedulesBackendActive: false,
+        schedulesBackendActive: Boolean(this.scheduleOrchestrator),
+        canManageSchedules: scope.capabilities.includes('schedules.manage_own'),
+        inAppRemindersActive: Boolean(this.scheduleOrchestrator),
+        externalCalendarSyncConnected: false,
       };
     }
     try {
@@ -2560,7 +2754,10 @@ export class ConversationService {
         canReviewQuotes: scope.capabilities.includes('quotes.review'),
         canApproveQuotes: scope.capabilities.includes('quotes.approve'),
         emailDeliveryConnected: false,
-        schedulesBackendActive: false,
+        schedulesBackendActive: Boolean(this.scheduleOrchestrator),
+        canManageSchedules: scope.capabilities.includes('schedules.manage_own'),
+        inAppRemindersActive: Boolean(this.scheduleOrchestrator),
+        externalCalendarSyncConnected: false,
       };
     } catch {
       return {
@@ -2575,7 +2772,10 @@ export class ConversationService {
         canReviewQuotes: scope.capabilities.includes('quotes.review'),
         canApproveQuotes: scope.capabilities.includes('quotes.approve'),
         emailDeliveryConnected: false,
-        schedulesBackendActive: false,
+        schedulesBackendActive: Boolean(this.scheduleOrchestrator),
+        canManageSchedules: scope.capabilities.includes('schedules.manage_own'),
+        inAppRemindersActive: Boolean(this.scheduleOrchestrator),
+        externalCalendarSyncConnected: false,
       };
     }
   }

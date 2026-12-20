@@ -91,6 +91,14 @@ export function extractNormalizedDates(text: string): { isoDates: string[]; labe
   const isoSet = new Set<string>();
   const addIso = (y: number, m: number, d: number) => {
     if (y < 2000 || y > 2099 || m < 1 || m > 12 || d < 1 || d > 31) return;
+    const probe = new Date(Date.UTC(y, m - 1, d));
+    if (
+      probe.getUTCFullYear() !== y ||
+      probe.getUTCMonth() + 1 !== m ||
+      probe.getUTCDate() !== d
+    ) {
+      return;
+    }
     isoSet.add(`${y}-${pad2(m)}-${pad2(d)}`);
   };
 

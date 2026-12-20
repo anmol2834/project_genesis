@@ -30,7 +30,10 @@ export type WorkspaceCapability =
   | "usage.read"
   | "billing.read"
   | "billing.manage"
-  | "conversations.view_all";
+  | "conversations.view_all"
+  | "schedules.read"
+  | "schedules.manage_own"
+  | "schedules.manage_shared";
 
 export interface SessionUser {
   id: string;

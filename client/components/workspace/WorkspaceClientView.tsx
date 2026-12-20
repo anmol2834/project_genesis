@@ -61,6 +61,11 @@ import { BrowseCatalogCards, splitReplyAroundCatalogTable } from "./BrowseCatalo
 import { WorkflowActionPanel } from "./WorkflowActionPanel";
 import { MarkdownMessageRenderer } from "./MarkdownMessageRenderer";
 import {
+  ScheduleChatBlocks,
+  type ScheduleChatCardCallbacks,
+} from "./ScheduleChatCards";
+import { scheduleQueryKeys, useScheduleMutations } from "@/lib/schedules/hooks";
+import {
   emailBlockToDraftView,
   formatDefaultAttachmentPrompt,
   persistedTurnToMessages,
@@ -184,6 +189,7 @@ interface WorkspaceAssistantTurnProps {
   onRetryTurn: (turnId: string, msgId: string) => void;
   onLoadComposerPrompt: (prompt: string, toastMessage: string) => void;
   onToggleAlarmChannel: React.ComponentProps<typeof ScheduleReminderCard>["onToggleAlarmChannel"];
+  scheduleCallbacks: ScheduleChatCardCallbacks;
   onConfirmationDecision: (msgId: string, decision: "approved" | "rejected") => void;
   onRestoreCheckpoint: (msgIndex: number) => void;
   onRegenerateTurn: (msgIndex: number) => void;
@@ -216,6 +222,7 @@ function WorkspaceAssistantTurn({
   onRetryTurn,
   onLoadComposerPrompt,
   onToggleAlarmChannel,
+  scheduleCallbacks,
   onConfirmationDecision,
   onRestoreCheckpoint,
   onRegenerateTurn,
@@ -546,6 +553,13 @@ function WorkspaceAssistantTurn({
         />
       ) : null}
 
+      {msg.scheduleBlocks && msg.scheduleBlocks.length > 0 && msg.streamPhase !== "thinking" ? (
+        <ScheduleChatBlocks
+          blocks={msg.scheduleBlocks}
+          callbacks={scheduleCallbacks}
+        />
+      ) : null}
+
       {msg.confirmation ? (
         <Confirmation
           title={msg.confirmation.title}
@@ -599,6 +613,8 @@ const NON_WORKFLOW_TASKS = new Set([
   "compose_email",
   "edit_draft",
   "attachment_summary",
+  "schedule_action",
+  "schedule_read",
 ]);
 
 export function WorkspaceClientView({
@@ -1061,6 +1077,9 @@ export function WorkspaceClientView({
                     const refreshed = threadDetail.turns.flatMap(persistedTurnToMessages);
                     setMessages(refreshed);
                     void refreshThreadWorkflow(persisted.threadId, effectiveAud);
+                    void queryClient.invalidateQueries({
+                      queryKey: scheduleQueryKeys.all(userId, workspaceId),
+                    });
                   })
                   .catch(() => undefined);
               },
@@ -1124,6 +1143,15 @@ export function WorkspaceClientView({
         void queryClient.invalidateQueries({
           queryKey: conversationQueryKeys(userId, workspaceId).threads(),
         });
+        if (
+          persisted.result?.presentation?.blocks?.some((b) =>
+            b.type.startsWith("schedule_")
+          )
+        ) {
+          void queryClient.invalidateQueries({
+            queryKey: scheduleQueryKeys.all(userId, workspaceId),
+          });
+        }
       } catch (err) {
         const msg = describeApiError(err, "Could not complete this turn.");
         setMessages((prev) =>
@@ -1365,6 +1393,108 @@ export function WorkspaceClientView({
     );
     showToast("Updated reminder alarm channels");
   };
+
+  const scheduleMutations = useScheduleMutations(userId, workspaceId);
+
+  const scheduleCallbacks = React.useMemo<ScheduleChatCardCallbacks>(
+    () => ({
+      onOpenSchedule: (params) => {
+        const qs = new URLSearchParams();
+        if (params?.date) qs.set("date", params.date);
+        if (params?.eventId) qs.set("eventId", params.eventId);
+        if (params?.occurrenceKey) qs.set("occurrenceKey", params.occurrenceKey);
+        const query = qs.toString();
+        router.push(query ? `${baseRoute}/schedule?${query}` : `${baseRoute}/schedule`);
+      },
+      onUndoEntry: async (entryId, version) => {
+        try {
+          await scheduleMutations.cancel.mutateAsync({
+            entryId,
+            scope: "series",
+            expectedVersion: version,
+          });
+          showToast("Schedule entry cancelled");
+        } catch (err) {
+          showToast(describeApiError(err, "Could not undo schedule entry"));
+          throw err;
+        }
+      },
+      onAcceptProposal: async (proposalId, revision, overrides) => {
+        try {
+          await scheduleMutations.acceptProposal.mutateAsync({
+            proposalId,
+            expectedRevision: revision,
+            overrides: overrides
+              ? {
+                  title: overrides.title,
+                  localStartDate: overrides.localStartDate,
+                  localStartTime: overrides.localStartTime,
+                  allowConflictOverlap: overrides.allowConflictOverlap ?? false,
+                }
+              : undefined,
+          });
+          showToast("Added to your ProxiPilot schedule");
+        } catch (err) {
+          showToast(describeApiError(err, "Could not accept schedule suggestion"));
+          throw err;
+        }
+      },
+      onDismissProposal: async (proposalId, revision) => {
+        try {
+          await scheduleMutations.dismissProposal.mutateAsync({
+            proposalId,
+            expectedRevision: revision,
+          });
+          showToast("Dismissed schedule suggestion");
+        } catch (err) {
+          showToast(describeApiError(err, "Could not dismiss suggestion"));
+          throw err;
+        }
+      },
+      onQuickReply: (text) => {
+        submitPrompt(text);
+      },
+      onSaveWithTime: async (candidate, overrideTime, allowConflictOverlap) => {
+        try {
+          if (!candidate.localStartDate) {
+            showToast("Missing date for this schedule entry.");
+            return;
+          }
+          await scheduleMutations.create.mutateAsync({
+            title: candidate.title,
+            eventKind: candidate.eventKind,
+            categoryKey: candidate.categoryKey,
+            categoryLabel: candidate.categoryLabel,
+            platformKey: candidate.platformKey as Parameters<typeof scheduleMutations.create.mutateAsync>[0]["platformKey"],
+            localStartDate: candidate.localStartDate,
+            localStartTime: overrideTime ?? candidate.localStartTime,
+            durationMinutes: candidate.durationMinutes,
+            allDay: candidate.allDay,
+            dateOnly: candidate.dateOnly,
+            timezone: candidate.timezone,
+            reminderEnabled: candidate.reminderEnabled,
+            reminderRules:
+              candidate.reminderEnabled && candidate.reminderOffsetMinutes != null
+                ? [
+                    {
+                      ruleKey: "primary",
+                      channel: "in_app",
+                      offsetMinutes: candidate.reminderOffsetMinutes,
+                    },
+                  ]
+                : undefined,
+            allowConflictOverlap,
+            origin: "manual",
+          });
+          showToast(`Saved "${candidate.title}" to your ProxiPilot schedule`);
+        } catch (err) {
+          showToast(describeApiError(err, "Could not save schedule entry"));
+          throw err;
+        }
+      },
+    }),
+    [baseRoute, router, scheduleMutations, showToast, submitPrompt]
+  );
 
   const handleToggleIntegration = (integrationId: string) => {
     setIntegrations((prev) =>
@@ -1910,6 +2040,7 @@ export function WorkspaceClientView({
                             showToast(toastMsg);
                           }}
                           onToggleAlarmChannel={handleToggleAlarmChannel}
+                          scheduleCallbacks={scheduleCallbacks}
                           onConfirmationDecision={(id, decision) =>
                             handleConfirmationDecision(id, decision)
                           }

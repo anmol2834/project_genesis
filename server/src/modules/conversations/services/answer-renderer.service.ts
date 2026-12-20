@@ -883,8 +883,11 @@ export class AnswerRendererService {
         ? `Ready — select verified products/services, confirm quantities/stock${readiness.taxConfigured ? ' with configured tax rules' : ' (confirm GST/tax rules per quote)'}, and generate human-confirmed PDF quotations.`
         : 'View-only — your current role does not include quote review permissions.'
       : 'Prepares line-by-line quote reviews, stock checks, and 20 formatted PDF templates after explicit human confirmation.';
-    const scheduleStatus =
-      'A Schedule workspace panel is available in the sidebar for planning reminders, while automated backend calendar sync and notifications are not active yet.';
+    const scheduleStatus = readiness?.schedulesBackendActive
+      ? readiness.canManageSchedules !== false
+        ? 'Ready — schedule meetings, deadlines, recurring events, and durable in-app reminders directly in chat or on the Schedule page (external Google/Outlook calendar sync and email invitations are not connected yet).'
+        : 'Read-only — you can view authorized workspace schedules, while editing requires scheduling permissions.'
+      : 'A Schedule workspace panel is available in the sidebar for planning reminders, while automated backend calendar sync and notifications are not active yet.';
 
     const header =
       language === 'hi'

@@ -13,6 +13,8 @@ import { StorageModule } from '../infrastructure/storage/storage.module.js';
 import { KnowledgeCoreModule } from '../modules/knowledge/knowledge-core.module.js';
 import { KnowledgeJobsService } from '../modules/knowledge/services/knowledge-jobs.service.js';
 import { RfqModule } from '../modules/rfq/rfq.module.js';
+import { SchedulesModule } from '../modules/schedules/schedules.module.js';
+import { SchedulesWorkerService } from '../modules/schedules/services/schedules-worker.service.js';
 import { DiagnosticProcessor } from './diagnostic.processor.js';
 
 @Module({
@@ -29,6 +31,7 @@ import { DiagnosticProcessor } from './diagnostic.processor.js';
     QueueModule,
     KnowledgeCoreModule,
     RfqModule,
+    SchedulesModule,
   ],
   providers: [DiagnosticProcessor],
 })
@@ -38,11 +41,15 @@ export class WorkerModule implements OnModuleInit {
     private readonly outboxRelay: OutboxRelayService,
     @Inject(KnowledgeJobsService)
     private readonly knowledgeJobs: KnowledgeJobsService,
+    @Inject(SchedulesWorkerService)
+    private readonly schedulesWorker: SchedulesWorkerService,
   ) {}
 
   onModuleInit(): void {
     this.outboxRelay.startPolling(1000);
     // Knowledge parsing + embedding jobs (DB-backed outbox, SKIP LOCKED leases).
     this.knowledgeJobs.start(1000);
+    // Dedicated schedule reminder delivery & recurring horizon worker (isolated from ingestion/diagnostics).
+    this.schedulesWorker.start(2000);
   }
 }

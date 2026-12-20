@@ -90,7 +90,14 @@ export const SHARED_BEHAVIOR_FEW_SHOTS: readonly PolicyFewShotExample[] = [
 ];
 
 export interface ActionReceipt {
-  action: 'order_placed' | 'booking_confirmed' | 'quote_draft_created' | 'quote_sent' | 'stock_reserved' | 'payment_processed';
+  action:
+    | 'order_placed'
+    | 'booking_confirmed'
+    | 'schedule_committed'
+    | 'quote_draft_created'
+    | 'quote_sent'
+    | 'stock_reserved'
+    | 'payment_processed';
   receiptId: string;
   committedAt: string;
 }

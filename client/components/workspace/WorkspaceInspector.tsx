@@ -5,17 +5,22 @@ import { useTheme } from "next-themes";
 import { AnimatePresence, motion } from "motion/react";
 import {
   AlarmClock,
+  AlertCircle,
+  Bell,
+  BellOff,
   Calendar,
   ChevronDown,
   HelpCircle,
   Mail,
   Moon,
+  RefreshCw,
   Settings,
   Sun,
   UserPlus,
   X,
 } from "lucide-react";
 import type { ScheduleReminderItem } from "./workspace-data";
+import type { ScheduleNotificationView } from "@/lib/schedules/api";
 import styles from "./WorkspaceDashboard.module.scss";
 
 const emptySubscribe = () => () => {};
@@ -49,6 +54,12 @@ interface WorkspaceInspectorProps {
   membersLoading?: boolean;
   schedules: readonly ScheduleReminderItem[];
   schedulesLoading?: boolean;
+  schedulesError?: boolean;
+  onRetrySchedules?: () => void;
+  unreadNotifications?: readonly ScheduleNotificationView[];
+  pendingProposalsCount?: number;
+  onDismissNotification?: (notificationId: string) => void;
+  onSnoozeNotification?: (entryId: string, minutes: number, occurrenceKey?: string | null) => void;
   activeSection?: "members" | "settings" | null;
   onViewAllReminders: () => void;
   onSelectReminder: (schedule: ScheduleReminderItem) => void;
@@ -211,6 +222,12 @@ export function WorkspaceInspector({
   membersLoading = false,
   schedules,
   schedulesLoading = false,
+  schedulesError = false,
+  onRetrySchedules,
+  unreadNotifications = [],
+  pendingProposalsCount = 0,
+  onDismissNotification,
+  onSnoozeNotification,
   activeSection = null,
   onViewAllReminders,
   onSelectReminder,
@@ -368,10 +385,20 @@ export function WorkspaceInspector({
               <span className={styles.inspectorLabel}>Upcoming Reminders</span>
               {schedulesLoading ? (
                 <span className={styles.skeletonCountPill} aria-hidden="true" />
-              ) : schedules.length > 0 ? (
+              ) : schedules.length + unreadNotifications.length > 0 ? (
                 <span className={styles.upcomingCountPill}>
-                  {schedules.length}
+                  {schedules.length + unreadNotifications.length}
                 </span>
+              ) : null}
+              {pendingProposalsCount > 0 ? (
+                <button
+                  type="button"
+                  onClick={onViewAllReminders}
+                  title={`${pendingProposalsCount} pending schedule suggestion(s)`}
+                  className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-400"
+                >
+                  +{pendingProposalsCount} suggested
+                </button>
               ) : null}
             </div>
             <button
@@ -386,7 +413,30 @@ export function WorkspaceInspector({
           <div className={styles.upcomingRemindersScrollBox}>
             {schedulesLoading ? (
               <WireframeRemindersLoader />
-            ) : schedules.length === 0 ? (
+            ) : schedulesError ? (
+              <div
+                className={styles.emptyRemindersState}
+                data-testid="reminders-error-state"
+              >
+                <AlertCircle size={24} className="text-amber-500" aria-hidden="true" />
+                <div className={styles.emptyRemindersCopy}>
+                  <p className={styles.emptyRemindersTitle}>Couldn&apos;t load reminders</p>
+                  <p className={styles.emptyRemindersSub}>
+                    Check your connection and retry to sync upcoming events.
+                  </p>
+                </div>
+                {onRetrySchedules ? (
+                  <button
+                    type="button"
+                    onClick={onRetrySchedules}
+                    className={styles.emptyScheduleBtn}
+                  >
+                    <RefreshCw size={12} aria-hidden="true" />
+                    <span>Retry</span>
+                  </button>
+                ) : null}
+              </div>
+            ) : schedules.length === 0 && unreadNotifications.length === 0 ? (
               <div
                 className={styles.emptyRemindersState}
                 data-testid="reminders-empty-state"
@@ -408,26 +458,96 @@ export function WorkspaceInspector({
                 </button>
               </div>
             ) : (
-              schedules.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => onSelectReminder(item)}
-                  className={styles.reminderMiniItem}
-                >
-                  <div className={styles.reminderMiniTop}>
-                    <span className={styles.reminderTimeChip}>
-                      {item.dateTimeLabel}
-                    </span>
-                    <span className={styles.reminderMiniIcons} aria-hidden="true">
-                      {item.alarms.googleCalendar ? <Calendar size={10} /> : null}
-                      {item.alarms.clockAlarm ? <AlarmClock size={10} /> : null}
-                      {item.alarms.emailReminder ? <Mail size={10} /> : null}
-                    </span>
+              <>
+                {unreadNotifications.map((notif) => (
+                  <div
+                    key={notif.id}
+                    className="mb-1.5 rounded-xl border border-indigo-500/30 bg-indigo-500/8 p-2.5 text-left"
+                    data-testid="schedule-unread-notification"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1 text-[10px] font-semibold text-indigo-600 dark:text-indigo-400">
+                          <Bell size={10} aria-hidden="true" />
+                          <span>Reminder due</span>
+                        </div>
+                        <p className="mt-0.5 truncate text-[12px] font-semibold text-[var(--text-primary)]">
+                          {notif.title}
+                        </p>
+                        {notif.body ? (
+                          <p className="mt-0.5 line-clamp-2 text-[11px] text-[var(--text-secondary)]">
+                            {notif.body}
+                          </p>
+                        ) : null}
+                      </div>
+                      {onDismissNotification ? (
+                        <button
+                          type="button"
+                          onClick={() => onDismissNotification(notif.id)}
+                          aria-label="Dismiss reminder"
+                          className="shrink-0 rounded p-0.5 text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+                        >
+                          <X size={12} />
+                        </button>
+                      ) : null}
+                    </div>
+                    <div className="mt-2 flex items-center gap-1.5">
+                      {notif.entryId && onSnoozeNotification ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSnoozeNotification(notif.entryId!, 15, notif.occurrenceKey);
+                            onDismissNotification?.(notif.id);
+                          }}
+                          className="rounded-md border border-[var(--border-default)] bg-[var(--surface-card)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-primary)] hover:border-indigo-400"
+                        >
+                          Snooze 15m
+                        </button>
+                      ) : null}
+                      {onDismissNotification ? (
+                        <button
+                          type="button"
+                          onClick={() => onDismissNotification(notif.id)}
+                          className="rounded-md px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        >
+                          Dismiss
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
-                  <span className={styles.reminderMiniTitle}>{item.title}</span>
-                </button>
-              ))
+                ))}
+
+                {schedules.map((item) => {
+                  const hasReminder = item.reminderEnabled ?? item.alarms.clockAlarm;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => onSelectReminder(item)}
+                      className={styles.reminderMiniItem}
+                    >
+                      <div className={styles.reminderMiniTop}>
+                        <span className={styles.reminderTimeChip}>
+                          {item.dateTimeLabel}
+                        </span>
+                        <span
+                          className={styles.reminderMiniIcons}
+                          title={hasReminder ? "In-app reminder active" : "No reminder set"}
+                        >
+                          {hasReminder ? (
+                            <AlarmClock size={11} className="text-indigo-500" aria-hidden="true" />
+                          ) : (
+                            <BellOff size={10} className="opacity-45" aria-hidden="true" />
+                          )}
+                          {item.alarms.googleCalendar ? <Calendar size={10} aria-hidden="true" /> : null}
+                          {item.alarms.emailReminder ? <Mail size={10} aria-hidden="true" /> : null}
+                        </span>
+                      </div>
+                      <span className={styles.reminderMiniTitle}>{item.title}</span>
+                    </button>
+                  );
+                })}
+              </>
             )}
           </div>
         </div>

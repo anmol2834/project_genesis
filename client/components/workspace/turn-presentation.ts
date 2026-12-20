@@ -4,7 +4,11 @@ import type {
   PresentationBlock,
   PresentationTableData,
 } from "@/lib/conversations/api";
-import type { FormattedEmailDraft, WorkspaceMessage } from "./workspace-data";
+import type {
+  FormattedEmailDraft,
+  SchedulePresentationBlock,
+  WorkspaceMessage,
+} from "./workspace-data";
 import { humanizeFieldKey } from "@/lib/knowledge/field-schema";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -253,7 +257,9 @@ export function persistedTurnToMessages(turn: PersistedTurn): WorkspaceMessage[]
 
   let rawBrowseItems: BrowseCatalogItemView[] = [];
   if (pres?.version === 1) {
-    if (pres.catalogMode !== "none" && !res?.workflow?.nextAction) {
+    const isScheduleOnlyTask =
+      pres.task === "schedule_action" || pres.task === "schedule_read";
+    if (!isScheduleOnlyTask && pres.catalogMode !== "none" && !res?.workflow?.nextAction) {
       rawBrowseItems = serverBrowseItems;
     }
   } else {
@@ -290,6 +296,14 @@ export function persistedTurnToMessages(turn: PersistedTurn): WorkspaceMessage[]
     (b): b is Extract<PresentationBlock, { type: "email_draft" }> => b.type === "email_draft"
   );
   const emailDraft = emailBlock ? emailBlockToDraftView(`email-${turn.id}`, emailBlock) : undefined;
+  const scheduleBlocks = (pres?.blocks ?? []).filter(
+    (b): b is SchedulePresentationBlock =>
+      b.type === "schedule_receipt" ||
+      b.type === "schedule_proposal" ||
+      b.type === "schedule_agenda" ||
+      b.type === "schedule_clarification" ||
+      b.type === "schedule_conflict"
+  );
   const cleanDisplayText = stripEvidenceTags(rawAnswer);
 
   return [
@@ -321,6 +335,7 @@ export function persistedTurnToMessages(turn: PersistedTurn): WorkspaceMessage[]
       evidenceIds: evIds,
       browseItems: browseItems.length > 0 ? browseItems : undefined,
       emailDraft,
+      scheduleBlocks: scheduleBlocks.length > 0 ? scheduleBlocks : undefined,
       presentation: pres,
       workflow: res?.workflow ?? null,
       errorMessage: turn.errorMessage,

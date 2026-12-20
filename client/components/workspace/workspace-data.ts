@@ -3,10 +3,23 @@ import type { PlanTaskItem } from "../ai-elements/plan";
 import type { FileTreeNode } from "../ai-elements/artifacts";
 import type {
   BrowseCatalogItemView,
+  PresentationBlock,
   PresentationTableData,
   TurnPresentation,
   WorkflowInteractionContract,
 } from "@/lib/conversations/api";
+
+export type SchedulePresentationBlock = Extract<
+  PresentationBlock,
+  {
+    type:
+      | "schedule_receipt"
+      | "schedule_proposal"
+      | "schedule_agenda"
+      | "schedule_clarification"
+      | "schedule_conflict";
+  }
+>;
 
 export interface QuoteLineItem {
   id: string;
@@ -42,10 +55,15 @@ export interface FormattedEmailDraft {
 
 export interface ScheduleReminderItem {
   id: string;
+  entryId?: string;
+  occurrenceKey?: string;
+  localStartDate?: string;
+  timezone?: string;
   title: string;
-  kind: "Meeting" | "Shipping" | "Follow-up";
+  kind: "Meeting" | "Shipping" | "Follow-up" | "Reminder" | "Deadline" | "Event";
   dateTimeLabel: string;
   participantOrClient: string;
+  reminderEnabled?: boolean;
   alarms: {
     googleCalendar: boolean;
     clockAlarm: boolean;
@@ -111,6 +129,7 @@ export interface WorkspaceMessage {
   productMatches?: readonly ProductLookupMatch[];
   emailDraft?: FormattedEmailDraft;
   scheduleItem?: ScheduleReminderItem;
+  scheduleBlocks?: readonly SchedulePresentationBlock[];
   reasoning?: {
     durationLabel: string;
     steps: readonly string[];

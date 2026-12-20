@@ -1,24 +1,64 @@
 "use client";
 
 import * as React from "react";
+import { useSearchParams } from "next/navigation";
 import {
+  AlertCircle,
   Bell,
+  BellOff,
+  Briefcase,
   Calendar,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
+  Edit3,
+  ExternalLink,
+  FileText,
+  Globe,
+  Import,
+  MapPin,
+  MonitorPlay,
   MoreHorizontal,
+  Package,
+  PackageCheck,
   PanelLeft,
+  PhoneCall,
   Plus,
+  RefreshCw,
+  Repeat,
+  ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   Truck,
+  Users,
   Video,
+  X,
 } from "lucide-react";
 import { useWorkspaceShell } from "./WorkspaceShellContext";
-import { useWorkspaceAccess } from "./WorkspaceAccessContext";
+import { useCan, useWorkspaceAccess } from "./WorkspaceAccessContext";
+import {
+  useScheduleMutations,
+  useSchedulePreferences,
+  useScheduleRange,
+} from "@/lib/schedules/hooks";
+import type {
+  CreateSchedulePayload,
+  ScheduleEventKind,
+  ScheduleMutationScope,
+  ScheduleOccurrenceView,
+  SchedulePrivacy,
+  ScheduleProposalView,
+} from "@/lib/schedules/api";
+import {
+  markLegacyImportHandled,
+  scanBrowserLegacySchedules,
+  type DetectedLegacySchedule,
+} from "@/lib/schedules/legacy-import";
+import { describeApiError } from "@/lib/api/errors";
 import {
   Dialog,
   DialogContent,
@@ -46,26 +86,53 @@ export type ScheduleCategoryKey =
   | "shipping-dispatch"
   | "client-meeting"
   | "product-ops"
-  | "approval-gate";
+  | "approval-gate"
+  | "custom";
 
-export type SchedulePlatformKey = "meet" | "zoom" | "teams" | "dispatch";
+export type SchedulePlatformKey =
+  | "meet"
+  | "zoom"
+  | "teams"
+  | "phone"
+  | "in-person"
+  | "dispatch"
+  | "warehouse"
+  | "rfq-review"
+  | "audit"
+  | "reminder";
 
-export type LiveEventStatus = "past" | "ongoing" | "upcoming";
+export type LiveEventStatus = "past" | "ongoing" | "upcoming" | "completed";
 
 export interface ScheduleCalendarEvent {
-  id: string;
+  id: string; // entryId:occurrenceKey
+  entryId: string;
+  occurrenceKey: string;
+  version: number;
   title: string;
+  kind: ScheduleEventKind;
+  visibility: SchedulePrivacy;
   categoryKey: ScheduleCategoryKey;
   categoryLabel: string;
   platform: SchedulePlatformKey;
   dateKey: string; // YYYY-MM-DD
+  localStartTime: string | null; // HH:mm
   startHour: number; // 0..23
   startMinute: number; // 0..59
   durationMinutes: number;
+  allDay: boolean;
+  timezone: string;
   timeRangeLabel: string;
   reminderSet: boolean;
-  participants: readonly string[];
+  reminderOffsetMinutes: number | null;
+  status: string;
+  isRecurring: boolean;
+  recurrenceRule: string | null;
+  location: string | null;
+  meetingLink: string | null;
   notes: string;
+  canEdit: boolean;
+  sourceType: string;
+  sourceLocator: string | null;
 }
 
 const ROW_HEIGHT_PX = 152;
@@ -101,10 +168,48 @@ const SHORT_MONTHS = [
 
 const WEEKDAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 
-const PICKER_YEARS = Array.from({ length: 7 }, (_, i) => 2024 + i);
-
-// Full 24-hour grid ascending from bottom (12 AM at bottom -> 11 PM top -> 12:00 AM next day boundary at very top)
 const HOURS_BOTTOM_UP = Array.from({ length: 24 }, (_, idx) => 23 - idx);
+
+const COMMON_TIMEZONES = [
+  "Asia/Kolkata",
+  "Asia/Dubai",
+  "Asia/Singapore",
+  "Europe/London",
+  "Europe/Berlin",
+  "America/New_York",
+  "America/Chicago",
+  "America/Los_Angeles",
+  "Australia/Sydney",
+  "UTC",
+] as const;
+
+const REMINDER_OPTIONS = [
+  { value: "off", label: "No reminder" },
+  { value: "0", label: "At event time" },
+  { value: "5", label: "5 minutes before" },
+  { value: "10", label: "10 minutes before" },
+  { value: "15", label: "15 minutes before" },
+  { value: "30", label: "30 minutes before" },
+  { value: "60", label: "1 hour before" },
+  { value: "1440", label: "1 day before" },
+] as const;
+
+const RECURRENCE_PRESETS = [
+  { value: "none", label: "Does not repeat" },
+  { value: "FREQ=DAILY;INTERVAL=1", label: "Daily" },
+  { value: "FREQ=WEEKLY;INTERVAL=1", label: "Weekly" },
+  { value: "FREQ=MONTHLY;INTERVAL=1", label: "Monthly" },
+  { value: "FREQ=YEARLY;INTERVAL=1", label: "Yearly" },
+] as const;
+
+const DURATION_OPTIONS = [
+  { value: "15", label: "15 min" },
+  { value: "30", label: "30 min" },
+  { value: "45", label: "45 min" },
+  { value: "60", label: "1 hour" },
+  { value: "90", label: "1.5 hours" },
+  { value: "120", label: "2 hours" },
+] as const;
 
 function formatHourLabel(hour: number): string {
   if (hour === 0) return "12 AM";
@@ -142,19 +247,43 @@ function formatLiveClock(d: Date): string {
   return `${h}:${m}:${s} ${period}`;
 }
 
-function formatSlotRange(startHour: number, startMinute: number, durationMin: number): string {
-  const startTotal = startHour * 60 + startMinute;
-  const endTotal = startTotal + durationMin;
+function formatSlotRange(
+  startHour: number,
+  startMinute: number,
+  durationMin: number,
+  allDay: boolean
+): string {
+  if (allDay) return "All day";
   const fmt = (total: number) => {
-    const wrapped = total % 1440;
+    const wrapped = ((total % 1440) + 1440) % 1440;
     const hr24 = Math.floor(wrapped / 60);
     const min = String(wrapped % 60).padStart(2, "0");
     const period = hr24 >= 12 ? "PM" : "AM";
     const hr12 = hr24 % 12 || 12;
     return `${hr12}:${min} ${period}`;
   };
-  return `${fmt(startTotal)} – ${fmt(endTotal)}`;
+  const startTotal = startHour * 60 + startMinute;
+  if (durationMin <= 0) return fmt(startTotal);
+  return `${fmt(startTotal)} – ${fmt(startTotal + durationMin)}`;
 }
+
+function isSafeHttpsUrl(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const u = new URL(raw);
+    return u.protocol === "https:" || u.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+const STANDARD_CATEGORY_KEYS = new Set<ScheduleCategoryKey>([
+  "sales-rfq",
+  "shipping-dispatch",
+  "client-meeting",
+  "product-ops",
+  "approval-gate",
+]);
 
 const CATEGORY_STYLES: Record<
   ScheduleCategoryKey,
@@ -185,436 +314,325 @@ const CATEGORY_STYLES: Record<
     fg: "#d97706",
     label: "Approvals",
   },
+  custom: {
+    bg: "rgba(100, 116, 139, 0.14)",
+    fg: "#475569",
+    label: "Custom",
+  },
 };
 
-const AVATAR_COLORS = ["#6366f1", "#ec4899", "#0ea5e9", "#10b981", "#f97316"];
+function CategoryIcon({
+  categoryKey,
+  size = 10,
+}: {
+  categoryKey: ScheduleCategoryKey;
+  size?: number;
+}) {
+  if (categoryKey === "sales-rfq") {
+    return <Briefcase size={size} aria-hidden="true" />;
+  }
+  if (categoryKey === "client-meeting") {
+    return <PhoneCall size={size} aria-hidden="true" />;
+  }
+  if (categoryKey === "shipping-dispatch") {
+    return <Truck size={size} aria-hidden="true" />;
+  }
+  if (categoryKey === "product-ops") {
+    return <Package size={size} aria-hidden="true" />;
+  }
+  if (categoryKey === "approval-gate") {
+    return <ShieldCheck size={size} aria-hidden="true" />;
+  }
+  return <Calendar size={size} aria-hidden="true" />;
+}
 
-function buildSeedEventsForAnchor(today: Date): ScheduleCalendarEvent[] {
-  const curHour = today.getHours();
-  const prevHour = Math.max(0, curHour - 1);
-  const nextHour = Math.min(23, curHour + 1);
-  const key = (offset: number) => toDateKey(addDays(today, offset));
+const PLATFORM_CONFIG: Record<
+  SchedulePlatformKey,
+  { label: string; bg: string; fg: string }
+> = {
+  meet: {
+    label: "Google Meet",
+    bg: "rgba(22, 163, 74, 0.12)",
+    fg: "#16a34a",
+  },
+  zoom: {
+    label: "Zoom Video",
+    bg: "rgba(45, 140, 255, 0.14)",
+    fg: "#2d8cff",
+  },
+  teams: {
+    label: "Microsoft Teams",
+    bg: "rgba(91, 95, 199, 0.16)",
+    fg: "#5b5fc7",
+  },
+  phone: {
+    label: "Phone Call",
+    bg: "rgba(14, 165, 233, 0.14)",
+    fg: "#0284c7",
+  },
+  "in-person": {
+    label: "In-Person / Site Visit",
+    bg: "rgba(244, 63, 94, 0.13)",
+    fg: "#e11d48",
+  },
+  dispatch: {
+    label: "Shipping Dispatch",
+    bg: "rgba(16, 185, 129, 0.14)",
+    fg: "#059669",
+  },
+  warehouse: {
+    label: "Warehouse / Bay Loading",
+    bg: "rgba(20, 184, 166, 0.14)",
+    fg: "#0d9488",
+  },
+  "rfq-review": {
+    label: "RFQ & Quote Review",
+    bg: "rgba(168, 85, 247, 0.14)",
+    fg: "#9333ea",
+  },
+  audit: {
+    label: "Compliance & Audit",
+    bg: "rgba(245, 158, 11, 0.16)",
+    fg: "#d97706",
+  },
+  reminder: {
+    label: "Follow-up & Alert",
+    bg: "rgba(249, 115, 22, 0.14)",
+    fg: "#ea580c",
+  },
+};
 
-  return [
-    // Real-time window around current hour so passed / live / upcoming are immediately visible!
-    {
-      id: "ev-live-prev",
-      title: "Midnight EDI Inventory Batch",
-      categoryKey: "product-ops",
-      categoryLabel: "Catalog",
-      platform: "dispatch",
-      dateKey: key(0),
-      startHour: prevHour,
-      startMinute: 0,
-      durationMinutes: 45,
-      timeRangeLabel: formatSlotRange(prevHour, 0, 45),
-      reminderSet: false,
-      participants: ["AS", "SYS"],
-      notes: "Completed overnight ERP SKU sync and price book indexing.",
-    },
-    {
-      id: "ev-live-now",
-      title: "Live Hub Operations & Alert Desk",
-      categoryKey: "shipping-dispatch",
-      categoryLabel: "Shipping",
-      platform: "teams",
-      dateKey: key(0),
-      startHour: curHour,
-      startMinute: 0,
-      durationMinutes: 60,
-      timeRangeLabel: formatSlotRange(curHour, 0, 60),
-      reminderSet: true,
-      participants: ["AS", "OPS", "LG"],
-      notes: "Real-time buyer quote alerts and regional carrier dispatch monitoring.",
-    },
-    {
-      id: "ev-live-next",
-      title: "Early Shift Buyer SLA Handoff",
-      categoryKey: "client-meeting",
-      categoryLabel: "Client Calls",
-      platform: "meet",
-      dateKey: key(0),
-      startHour: nextHour,
-      startMinute: 0,
-      durationMinutes: 45,
-      timeRangeLabel: formatSlotRange(nextHour, 0, 45),
-      reminderSet: false,
-      participants: ["AS", "SL", "VR"],
-      notes: "Upcoming shift briefing for priority enterprise RFQ drafts.",
-    },
-    // Surrounding days & daytime schedule (relative to today offset -3..-1 past, 0 today, +1 upcoming)
-    {
-      id: "ev-1",
-      title: "Q4 Marketing & Offer Alignment",
-      categoryKey: "sales-rfq",
-      categoryLabel: "Sales & RFQs",
-      platform: "meet",
-      dateKey: key(-3),
-      startHour: 9,
-      startMinute: 0,
-      durationMinutes: 60,
-      timeRangeLabel: "9:00 – 10:00 AM",
-      reminderSet: false,
-      participants: ["AS", "RV", "KP", "NM"],
-      notes: "Finalized Q4 partner volume rebates and freight waiver coupons for bulk buyers.",
-    },
-    {
-      id: "ev-2",
-      title: "Weekly Catalog & SKU Audit",
-      categoryKey: "product-ops",
-      categoryLabel: "Catalog",
-      platform: "zoom",
-      dateKey: key(-1),
-      startHour: 9,
-      startMinute: 30,
-      durationMinutes: 30,
-      timeRangeLabel: "9:30 – 10:00 AM",
-      reminderSet: false,
-      participants: ["AS", "PK", "DJ", "SM"],
-      notes: "Verified 48V Flanged Actuator stock counts and IP66 technical datasheets.",
-    },
-    {
-      id: "ev-3",
-      title: "Morning RFQ Dispatch Standup",
-      categoryKey: "product-ops",
-      categoryLabel: "Catalog",
-      platform: "zoom",
-      dateKey: key(0),
-      startHour: 9,
-      startMinute: 0,
-      durationMinutes: 45,
-      timeRangeLabel: "9:00 – 9:45 AM",
-      reminderSet: true,
-      participants: ["AS", "MP", "TK"],
-      notes: "Reviewed overnight RFQs from Bharat Heavy and synced Chakan bay readiness.",
-    },
-    {
-      id: "ev-4",
-      title: "Bharat Heavy RFQ Kickoff",
-      categoryKey: "client-meeting",
-      categoryLabel: "Client Calls",
-      platform: "zoom",
-      dateKey: key(-2),
-      startHour: 10,
-      startMinute: 0,
-      durationMinutes: 45,
-      timeRangeLabel: "10:00 – 10:45 AM",
-      reminderSet: false,
-      participants: ["AS", "BH", "VR", "SK"],
-      notes: "Locked 14-day SLA delivery clause and approved GST 18% breakdown.",
-    },
-    {
-      id: "ev-5",
-      title: "Actuator Units Dispatch & Live Sync",
-      categoryKey: "shipping-dispatch",
-      categoryLabel: "Shipping",
-      platform: "teams",
-      dateKey: key(0),
-      startHour: 10,
-      startMinute: 0,
-      durationMinutes: 60,
-      timeRangeLabel: "10:00 – 11:00 AM",
-      reminderSet: true,
-      participants: ["AS", "LG", "DR", "KP"],
-      notes: "4x Actuator Units loading at Bay 3 with automated buyer SMS + Teams alerts.",
-    },
-    {
-      id: "ev-6",
-      title: "Distributor Margin Review",
-      categoryKey: "sales-rfq",
-      categoryLabel: "Sales & RFQs",
-      platform: "meet",
-      dateKey: key(-2),
-      startHour: 11,
-      startMinute: 0,
-      durationMinutes: 60,
-      timeRangeLabel: "11:00 – 12:00 PM",
-      reminderSet: false,
-      participants: ["AS", "MR", "ND"],
-      notes: "Reviewed tier-2 channel partner margin thresholds before issuing PDF quotes.",
-    },
-    {
-      id: "ev-7",
-      title: "Leadership Quote Governance",
-      categoryKey: "approval-gate",
-      categoryLabel: "Approvals",
-      platform: "meet",
-      dateKey: key(-1),
-      startHour: 11,
-      startMinute: 0,
-      durationMinutes: 60,
-      timeRangeLabel: "11:00 – 12:00 PM",
-      reminderSet: false,
-      participants: ["AS", "AK", "PG", "VP"],
-      notes: "Confirmed dual sign-off workflow for quotations exceeding ₹30,000.",
-    },
-    {
-      id: "ev-8",
-      title: "Monthly Dispatch & Ops Townhall",
-      categoryKey: "approval-gate",
-      categoryLabel: "Approvals",
-      platform: "teams",
-      dateKey: key(1),
-      startHour: 11,
-      startMinute: 0,
-      durationMinutes: 60,
-      timeRangeLabel: "11:00 – 12:00 PM",
-      reminderSet: false,
-      participants: ["AS", "OPS", "QA"],
-      notes: "Upcoming monthly review across warehousing, QA inspection, and enterprise SLAs.",
-    },
-    // 5 concurrent scheduled items on Today · 11 AM
-    {
-      id: "ev-12",
-      title: "Bharat Heavy Bid Price Sync",
-      categoryKey: "sales-rfq",
-      categoryLabel: "Sales & RFQs",
-      platform: "meet",
-      dateKey: key(0),
-      startHour: 11,
-      startMinute: 0,
-      durationMinutes: 25,
-      timeRangeLabel: "11:00 – 11:25 AM",
-      reminderSet: true,
-      participants: ["AS", "BH", "SL"],
-      notes: "Concurrent buyer pricing review for 48V actuator batch quote.",
-    },
-    {
-      id: "ev-13",
-      title: "Chakan Bay-2 Dispatch Handover",
-      categoryKey: "shipping-dispatch",
-      categoryLabel: "Shipping",
-      platform: "dispatch",
-      dateKey: key(0),
-      startHour: 11,
-      startMinute: 10,
-      durationMinutes: 30,
-      timeRangeLabel: "11:10 – 11:40 AM",
-      reminderSet: false,
-      participants: ["LG", "TR"],
-      notes: "Docket & e-way bill handoff with Pune freight carrier.",
-    },
-    {
-      id: "ev-14",
-      title: "HubSpot Deal Pipeline Sync",
-      categoryKey: "sales-rfq",
-      categoryLabel: "Sales & RFQs",
-      platform: "zoom",
-      dateKey: key(0),
-      startHour: 11,
-      startMinute: 15,
-      durationMinutes: 30,
-      timeRangeLabel: "11:15 – 11:45 AM",
-      reminderSet: false,
-      participants: ["AS", "MK", "DJ"],
-      notes: "Automated RFQ stage mapping with HubSpot & CRM webhooks.",
-    },
-    {
-      id: "ev-15",
-      title: "ISO Quality & Seal Audit Sign-off",
-      categoryKey: "approval-gate",
-      categoryLabel: "Approvals",
-      platform: "teams",
-      dateKey: key(0),
-      startHour: 11,
-      startMinute: 30,
-      durationMinutes: 30,
-      timeRangeLabel: "11:30 – 12:00 PM",
-      reminderSet: false,
-      participants: ["QA", "PK", "VR"],
-      notes: "Final pre-shipment IP66 compliance sign-off before invoice release.",
-    },
-    {
-      id: "ev-16",
-      title: "Export Customs LUT Verification",
-      categoryKey: "client-meeting",
-      categoryLabel: "Client Calls",
-      platform: "meet",
-      dateKey: key(0),
-      startHour: 11,
-      startMinute: 40,
-      durationMinutes: 20,
-      timeRangeLabel: "11:40 – 12:00 PM",
-      reminderSet: false,
-      participants: ["AS", "EX", "FN"],
-      notes: "0% GST export clearance verification call with UAE buyer desk.",
-    },
-    {
-      id: "ev-9",
-      title: "OEM Valve Technical Demo",
-      categoryKey: "shipping-dispatch",
-      categoryLabel: "Shipping",
-      platform: "zoom",
-      dateKey: key(-3),
-      startHour: 12,
-      startMinute: 0,
-      durationMinutes: 45,
-      timeRangeLabel: "12:00 – 12:45 PM",
-      reminderSet: false,
-      participants: ["AS", "TE", "BM"],
-      notes: "Live torque calibration walk-through with client engineering leads.",
-    },
-    {
-      id: "ev-10",
-      title: "Buyer Alignment Call · DRF-1042",
-      categoryKey: "client-meeting",
-      categoryLabel: "Client Calls",
-      platform: "teams",
-      dateKey: key(0),
-      startHour: 12,
-      startMinute: 0,
-      durationMinutes: 45,
-      timeRangeLabel: "12:00 – 12:45 PM",
-      reminderSet: false,
-      participants: ["AS", "BH", "SL", "RK"],
-      notes: "Confirm final human-approved draft terms & dispatch schedule with buyer procurement.",
-    },
-    {
-      id: "ev-11",
-      title: "Carrier Route & Freight Allocation",
-      categoryKey: "shipping-dispatch",
-      categoryLabel: "Shipping",
-      platform: "dispatch",
-      dateKey: key(1),
-      startHour: 12,
-      startMinute: 0,
-      durationMinutes: 60,
-      timeRangeLabel: "12:00 – 1:00 PM",
-      reminderSet: false,
-      participants: ["AS", "TR", "WH"],
-      notes: "Confirm West-zone freight carrier dispatch manifest & docket alerts.",
-    },
-  ];
+function PlatformIcon({
+  platform,
+  size = 11,
+}: {
+  platform: SchedulePlatformKey;
+  size?: number;
+}) {
+  switch (platform) {
+    case "meet":
+      return <Video size={size} aria-hidden="true" />;
+    case "zoom":
+      return <MonitorPlay size={size} aria-hidden="true" />;
+    case "teams":
+      return <Users size={size} aria-hidden="true" />;
+    case "phone":
+      return <PhoneCall size={size} aria-hidden="true" />;
+    case "in-person":
+      return <MapPin size={size} aria-hidden="true" />;
+    case "dispatch":
+      return <Truck size={size} aria-hidden="true" />;
+    case "warehouse":
+      return <PackageCheck size={size} aria-hidden="true" />;
+    case "rfq-review":
+      return <FileText size={size} aria-hidden="true" />;
+    case "audit":
+      return <ShieldCheck size={size} aria-hidden="true" />;
+    case "reminder":
+      return <Bell size={size} aria-hidden="true" />;
+  }
+}
+
+function PlatformBadge({ platform }: { platform: SchedulePlatformKey }) {
+  const cfg = PLATFORM_CONFIG[platform] ?? PLATFORM_CONFIG.meet;
+  return (
+    <span
+      className={styles.platformIconBadge}
+      style={{ background: cfg.bg, color: cfg.fg }}
+      title={cfg.label}
+    >
+      <PlatformIcon platform={platform} size={11} />
+    </span>
+  );
+}
+
+function mapOccurrenceToCalendarEvent(
+  occ: ScheduleOccurrenceView
+): ScheduleCalendarEvent {
+  const normalizedCat: ScheduleCategoryKey = STANDARD_CATEGORY_KEYS.has(
+    occ.categoryKey as ScheduleCategoryKey
+  )
+    ? (occ.categoryKey as ScheduleCategoryKey)
+    : "custom";
+  const normalizedPlatform: SchedulePlatformKey =
+    occ.platformKey in PLATFORM_CONFIG
+      ? (occ.platformKey as SchedulePlatformKey)
+      : occ.eventKind === "reminder"
+        ? "reminder"
+        : occ.eventKind === "dispatch"
+          ? "dispatch"
+          : "meet";
+
+  let startHour = 9;
+  let startMinute = 0;
+  if (!occ.allDay && occ.localStartTime) {
+    const [hStr, mStr] = occ.localStartTime.split(":");
+    startHour = Math.min(23, Math.max(0, Number(hStr) || 0));
+    startMinute = Math.min(59, Math.max(0, Number(mStr) || 0));
+  }
+
+  const durationMinutes = occ.durationMinutes ?? 0;
+  const primaryRuleOffset = occ.reminderRules?.[0]?.offsetMinutes ?? null;
+
+  return {
+    id: `${occ.entryId}:${occ.occurrenceKey}`,
+    entryId: occ.entryId,
+    occurrenceKey: occ.occurrenceKey,
+    version: occ.version,
+    title: occ.title,
+    kind: occ.eventKind,
+    visibility: occ.privacy,
+    categoryKey: normalizedCat,
+    categoryLabel:
+      occ.categoryLabel?.trim() || CATEGORY_STYLES[normalizedCat].label,
+    platform: normalizedPlatform,
+    dateKey: occ.localStartDate,
+    localStartTime: occ.localStartTime,
+    startHour,
+    startMinute,
+    durationMinutes,
+    allDay: occ.allDay,
+    timezone: occ.timezone,
+    timeRangeLabel: formatSlotRange(
+      startHour,
+      startMinute,
+      durationMinutes,
+      occ.allDay
+    ),
+    reminderSet: occ.reminderEnabled,
+    reminderOffsetMinutes: primaryRuleOffset,
+    status: occ.status,
+    isRecurring: occ.isRecurring,
+    recurrenceRule: occ.rrule,
+    location: occ.location,
+    meetingLink: occ.meetingLink,
+    notes: occ.notes ?? "",
+    canEdit: occ.canEdit,
+    sourceType: occ.origin,
+    sourceLocator: occ.sourceLocator,
+  };
 }
 
 function getEventLiveStatus(
   ev: ScheduleCalendarEvent,
-  liveNow: Date
+  nowDateKey: string,
+  nowMinutes: number
 ): LiveEventStatus {
-  const todayKey = toDateKey(liveNow);
-  if (ev.dateKey < todayKey) return "past";
-  if (ev.dateKey > todayKey) return "upcoming";
-  const nowMinutes = liveNow.getHours() * 60 + liveNow.getMinutes();
+  if (ev.status === "completed") return "completed";
+  if (ev.dateKey < nowDateKey) return "past";
+  if (ev.dateKey > nowDateKey) return "upcoming";
+  if (ev.allDay) return "ongoing";
   const evStart = ev.startHour * 60 + ev.startMinute;
-  const evEnd = evStart + ev.durationMinutes;
+  const evEnd = evStart + Math.max(1, ev.durationMinutes);
   if (nowMinutes >= evEnd) return "past";
   if (nowMinutes >= evStart && nowMinutes < evEnd) return "ongoing";
   return "upcoming";
 }
 
-function PlatformBadge({ platform }: { platform: SchedulePlatformKey }) {
-  if (platform === "meet") {
-    return (
-      <span
-        className={styles.platformIconBadge}
-        style={{ background: "rgba(22, 163, 74, 0.12)", color: "#16a34a" }}
-        title="Google Meet"
-      >
-        <Video size={11} aria-hidden="true" />
-      </span>
-    );
-  }
-  if (platform === "zoom") {
-    return (
-      <span
-        className={styles.platformIconBadge}
-        style={{ background: "rgba(45, 140, 255, 0.14)", color: "#2d8cff" }}
-        title="Zoom"
-      >
-        <Video size={11} aria-hidden="true" />
-      </span>
-    );
-  }
-  if (platform === "teams") {
-    return (
-      <span
-        className={styles.platformIconBadge}
-        style={{ background: "rgba(91, 95, 199, 0.16)", color: "#5b5fc7" }}
-        title="Microsoft Teams"
-      >
-        <Video size={11} aria-hidden="true" />
-      </span>
-    );
-  }
-  return (
-    <span
-      className={styles.platformIconBadge}
-      style={{ background: "rgba(16, 185, 129, 0.14)", color: "#059669" }}
-      title="Shipping Dispatch"
-    >
-      <Truck size={11} aria-hidden="true" />
-    </span>
+/** Isolated 1-second clock pill so per-second ticks never re-render the calendar grid. */
+const LiveClockPill = React.memo(function LiveClockPill({
+  onClick,
+}: {
+  onClick: () => void;
+}) {
+  const [clockText, setClockText] = React.useState<string>(() =>
+    typeof window === "undefined" ? "--:--:--" : formatLiveClock(new Date())
   );
-}
 
-const DEFAULT_FALLBACK_NOW = new Date(2026, 11, 7, 2, 50, 0);
-const DEFAULT_SEED_EVENTS: readonly ScheduleCalendarEvent[] =
-  buildSeedEventsForAnchor(DEFAULT_FALLBACK_NOW);
+  React.useEffect(() => {
+    const raf = window.requestAnimationFrame(() => {
+      setClockText(formatLiveClock(new Date()));
+    });
+    const id = window.setInterval(() => {
+      setClockText(formatLiveClock(new Date()));
+    }, 1000);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearInterval(id);
+    };
+  }, []);
 
-const scheduleMemoryCache = new Map<
-  string,
-  readonly ScheduleCalendarEvent[]
->();
-const scheduleListeners = new Set<() => void>();
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={styles.liveJumpBtn}
+      title="Center on live running timeline"
+    >
+      <span className={styles.livePulseDot} aria-hidden="true" />
+      <span>Live · {clockText}</span>
+    </button>
+  );
+});
 
-function subscribeSchedule(listener: () => void) {
-  scheduleListeners.add(listener);
-  return () => {
-    scheduleListeners.delete(listener);
-  };
-}
-
-function getScheduleSnapshot(
-  storageKey: string
-): readonly ScheduleCalendarEvent[] {
-  const cached = scheduleMemoryCache.get(storageKey);
-  if (cached) return cached;
-  if (typeof window !== "undefined") {
-    try {
-      const saved = window.localStorage.getItem(storageKey);
-      if (saved) {
-        const parsed = JSON.parse(saved) as ScheduleCalendarEvent[];
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          scheduleMemoryCache.set(storageKey, parsed);
-          return parsed;
-        }
+/** Isolated 1-second horizontal timeline indicator inside the 24h grid. */
+const LiveTimeLine = React.memo(function LiveTimeLine() {
+  const [state, setState] = React.useState<{ pct: number; label: string }>(
+    () => {
+      if (typeof window === "undefined") {
+        return { pct: 50, label: "12:00:00 PM" };
       }
-      const seeded = buildSeedEventsForAnchor(new Date());
-      scheduleMemoryCache.set(storageKey, seeded);
-      return seeded;
-    } catch {
-      // ignore storage errors
+      const d = new Date();
+      const secs = d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
+      return {
+        pct: Math.min(100, Math.max(0, (secs / 86400) * 100)),
+        label: formatLiveClock(d),
+      };
     }
-  }
-  return DEFAULT_SEED_EVENTS;
-}
+  );
 
-function getScheduleServerSnapshot(): readonly ScheduleCalendarEvent[] {
-  return DEFAULT_SEED_EVENTS;
-}
+  React.useEffect(() => {
+    const tick = () => {
+      const d = new Date();
+      const secs = d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
+      setState({
+        pct: Math.min(100, Math.max(0, (secs / 86400) * 100)),
+        label: formatLiveClock(d),
+      });
+    };
+    const raf = window.requestAnimationFrame(tick);
+    const id = window.setInterval(tick, 1000);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearInterval(id);
+    };
+  }, []);
 
-function writeScheduleEvents(
-  storageKey: string,
-  updater: (
-    prev: readonly ScheduleCalendarEvent[]
-  ) => readonly ScheduleCalendarEvent[]
-) {
-  const current = getScheduleSnapshot(storageKey);
-  const next = updater(current);
-  scheduleMemoryCache.set(storageKey, next);
-  if (typeof window !== "undefined") {
-    try {
-      window.localStorage.setItem(storageKey, JSON.stringify(next));
-    } catch {
-      // ignore storage errors
-    }
-  }
-  for (const listener of scheduleListeners) {
-    listener();
-  }
+  return (
+    <div
+      className={styles.currentTimeLine}
+      style={{ bottom: `${state.pct}%` }}
+      aria-hidden="true"
+    >
+      <span className={styles.currentTimePill}>{state.label}</span>
+      <span className={styles.currentTimeRule} />
+    </div>
+  );
+});
+
+interface FormDraftState {
+  editingEvent: ScheduleCalendarEvent | null;
+  editScope: ScheduleMutationScope;
+  title: string;
+  kind: ScheduleEventKind;
+  visibility: SchedulePrivacy;
+  categoryKey: ScheduleCategoryKey;
+  customCategoryLabel: string;
+  platform: SchedulePlatformKey;
+  dateKey: string;
+  startTime: string; // HH:mm
+  durationMinutes: string;
+  allDay: boolean;
+  timezone: string;
+  reminderOption: string;
+  recurrenceRule: string;
+  location: string;
+  meetingLink: string;
+  notes: string;
 }
 
 export function ScheduleCenterView() {
+  const searchParams = useSearchParams();
   const {
     workspaceId,
     companyName,
@@ -622,39 +640,55 @@ export function ScheduleCenterView() {
     setSidebarCollapsed,
     setMobileSidebarOpen,
     setMobileInspectorOpen,
+    pendingScheduleProposals,
     showToast,
   } = useWorkspaceShell();
-
-  // Per user and workspace, so people sharing a browser never see each other's schedule.
   const { user } = useWorkspaceAccess();
-  const storageKey = `proxipilot.schedule.v3.${user.id}.${workspaceId}`;
+  const canManageShared = useCan("schedules.manage_shared");
 
-  const events = React.useSyncExternalStore(
-    subscribeSchedule,
-    () => getScheduleSnapshot(storageKey),
-    getScheduleServerSnapshot
-  );
+  const browserTz = React.useMemo(() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata";
+    } catch {
+      return "Asia/Kolkata";
+    }
+  }, []);
 
-  // Live continuous wall-clock timer (updates every 1 second; rolls smoothly across midnight 12:00 AM)
-  const [liveNow, setLiveNow] = React.useState<Date>(DEFAULT_FALLBACK_NOW);
-  const lastTrackedDayKeyRef = React.useRef<string>(
-    toDateKey(DEFAULT_FALLBACK_NOW)
-  );
+  const preferencesQuery = useSchedulePreferences(user.id, workspaceId, true);
+  const effectiveTimezone = preferencesQuery.data?.defaultTimezone || browserTz;
+  const mutations = useScheduleMutations(user.id, workspaceId);
 
-  // View window anchor date (col 3 = focused date by default, surrounded by -3..-1, 0, +1)
-  const [anchorDate, setAnchorDate] = React.useState<Date>(
-    () =>
-      new Date(
-        DEFAULT_FALLBACK_NOW.getFullYear(),
-        DEFAULT_FALLBACK_NOW.getMonth(),
-        DEFAULT_FALLBACK_NOW.getDate()
-      )
+  // Minute-precision clock for live event statuses & midnight rollover (zero 1s grid re-renders!)
+  const [minuteClock, setMinuteClock] = React.useState<{
+    dateKey: string;
+    hour: number;
+    totalMinutes: number;
+    year: number;
+  }>(() => {
+    const d = new Date();
+    return {
+      dateKey: toDateKey(d),
+      hour: d.getHours(),
+      totalMinutes: d.getHours() * 60 + d.getMinutes(),
+      year: d.getFullYear(),
+    };
+  });
+  const lastTrackedDayKeyRef = React.useRef<string>(minuteClock.dateKey);
+
+  // View anchor date (initializes from ?date= deep-link if valid)
+  const [anchorDate, setAnchorDate] = React.useState<Date>(() => {
+    const paramDate = searchParams?.get("date");
+    if (paramDate && /^\d{4}-\d{2}-\d{2}$/.test(paramDate)) {
+      return fromDateKey(paramDate);
+    }
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  });
+  const [pickerYear, setPickerYear] = React.useState<number>(() =>
+    anchorDate.getFullYear()
   );
-  const [pickerYear, setPickerYear] = React.useState<number>(
-    DEFAULT_FALLBACK_NOW.getFullYear()
-  );
-  const [pickerMonth, setPickerMonth] = React.useState<number>(
-    DEFAULT_FALLBACK_NOW.getMonth()
+  const [pickerMonth, setPickerMonth] = React.useState<number>(() =>
+    anchorDate.getMonth()
   );
 
   const [viewMode, setViewMode] = React.useState<"day" | "week" | "month">(
@@ -665,96 +699,215 @@ export function ScheduleCenterView() {
   >("all");
   const [filterOpen, setFilterOpen] = React.useState(false);
   const [datePickerOpen, setDatePickerOpen] = React.useState(false);
+  const [proposalsOpen, setProposalsOpen] = React.useState(false);
   const [activeSlotModal, setActiveSlotModal] = React.useState<{
     dateKey: string;
     hour: number;
   } | null>(null);
 
-  // Create new schedule modal
-  const [createOpen, setCreateOpen] = React.useState(false);
-  const [newTitle, setNewTitle] = React.useState("");
-  const [newCategory, setNewCategory] =
-    React.useState<ScheduleCategoryKey>("client-meeting");
-  const [newPlatform, setNewPlatform] =
-    React.useState<SchedulePlatformKey>("meet");
-  const [newDateKey, setNewDateKey] = React.useState<string>(() =>
-    toDateKey(DEFAULT_FALLBACK_NOW)
-  );
-  const [newHour, setNewHour] = React.useState<string>("11");
-  const [newNotes, setNewNotes] = React.useState("");
+  // Compute query range covering the active view (week/day/month) with buffer
+  const queryWindow = React.useMemo(() => {
+    if (viewMode === "month") {
+      const first = new Date(anchorDate.getFullYear(), anchorDate.getMonth(), 1);
+      const last = new Date(anchorDate.getFullYear(), anchorDate.getMonth() + 1, 0);
+      return {
+        from: toDateKey(addDays(first, -2)),
+        to: toDateKey(addDays(last, 2)),
+      };
+    }
+    return {
+      from: toDateKey(addDays(anchorDate, -7)),
+      to: toDateKey(addDays(anchorDate, 7)),
+    };
+  }, [anchorDate, viewMode]);
 
-  // Summary / Details modal
+  const rangeQuery = useScheduleRange(
+    user.id,
+    workspaceId,
+    { from: queryWindow.from, to: queryWindow.to },
+    true
+  );
+
+  const events = React.useMemo<ScheduleCalendarEvent[]>(() => {
+    const raw = rangeQuery.data?.items ?? [];
+    return raw.map(mapOccurrenceToCalendarEvent);
+  }, [rangeQuery.data?.items]);
+
+  // Dynamic picker years: currentYear - 2 .. currentYear + 5
+  const pickerYears = React.useMemo(() => {
+    const base = minuteClock.year;
+    return Array.from({ length: 8 }, (_, i) => base - 2 + i);
+  }, [minuteClock.year]);
+
+  // One-time Legacy Local Import Preview (only when genuine non-seed custom entries exist)
+  const [legacyScan, setLegacyScan] = React.useState<DetectedLegacySchedule | null>(
+    null
+  );
+  React.useEffect(() => {
+    const raf = window.requestAnimationFrame(() => {
+      const detected = scanBrowserLegacySchedules(user.id, workspaceId);
+      setLegacyScan(detected.importable.length > 0 ? detected : null);
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [user.id, workspaceId]);
+
+  const handleImportLegacy = async () => {
+    if (!legacyScan || legacyScan.importable.length === 0) return;
+    try {
+      const res = await mutations.commitLegacyImport.mutateAsync({
+        timezone: effectiveTimezone,
+        items: legacyScan.importable,
+      });
+      markLegacyImportHandled(user.id, workspaceId);
+      setLegacyScan(null);
+      showToast(
+        `Imported ${res.importedCount} schedule item${res.importedCount === 1 ? "" : "s"}` +
+          (res.quarantined.length > 0
+            ? ` (${res.quarantined.length} skipped — incomplete date/time)`
+            : "")
+      );
+    } catch (err) {
+      showToast(describeApiError(err, "Could not import local schedules"));
+    }
+  };
+
+  const handleDismissLegacy = () => {
+    markLegacyImportHandled(user.id, workspaceId);
+    setLegacyScan(null);
+  };
+
+  // Create / Edit modal state
+  const [formOpen, setFormOpen] = React.useState(false);
+  const [formError, setFormError] = React.useState<string | null>(null);
+  const [conflictOffer, setConflictOffer] = React.useState<string | null>(null);
+  const [form, setForm] = React.useState<FormDraftState>({
+    editingEvent: null,
+    editScope: "single",
+    title: "",
+    kind: "meeting",
+    visibility: "private",
+    categoryKey: "client-meeting",
+    customCategoryLabel: "",
+    platform: "meet",
+    dateKey: minuteClock.dateKey,
+    startTime: "11:00",
+    durationMinutes: "30",
+    allDay: false,
+    timezone: effectiveTimezone,
+    reminderOption: "15",
+    recurrenceRule: "none",
+    location: "",
+    meetingLink: "",
+    notes: "",
+  });
+
+  // Summary / Details modal & Recurring Delete confirmation modal
   const [summaryEvent, setSummaryEvent] =
     React.useState<ScheduleCalendarEvent | null>(null);
-
-  // Card action dropdown
+  const [deleteTarget, setDeleteTarget] =
+    React.useState<ScheduleCalendarEvent | null>(null);
+  const [deleteScope, setDeleteScope] = React.useState<ScheduleMutationScope>("single");
   const [openMenuId, setOpenMenuId] = React.useState<string | null>(null);
 
   const scrollerRef = React.useRef<HTMLDivElement | null>(null);
   const didAutoScrollRef = React.useRef(false);
+  const handledDeepLinkRef = React.useRef<string | null>(null);
 
-  const scrollToLiveTime = React.useCallback((targetNow: Date, smooth: boolean) => {
-    const scroller = scrollerRef.current;
-    if (!scroller) return;
-    const totalSeconds =
-      targetNow.getHours() * 3600 +
-      targetNow.getMinutes() * 60 +
-      targetNow.getSeconds();
-    const totalGridHeight = 24 * ROW_HEIGHT_PX;
-    const yFromBottom = (totalSeconds / 86400) * totalGridHeight;
-    const yFromTop = totalGridHeight - yFromBottom;
-    const targetTop = Math.max(0, yFromTop - scroller.clientHeight * 0.55);
-    scroller.scrollTo({
-      top: targetTop,
-      behavior: smooth ? "smooth" : "instant",
-    });
-  }, []);
+  const scrollToHour = React.useCallback(
+    (hour: number, minute: number, smooth: boolean) => {
+      const scroller = scrollerRef.current;
+      if (!scroller) return;
+      const totalSeconds = hour * 3600 + minute * 60;
+      const totalGridHeight = 24 * ROW_HEIGHT_PX;
+      const yFromBottom = (totalSeconds / 86400) * totalGridHeight;
+      const yFromTop = totalGridHeight - yFromBottom;
+      const targetTop = Math.max(0, yFromTop - scroller.clientHeight * 0.55);
+      scroller.scrollTo({
+        top: targetTop,
+        behavior: smooth ? "smooth" : "instant",
+      });
+    },
+    []
+  );
 
-  // Tick real-time clock continuously & auto-roll midnight -> next day
+  // Minute-level status ticker & midnight date rollover (never ticks 60x/min!)
   React.useEffect(() => {
-    const syncInitial = () => {
+    const syncNow = () => {
       const now = new Date();
-      setLiveNow(now);
       const todayKey = toDateKey(now);
-      lastTrackedDayKeyRef.current = todayKey;
-      setAnchorDate(new Date(now.getFullYear(), now.getMonth(), now.getDate()));
-      setPickerYear(now.getFullYear());
-      setPickerMonth(now.getMonth());
-      setNewDateKey(todayKey);
+      setMinuteClock({
+        dateKey: todayKey,
+        hour: now.getHours(),
+        totalMinutes: now.getHours() * 60 + now.getMinutes(),
+        year: now.getFullYear(),
+      });
       if (!didAutoScrollRef.current) {
         didAutoScrollRef.current = true;
-        window.requestAnimationFrame(() => scrollToLiveTime(now, false));
+        window.requestAnimationFrame(() =>
+          scrollToHour(now.getHours(), now.getMinutes(), false)
+        );
       }
-    };
-
-    const rafId = window.requestAnimationFrame(syncInitial);
-    const interval = window.setInterval(() => {
-      const now = new Date();
-      setLiveNow(now);
-      const newTodayKey = toDateKey(now);
-      if (newTodayKey !== lastTrackedDayKeyRef.current) {
+      if (todayKey !== lastTrackedDayKeyRef.current) {
         const prevKey = lastTrackedDayKeyRef.current;
-        lastTrackedDayKeyRef.current = newTodayKey;
-        // Automatically follow the new date at 12:00 AM midnight if user was viewing the previous today
+        lastTrackedDayKeyRef.current = todayKey;
         setAnchorDate((curr) =>
           toDateKey(curr) === prevKey
             ? new Date(now.getFullYear(), now.getMonth(), now.getDate())
             : curr
         );
-        window.requestAnimationFrame(() => scrollToLiveTime(now, true));
       }
-    }, 1000);
+    };
 
+    const raf = window.requestAnimationFrame(syncNow);
+    const interval = window.setInterval(syncNow, 30_000);
     return () => {
-      window.cancelAnimationFrame(rafId);
+      window.cancelAnimationFrame(raf);
       window.clearInterval(interval);
     };
-  }, [scrollToLiveTime]);
+  }, [scrollToHour]);
 
-  const realTodayKey = toDateKey(liveNow);
+  // Handle URL deep-links (?date=YYYY-MM-DD&eventId=...&occurrenceKey=...)
+  const deepDate = searchParams?.get("date") ?? null;
+  const deepEventId = searchParams?.get("eventId") ?? null;
+  const deepOccurrenceKey = searchParams?.get("occurrenceKey") ?? null;
+
+  React.useEffect(() => {
+    const linkSig = `${deepDate ?? ""}|${deepEventId ?? ""}|${deepOccurrenceKey ?? ""}`;
+    if (!deepDate && !deepEventId) return;
+    if (handledDeepLinkRef.current === linkSig) return;
+
+    const raf = window.requestAnimationFrame(() => {
+      if (deepDate && /^\d{4}-\d{2}-\d{2}$/.test(deepDate)) {
+        const target = fromDateKey(deepDate);
+        setAnchorDate(target);
+        setPickerYear(target.getFullYear());
+        setPickerMonth(target.getMonth());
+      }
+
+      if (deepEventId && events.length > 0) {
+        const match =
+          events.find(
+            (ev) =>
+              ev.entryId === deepEventId &&
+              (!deepOccurrenceKey || ev.occurrenceKey === deepOccurrenceKey)
+          ) ?? events.find((ev) => ev.entryId === deepEventId);
+        if (match) {
+          handledDeepLinkRef.current = linkSig;
+          setSummaryEvent(match);
+          window.requestAnimationFrame(() =>
+            scrollToHour(match.startHour, match.startMinute, true)
+          );
+        }
+      } else if (!deepEventId && deepDate) {
+        handledDeepLinkRef.current = linkSig;
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [deepDate, deepEventId, deepOccurrenceKey, events, scrollToHour]);
+
+  const realTodayKey = minuteClock.dateKey;
   const focusedDateKey = toDateKey(anchorDate);
 
-  // Build 5-column window centered with anchorDate on index 3 (matching Fri-Sat-Sun-[Today]-Tue)
   const visibleWeekColumns = React.useMemo(() => {
     return [-3, -2, -1, 0, 1].map((offset) => {
       const d = addDays(anchorDate, offset);
@@ -778,20 +931,64 @@ export function ScheduleCenterView() {
     return events.filter((ev) => ev.categoryKey === categoryFilter);
   }, [categoryFilter, events]);
 
-  // Live position of time line from bottom (0% = 12:00 AM start of day, 100% = 12:00 AM midnight top)
-  const nowTotalSeconds =
-    liveNow.getHours() * 3600 +
-    liveNow.getMinutes() * 60 +
-    liveNow.getSeconds();
-  const liveBottomPct = Math.min(100, Math.max(0, (nowTotalSeconds / 86400) * 100));
-  const liveClockText = formatLiveClock(liveNow);
-
   const openQuickCreateAt = (dateKey: string, hour: number) => {
-    setNewDateKey(dateKey);
-    setNewHour(String(hour));
-    setNewTitle("");
-    setNewNotes("");
-    setCreateOpen(true);
+    setFormError(null);
+    setConflictOffer(null);
+    setForm({
+      editingEvent: null,
+      editScope: "single",
+      title: "",
+      kind: "meeting",
+      visibility: "private",
+      categoryKey: "client-meeting",
+      customCategoryLabel: "",
+      platform: "meet",
+      dateKey,
+      startTime: `${String(hour).padStart(2, "0")}:00`,
+      durationMinutes: "30",
+      allDay: false,
+      timezone: effectiveTimezone,
+      reminderOption: String(preferencesQuery.data?.defaultReminderOffsetMinutes ?? 15),
+      recurrenceRule: "none",
+      location: "",
+      meetingLink: "",
+      notes: "",
+    });
+    setFormOpen(true);
+  };
+
+  const openEditForEvent = (ev: ScheduleCalendarEvent) => {
+    setFormError(null);
+    setConflictOffer(null);
+    setSummaryEvent(null);
+    setForm({
+      editingEvent: ev,
+      editScope: ev.isRecurring ? "single" : "series",
+      title: ev.title,
+      kind: ev.kind,
+      visibility: ev.visibility,
+      categoryKey: ev.categoryKey,
+      customCategoryLabel: ev.categoryKey === "custom" ? ev.categoryLabel : "",
+      platform: ev.platform,
+      dateKey: ev.dateKey,
+      startTime:
+        ev.localStartTime ??
+        `${String(ev.startHour).padStart(2, "0")}:${String(ev.startMinute).padStart(2, "0")}`,
+      durationMinutes: String(ev.durationMinutes || 30),
+      allDay: ev.allDay,
+      timezone: ev.timezone || effectiveTimezone,
+      reminderOption:
+        ev.reminderSet && ev.reminderOffsetMinutes != null
+          ? String(ev.reminderOffsetMinutes)
+          : ev.reminderSet
+            ? "15"
+            : "off",
+      recurrenceRule: ev.recurrenceRule ?? "none",
+      location: ev.location ?? "",
+      meetingLink: ev.meetingLink ?? "",
+      notes: ev.notes ?? "",
+    });
+    setFormOpen(true);
   };
 
   const handleJumpToToday = () => {
@@ -806,7 +1003,7 @@ export function ScheduleCenterView() {
     setPickerMonth(todayDate.getMonth());
     setViewMode("week");
     setDatePickerOpen(false);
-    scrollToLiveTime(today, true);
+    scrollToHour(today.getHours(), today.getMinutes(), true);
     showToast(`Jumped to Today (${formatReadableDate(todayDate)})`);
   };
 
@@ -824,78 +1021,254 @@ export function ScheduleCenterView() {
     showToast(`Viewing ${formatReadableDate(dateObj)}`);
   };
 
-  const handleCreateSubmit = (event: React.FormEvent) => {
-    event.preventDefault();
-    const cleanTitle = newTitle.trim();
+  const submitForm = async (allowConflictOverlap: boolean) => {
+    setFormError(null);
+    const cleanTitle = form.title.trim();
     if (!cleanTitle) {
-      showToast("Enter a meeting or shipping dispatch title");
+      setFormError("Enter a title for this schedule entry.");
       return;
     }
 
-    const hourNum = Number(newHour);
-    const created: ScheduleCalendarEvent = {
-      id: `ev-${Date.now()}`,
-      title: cleanTitle,
-      categoryKey: newCategory,
-      categoryLabel: CATEGORY_STYLES[newCategory].label,
-      platform: newPlatform,
-      dateKey: newDateKey,
-      startHour: hourNum,
-      startMinute: 0,
-      durationMinutes: 60,
-      timeRangeLabel: formatSlotRange(hourNum, 0, 60),
-      reminderSet: true,
-      participants: ["AS", "TM"],
-      notes:
-        newNotes.trim() ||
-        `Scheduled in ${companyName} with Google Calendar, Clock, and Email reminders active.`,
-    };
+    const reminderEnabled = form.reminderOption !== "off";
+    const reminderOffsetMinutes = reminderEnabled
+      ? Number(form.reminderOption)
+      : null;
+    const isPointReminder = form.kind === "reminder";
+    const durationNum = form.allDay
+      ? 0
+      : isPointReminder
+        ? 0
+        : Math.max(5, Number(form.durationMinutes) || 30);
+    const resolvedCategoryLabel =
+      form.categoryKey === "custom"
+        ? form.customCategoryLabel.trim() || "Custom"
+        : CATEGORY_STYLES[form.categoryKey].label;
+    const cleanMeetingLink = form.meetingLink.trim();
+    if (cleanMeetingLink && !isSafeHttpsUrl(cleanMeetingLink)) {
+      setFormError("Meeting link must start with https:// or http://");
+      return;
+    }
 
-    writeScheduleEvents(storageKey, (prev) => [...prev, created]);
-    setCreateOpen(false);
-    showToast(
-      `Scheduled "${cleanTitle}" on ${formatReadableDate(fromDateKey(newDateKey))}`
-    );
+    const reminderRules =
+      reminderEnabled && reminderOffsetMinutes != null
+        ? [
+            {
+              ruleKey: "primary",
+              channel: "in_app" as const,
+              offsetMinutes: reminderOffsetMinutes,
+            },
+          ]
+        : [];
+
+    try {
+      if (form.editingEvent) {
+        const ev = form.editingEvent;
+        await mutations.patch.mutateAsync({
+          entryId: ev.entryId,
+          payload: {
+            scope: ev.isRecurring ? form.editScope : "series",
+            occurrenceKey: ev.occurrenceKey,
+            expectedVersion: ev.version,
+            title: cleanTitle,
+            eventKind: form.kind,
+            categoryKey: form.categoryKey,
+            categoryLabel: resolvedCategoryLabel,
+            platformKey: form.platform,
+            localStartDate: form.dateKey,
+            localStartTime: form.allDay ? null : form.startTime,
+            durationMinutes: durationNum,
+            allDay: form.allDay,
+            timezone: form.timezone,
+            reminderEnabled,
+            reminderRules,
+            rrule:
+              form.recurrenceRule === "none" ? null : form.recurrenceRule,
+            location: form.location.trim() || null,
+            meetingLink: cleanMeetingLink || null,
+            notes: form.notes.trim() || null,
+            allowConflictOverlap,
+          },
+        });
+        setFormOpen(false);
+        setConflictOffer(null);
+        showToast(`Updated "${cleanTitle}"`);
+      } else {
+        const payload: CreateSchedulePayload = {
+          title: cleanTitle,
+          eventKind: form.kind,
+          privacy: form.visibility,
+          categoryKey: form.categoryKey,
+          categoryLabel: resolvedCategoryLabel,
+          platformKey: form.platform,
+          localStartDate: form.dateKey,
+          localStartTime: form.allDay ? null : form.startTime,
+          durationMinutes: durationNum,
+          allDay: form.allDay,
+          timezone: form.timezone,
+          reminderEnabled,
+          reminderRules,
+          rrule:
+            form.recurrenceRule === "none" ? null : form.recurrenceRule,
+          location: form.location.trim() || null,
+          meetingLink: cleanMeetingLink || null,
+          notes: form.notes.trim() || null,
+          allowConflictOverlap,
+          origin: "manual",
+        };
+        await mutations.create.mutateAsync(payload);
+        setFormOpen(false);
+        setConflictOffer(null);
+        showToast(
+          `Saved "${cleanTitle}" for ${formatReadableDate(fromDateKey(form.dateKey))}`
+        );
+      }
+    } catch (err) {
+      const msg = describeApiError(err, "Could not save schedule entry");
+      if (/conflict|overlap/i.test(msg) && !allowConflictOverlap) {
+        setConflictOffer(msg);
+      } else {
+        setFormError(msg);
+      }
+    }
+  };
+
+  const handleToggleReminder = async (ev: ScheduleCalendarEvent) => {
+    if (!ev.canEdit) {
+      showToast("You don't have permission to edit this shared schedule.");
+      return;
+    }
+    const nextEnabled = !ev.reminderSet;
+    const offset =
+      ev.reminderOffsetMinutes ??
+      preferencesQuery.data?.defaultReminderOffsetMinutes ??
+      15;
+    try {
+      await mutations.patch.mutateAsync({
+        entryId: ev.entryId,
+        payload: {
+          scope: ev.isRecurring ? "single" : "series",
+          occurrenceKey: ev.occurrenceKey,
+          expectedVersion: ev.version,
+          reminderEnabled: nextEnabled,
+          reminderRules: nextEnabled
+            ? [{ ruleKey: "primary", channel: "in_app", offsetMinutes: offset }]
+            : [],
+        },
+      });
+      showToast(
+        nextEnabled
+          ? `In-app reminder enabled for "${ev.title}"`
+          : `Reminder turned off for "${ev.title}"`
+      );
+      setSummaryEvent((cur) =>
+        cur && cur.id === ev.id ? { ...cur, reminderSet: nextEnabled } : cur
+      );
+    } catch (err) {
+      showToast(describeApiError(err, "Could not update reminder"));
+    }
+  };
+
+  const handleCompleteEvent = async (ev: ScheduleCalendarEvent) => {
+    try {
+      await mutations.complete.mutateAsync({
+        entryId: ev.entryId,
+        scope: ev.isRecurring ? "single" : "series",
+        occurrenceKey: ev.occurrenceKey,
+        expectedVersion: ev.version,
+      });
+      setSummaryEvent(null);
+      showToast(`Marked "${ev.title}" as completed`);
+    } catch (err) {
+      showToast(describeApiError(err, "Could not mark entry complete"));
+    }
+  };
+
+  const handleSnoozeEvent = async (ev: ScheduleCalendarEvent, minutes: number) => {
+    try {
+      await mutations.snooze.mutateAsync({
+        entryId: ev.entryId,
+        snoozeMinutes: minutes,
+        occurrenceKey: ev.occurrenceKey,
+      });
+      showToast(`Snoozed reminder for ${minutes} min`);
+    } catch (err) {
+      showToast(describeApiError(err, "Could not snooze reminder"));
+    }
+  };
+
+  const requestDeleteEvent = (ev: ScheduleCalendarEvent) => {
+    setOpenMenuId(null);
+    if (ev.isRecurring) {
+      setDeleteTarget(ev);
+      setDeleteScope("single");
+      return;
+    }
+    void executeCancelEvent(ev, "series");
+  };
+
+  const executeCancelEvent = async (
+    ev: ScheduleCalendarEvent,
+    scope: ScheduleMutationScope
+  ) => {
+    try {
+      await mutations.cancel.mutateAsync({
+        entryId: ev.entryId,
+        scope,
+        occurrenceKey: ev.occurrenceKey,
+        expectedVersion: ev.version,
+      });
+      setDeleteTarget(null);
+      setSummaryEvent((cur) => (cur && cur.entryId === ev.entryId ? null : cur));
+      showToast(`Cancelled "${ev.title}"`);
+    } catch (err) {
+      showToast(describeApiError(err, "Could not cancel schedule entry"));
+    }
   };
 
   const handleCardAction = (
     ev: ScheduleCalendarEvent,
     liveStatus: LiveEventStatus
   ) => {
-    if (liveStatus === "past") {
+    if (liveStatus === "past" || liveStatus === "completed") {
       setSummaryEvent(ev);
       return;
     }
     if (liveStatus === "ongoing") {
+      if (ev.meetingLink && isSafeHttpsUrl(ev.meetingLink)) {
+        window.open(ev.meetingLink, "_blank", "noopener,noreferrer");
+        return;
+      }
       setSummaryEvent(ev);
-      showToast(
-        ev.platform === "dispatch"
-          ? `Opened live dispatch tracking for "${ev.title}"`
-          : `Joined live session: ${ev.title}`
-      );
       return;
     }
-    writeScheduleEvents(storageKey, (prev) =>
-      prev.map((item) =>
-        item.id === ev.id ? { ...item, reminderSet: !item.reminderSet } : item
-      )
-    );
-    showToast(
-      ev.reminderSet
-        ? `Reminder turned off for "${ev.title}"`
-        : `Reminder set (Calendar, Clock & Email) for "${ev.title}"`
-    );
+    void handleToggleReminder(ev);
   };
 
-  const handleDeleteEvent = (ev: ScheduleCalendarEvent) => {
-    writeScheduleEvents(storageKey, (prev) =>
-      prev.filter((item) => item.id !== ev.id)
-    );
-    setOpenMenuId(null);
-    showToast(`Removed "${ev.title}" from schedule`);
+  const handleAcceptProposal = async (proposal: ScheduleProposalView) => {
+    try {
+      await mutations.acceptProposal.mutateAsync({
+        proposalId: proposal.id,
+        expectedRevision: proposal.revision,
+        overrides: { allowConflictOverlap: false },
+      });
+      showToast(`Added "${proposal.candidate.title}" to schedule`);
+    } catch (err) {
+      showToast(describeApiError(err, "Could not accept suggestion"));
+    }
   };
 
-  // Full calendar grid for the picker's chosen (pickerYear, pickerMonth)
+  const handleDismissProposal = async (proposal: ScheduleProposalView) => {
+    try {
+      await mutations.dismissProposal.mutateAsync({
+        proposalId: proposal.id,
+        expectedRevision: proposal.revision,
+      });
+      showToast("Dismissed suggestion");
+    } catch (err) {
+      showToast(describeApiError(err, "Could not dismiss suggestion"));
+    }
+  };
+
   const calendarDaysForPicker = React.useMemo(() => {
     const firstWeekday = new Date(pickerYear, pickerMonth, 1).getDay();
     const daysInMonth = new Date(pickerYear, pickerMonth + 1, 0).getDate();
@@ -907,10 +1280,13 @@ export function ScheduleCenterView() {
     [filteredEvents]
   );
 
+  const isSaving =
+    mutations.create.isPending || mutations.patch.isPending;
+
   return (
     <main className={styles.scheduleStage}>
       <div className={styles.scheduleFrame}>
-        {/* Top Page Title & Primary CTA Only */}
+        {/* Top Page Title & Primary CTA */}
         <header className={styles.topHeader}>
           <div className={styles.headerLeft}>
             <button
@@ -937,16 +1313,31 @@ export function ScheduleCenterView() {
             <div>
               <h1 className={styles.pageTitle}>Schedule</h1>
               <p className={styles.pageSubtitle}>
-                Real-time schedule for buyer meetings, live operations &amp; shipping dispatches.
+                Real-time schedule for buyer meetings, live operations &amp; shipping dispatches ({effectiveTimezone}).
               </p>
             </div>
           </div>
 
           <div className={styles.headerRight}>
+            {pendingScheduleProposals.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setProposalsOpen(true)}
+                className={styles.dateAnchorBtn}
+                data-testid="schedule-proposals-trigger"
+              >
+                <Sparkles size={13} className="text-amber-500" aria-hidden="true" />
+                <span>
+                  {pendingScheduleProposals.length} Suggested
+                </span>
+              </button>
+            ) : null}
+
             <button
               type="button"
-              onClick={() => openQuickCreateAt(focusedDateKey, liveNow.getHours())}
+              onClick={() => openQuickCreateAt(focusedDateKey, minuteClock.hour)}
               className={styles.newScheduleCta}
+              data-testid="new-schedule-btn"
             >
               <Plus size={15} strokeWidth={2.3} aria-hidden="true" />
               <span>Start a new schedule</span>
@@ -963,7 +1354,44 @@ export function ScheduleCenterView() {
           </div>
         </header>
 
-        {/* Toolbar: Single Unified Smart Date Filter Dropdown (Month/Year selectable) + Week Stepper + Live Now | Day/Week/Month + Filter */}
+        {/* One-time non-destructive Legacy Local Import Preview (ONLY when genuine non-seed custom items exist) */}
+        {legacyScan && legacyScan.importable.length > 0 ? (
+          <div
+            data-testid="legacy-import-banner"
+            className="mx-4 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-500/30 bg-indigo-500/8 px-3.5 py-2.5 text-xs"
+          >
+            <div className="flex items-center gap-2 text-foreground">
+              <Import size={15} className="shrink-0 text-indigo-500" aria-hidden="true" />
+              <span>
+                Found <strong>{legacyScan.importable.length}</strong> saved local{" "}
+                {legacyScan.importable.length === 1 ? "entry" : "entries"} from this browser.
+                Import into your synced ProxiPilot schedule?
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={mutations.commitLegacyImport.isPending}
+                onClick={() => void handleImportLegacy()}
+                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg bg-indigo-600 px-2.5 text-[11px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
+              >
+                <Check size={12} />
+                <span>
+                  {mutations.commitLegacyImport.isPending ? "Importing..." : "Import now"}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDismissLegacy}
+                className="inline-flex h-7 cursor-pointer items-center rounded-lg border border-border bg-card px-2.5 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Toolbar */}
         <div className={styles.toolbarRow}>
           <div className={styles.toolbarCluster}>
             <Popover
@@ -989,7 +1417,6 @@ export function ScheduleCenterView() {
               </PopoverTrigger>
               <PopoverContent align="start" className="w-[330px] p-3.5">
                 <div className="flex flex-col gap-3">
-                  {/* Month & Year Selectors + Month Arrows */}
                   <div className="flex items-center justify-between gap-1.5">
                     <button
                       type="button"
@@ -1005,7 +1432,10 @@ export function ScheduleCenterView() {
                         value={String(pickerMonth)}
                         onValueChange={(m) => setPickerMonth(Number(m))}
                       >
-                        <SelectTrigger size="sm" className="h-8 flex-1 px-2 text-[0.75rem] font-semibold">
+                        <SelectTrigger
+                          size="sm"
+                          className="h-8 flex-1 px-2 text-[0.75rem] font-semibold"
+                        >
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -1021,11 +1451,14 @@ export function ScheduleCenterView() {
                         value={String(pickerYear)}
                         onValueChange={(y) => setPickerYear(Number(y))}
                       >
-                        <SelectTrigger size="sm" className="h-8 w-[84px] px-2 text-[0.75rem] font-semibold">
+                        <SelectTrigger
+                          size="sm"
+                          className="h-8 w-[84px] px-2 text-[0.75rem] font-semibold"
+                        >
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          {PICKER_YEARS.map((yr) => (
+                          {pickerYears.map((yr) => (
                             <SelectItem key={yr} value={String(yr)}>
                               {yr}
                             </SelectItem>
@@ -1044,7 +1477,6 @@ export function ScheduleCenterView() {
                     </button>
                   </div>
 
-                  {/* Weekday Headers */}
                   <div className="grid grid-cols-7 gap-1 text-center text-[0.65rem] font-semibold text-muted-foreground">
                     <span>Su</span>
                     <span>Mo</span>
@@ -1055,7 +1487,6 @@ export function ScheduleCenterView() {
                     <span>Sa</span>
                   </div>
 
-                  {/* Dynamic Full Month Calendar Grid */}
                   <div className="grid grid-cols-7 gap-1">
                     {Array.from(
                       { length: calendarDaysForPicker.firstWeekday },
@@ -1108,7 +1539,7 @@ export function ScheduleCenterView() {
 
                   <div className="flex items-center justify-between border-t border-border pt-2">
                     <span className="text-[0.7rem] text-muted-foreground">
-                      Today: {formatReadableDate(liveNow)}
+                      Today: {formatReadableDate(fromDateKey(realTodayKey))}
                     </span>
                     <button
                       type="button"
@@ -1142,15 +1573,7 @@ export function ScheduleCenterView() {
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={handleJumpToToday}
-              className={styles.liveJumpBtn}
-              title="Center on live running timeline"
-            >
-              <span className={styles.livePulseDot} aria-hidden="true" />
-              <span>Live · {liveClockText}</span>
-            </button>
+            <LiveClockPill onClick={handleJumpToToday} />
           </div>
 
           <div className={styles.toolbarCluster}>
@@ -1220,7 +1643,10 @@ export function ScheduleCenterView() {
                           : "hover:bg-muted"
                       }`}
                     >
-                      <span>{CATEGORY_STYLES[catKey].label}</span>
+                      <span className="flex items-center gap-1.5">
+                        <CategoryIcon categoryKey={catKey} size={12} />
+                        <span>{CATEGORY_STYLES[catKey].label}</span>
+                      </span>
                       {categoryFilter === catKey ? <Check size={13} /> : null}
                     </button>
                   ))}
@@ -1230,11 +1656,45 @@ export function ScheduleCenterView() {
           </div>
         </div>
 
-        {/* Main Calendar Body (24-Hour Bottom-to-Top Progression -> Auto-wraps at 12 AM Midnight) */}
+        {/* Truthful Error Banner if Schedule API failed */}
+        {rangeQuery.isError ? (
+          <div className="mx-4 mb-2 flex items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-foreground">
+            <div className="flex items-center gap-2">
+              <AlertCircle size={15} className="text-amber-500" aria-hidden="true" />
+              <span>
+                Could not sync your schedule from the server.{" "}
+                {describeApiError(rangeQuery.error, "Please retry.")}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void rangeQuery.refetch()}
+              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-[11px] font-semibold"
+            >
+              <RefreshCw size={12} />
+              <span>Retry</span>
+            </button>
+          </div>
+        ) : null}
+
+        {/* Main Calendar Body (24-Hour Bottom-to-Top Progression) */}
         <div ref={scrollerRef} className={styles.calendarBodyScroller}>
-          {viewMode === "week" ? (
+          {rangeQuery.isLoading ? (
+            <div
+              className="flex flex-col gap-3 p-5"
+              aria-busy="true"
+              aria-label="Loading schedule"
+              data-testid="schedule-grid-loading"
+            >
+              {[0, 1, 2, 3].map((row) => (
+                <div
+                  key={row}
+                  className="h-24 animate-pulse rounded-xl border border-border bg-muted/40"
+                />
+              ))}
+            </div>
+          ) : viewMode === "week" ? (
             <div className={styles.weekMatrixWrap}>
-              {/* Day Columns Sticky Header */}
               <div className={styles.dayHeaderRow}>
                 <div className={styles.gutterHeaderCell}>
                   <button
@@ -1282,18 +1742,8 @@ export function ScheduleCenterView() {
                 ▲ 12:00 AM Midnight · Automatically rolls to next date from bottom
               </div>
 
-              {/* 24-Hour Bottom-to-Top Time Rows + Live Moving Time Line */}
               <div className={styles.timeGridContainer}>
-                <div
-                  className={styles.currentTimeLine}
-                  style={{ bottom: `${liveBottomPct}%` }}
-                  aria-hidden="true"
-                >
-                  <span className={styles.currentTimePill}>
-                    {liveClockText}
-                  </span>
-                  <span className={styles.currentTimeRule} />
-                </div>
+                <LiveTimeLine />
 
                 {HOURS_BOTTOM_UP.map((hour) => (
                   <div key={hour} className={styles.timeRow}>
@@ -1307,7 +1757,7 @@ export function ScheduleCenterView() {
                           ev.dateKey === col.dateKey && ev.startHour === hour
                       );
                       const isHourPassedToday =
-                        col.isToday && hour < liveNow.getHours();
+                        col.isToday && hour < minuteClock.hour;
                       const isCellPast = col.isPastDay || isHourPassedToday;
 
                       return (
@@ -1337,10 +1787,28 @@ export function ScheduleCenterView() {
                               const sortedByStatus = [...cellEvents].sort(
                                 (a, b) => {
                                   const rank = (s: LiveEventStatus) =>
-                                    s === "ongoing" ? 0 : s === "upcoming" ? 1 : 2;
+                                    s === "ongoing"
+                                      ? 0
+                                      : s === "upcoming"
+                                        ? 1
+                                        : s === "completed"
+                                          ? 2
+                                          : 3;
                                   return (
-                                    rank(getEventLiveStatus(a, liveNow)) -
-                                    rank(getEventLiveStatus(b, liveNow))
+                                    rank(
+                                      getEventLiveStatus(
+                                        a,
+                                        realTodayKey,
+                                        minuteClock.totalMinutes
+                                      )
+                                    ) -
+                                    rank(
+                                      getEventLiveStatus(
+                                        b,
+                                        realTodayKey,
+                                        minuteClock.totalMinutes
+                                      )
+                                    )
                                   );
                                 }
                               );
@@ -1351,17 +1819,20 @@ export function ScheduleCenterView() {
                               const isMenuOpen = openMenuId === primaryEv.id;
                               const liveStatus = getEventLiveStatus(
                                 primaryEv,
-                                liveNow
+                                realTodayKey,
+                                minuteClock.totalMinutes
                               );
 
                               return (
                                 <>
                                   <article
                                     key={primaryEv.id}
+                                    data-testid="schedule-event-card"
                                     className={`${styles.eventCard} ${
                                       liveStatus === "ongoing"
                                         ? styles.eventCardOngoing
-                                        : liveStatus === "past"
+                                        : liveStatus === "past" ||
+                                            liveStatus === "completed"
                                           ? styles.eventCardPast
                                           : ""
                                     }`}
@@ -1380,10 +1851,25 @@ export function ScheduleCenterView() {
                                           style={{
                                             background: badge.bg,
                                             color: badge.fg,
+                                            display: "inline-flex",
+                                            alignItems: "center",
+                                            gap: "3px",
                                           }}
                                         >
-                                          {primaryEv.categoryLabel}
+                                          <CategoryIcon
+                                            categoryKey={primaryEv.categoryKey}
+                                            size={10}
+                                          />
+                                          <span>{primaryEv.categoryLabel}</span>
                                         </span>
+                                        {primaryEv.isRecurring ? (
+                                          <span
+                                            title="Recurring series"
+                                            className="text-muted-foreground"
+                                          >
+                                            <Repeat size={10} aria-hidden="true" />
+                                          </span>
+                                        ) : null}
                                         {extraCount > 0 ? (
                                           <button
                                             type="button"
@@ -1449,18 +1935,44 @@ export function ScheduleCenterView() {
                                               }}
                                               className="cursor-pointer rounded-md px-2.5 py-1.5 text-left text-[0.74rem] font-medium hover:bg-muted"
                                             >
-                                              View Summary
+                                              View Details
                                             </button>
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                handleDeleteEvent(primaryEv);
-                                              }}
-                                              className="flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 text-left text-[0.74rem] font-medium text-red-500 hover:bg-red-500/10"
-                                            >
-                                              <Trash2 size={12} />
-                                              <span>Remove</span>
-                                            </button>
+                                            {primaryEv.canEdit ? (
+                                              <>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    setOpenMenuId(null);
+                                                    openEditForEvent(primaryEv);
+                                                  }}
+                                                  className="flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 text-left text-[0.74rem] font-medium hover:bg-muted"
+                                                >
+                                                  <Edit3 size={12} />
+                                                  <span>Edit / Reschedule</span>
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    setOpenMenuId(null);
+                                                    void handleCompleteEvent(primaryEv);
+                                                  }}
+                                                  className="flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 text-left text-[0.74rem] font-medium text-emerald-600 hover:bg-emerald-500/10"
+                                                >
+                                                  <CheckCircle2 size={12} />
+                                                  <span>Mark Complete</span>
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    requestDeleteEvent(primaryEv)
+                                                  }
+                                                  className="flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 text-left text-[0.74rem] font-medium text-red-500 hover:bg-red-500/10"
+                                                >
+                                                  <Trash2 size={12} />
+                                                  <span>Cancel</span>
+                                                </button>
+                                              </>
+                                            ) : null}
                                           </div>
                                         </PopoverContent>
                                       </Popover>
@@ -1484,34 +1996,12 @@ export function ScheduleCenterView() {
                                     >
                                       <Clock size={10} aria-hidden="true" />
                                       <span>
-                                        {liveStatus === "ongoing"
-                                          ? `Live · ${primaryEv.timeRangeLabel}`
-                                          : primaryEv.timeRangeLabel}
+                                        {liveStatus === "completed"
+                                          ? `Completed · ${primaryEv.timeRangeLabel}`
+                                          : liveStatus === "ongoing"
+                                            ? `Live · ${primaryEv.timeRangeLabel}`
+                                            : primaryEv.timeRangeLabel}
                                       </span>
-                                    </div>
-
-                                    <div className={styles.avatarStackRow}>
-                                      {primaryEv.participants
-                                        .slice(0, 3)
-                                        .map((initials, idx) => (
-                                          <span
-                                            key={`${primaryEv.id}-${initials}-${idx}`}
-                                            className={styles.avatarBubble}
-                                            style={{
-                                              background:
-                                                AVATAR_COLORS[
-                                                  idx % AVATAR_COLORS.length
-                                                ],
-                                            }}
-                                          >
-                                            {initials}
-                                          </span>
-                                        ))}
-                                      {primaryEv.participants.length > 3 ? (
-                                        <span className={styles.avatarPlus}>
-                                          +{primaryEv.participants.length - 3}
-                                        </span>
-                                      ) : null}
                                     </div>
 
                                     <button
@@ -1526,21 +2016,29 @@ export function ScheduleCenterView() {
                                           : ""
                                       }`}
                                     >
-                                      {liveStatus === "past" ? (
-                                        <span>View Summary</span>
+                                      {liveStatus === "past" ||
+                                      liveStatus === "completed" ? (
+                                        <span>View Details</span>
                                       ) : liveStatus === "ongoing" ? (
-                                        <span>
-                                          {primaryEv.platform === "dispatch"
-                                            ? "Track Dispatch"
-                                            : "Join Meeting"}
-                                        </span>
+                                        primaryEv.meetingLink &&
+                                        isSafeHttpsUrl(primaryEv.meetingLink) ? (
+                                          <>
+                                            <ExternalLink size={10} aria-hidden="true" />
+                                            <span>Open Link</span>
+                                          </>
+                                        ) : (
+                                          <span>View Details</span>
+                                        )
                                       ) : primaryEv.reminderSet ? (
                                         <>
                                           <Bell size={11} aria-hidden="true" />
-                                          <span>Reminder Set</span>
+                                          <span>Reminder On</span>
                                         </>
                                       ) : (
-                                        <span>Set Reminder</span>
+                                        <>
+                                          <BellOff size={11} aria-hidden="true" />
+                                          <span>Set Reminder</span>
+                                        </>
                                       )}
                                     </button>
                                   </article>
@@ -1593,7 +2091,7 @@ export function ScheduleCenterView() {
                 <button
                   type="button"
                   onClick={() =>
-                    openQuickCreateAt(focusedDateKey, liveNow.getHours())
+                    openQuickCreateAt(focusedDateKey, minuteClock.hour)
                   }
                   className={styles.newScheduleCta}
                 >
@@ -1622,45 +2120,76 @@ export function ScheduleCenterView() {
                         </button>
                       ) : (
                         slotItems.map((ev) => {
-                          const liveStatus = getEventLiveStatus(ev, liveNow);
+                          const liveStatus = getEventLiveStatus(
+                            ev,
+                            realTodayKey,
+                            minuteClock.totalMinutes
+                          );
                           return (
                             <div
                               key={ev.id}
                               className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-3 ${
-                                liveStatus === "past" ? "opacity-55 grayscale" : ""
+                                liveStatus === "past" || liveStatus === "completed"
+                                  ? "opacity-55 grayscale"
+                                  : ""
                               }`}
                             >
                               <div>
-                                <span
-                                  className={styles.categoryChip}
-                                  style={{
-                                    background:
-                                      CATEGORY_STYLES[ev.categoryKey].bg,
-                                    color: CATEGORY_STYLES[ev.categoryKey].fg,
-                                  }}
-                                >
-                                  {ev.categoryLabel}
-                                </span>
+                                <div className="flex items-center gap-1.5">
+                                  <span
+                                    className={styles.categoryChip}
+                                    style={{
+                                      background:
+                                        CATEGORY_STYLES[ev.categoryKey].bg,
+                                      color: CATEGORY_STYLES[ev.categoryKey].fg,
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      gap: "3px",
+                                    }}
+                                  >
+                                    <CategoryIcon
+                                      categoryKey={ev.categoryKey}
+                                      size={10}
+                                    />
+                                    <span>{ev.categoryLabel}</span>
+                                  </span>
+                                  <PlatformBadge platform={ev.platform} />
+                                </div>
                                 <div className="mt-1 text-[0.84rem] font-bold text-foreground">
                                   {ev.title}
                                 </div>
                                 <div className="text-[0.74rem] text-muted-foreground">
-                                  {ev.timeRangeLabel} · {ev.notes}
+                                  {ev.timeRangeLabel}
+                                  {ev.notes ? ` · ${ev.notes}` : ""}
                                 </div>
                               </div>
-                              <button
-                                type="button"
-                                onClick={() => handleCardAction(ev, liveStatus)}
-                                className={styles.dateAnchorBtn}
-                              >
-                                {liveStatus === "past"
-                                  ? "View Summary"
-                                  : liveStatus === "ongoing"
-                                    ? "Join / Track"
-                                    : ev.reminderSet
-                                      ? "Reminder Set ✓"
-                                      : "Set Reminder"}
-                              </button>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setSummaryEvent(ev)}
+                                  className={styles.dateAnchorBtn}
+                                >
+                                  Details
+                                </button>
+                                {ev.canEdit ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCardAction(ev, liveStatus)}
+                                    className={styles.dateAnchorBtn}
+                                  >
+                                    {liveStatus === "past" ||
+                                    liveStatus === "completed"
+                                      ? "View Details"
+                                      : liveStatus === "ongoing" &&
+                                          ev.meetingLink &&
+                                          isSafeHttpsUrl(ev.meetingLink)
+                                        ? "Open Link"
+                                        : ev.reminderSet
+                                          ? "Reminder On"
+                                          : "Set Reminder"}
+                                  </button>
+                                ) : null}
+                              </div>
                             </div>
                           );
                         })
@@ -1737,38 +2266,144 @@ export function ScheduleCenterView() {
         </div>
       </div>
 
-      {/* Create New Schedule Modal */}
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
-        <DialogContent className="p-5">
-          <form onSubmit={handleCreateSubmit} className="flex flex-col gap-4">
+      {/* Create / Edit Schedule Modal */}
+      <Dialog open={formOpen} onOpenChange={setFormOpen}>
+        <DialogContent className="max-h-[90vh] overflow-y-auto p-5 sm:max-w-[540px]">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submitForm(false);
+            }}
+            className="flex flex-col gap-4"
+          >
             <DialogHeader className="pr-8">
-              <DialogTitle>Create Schedule Event</DialogTitle>
+              <DialogTitle>
+                {form.editingEvent ? "Edit Schedule Event" : "Create Schedule Event"}
+              </DialogTitle>
               <DialogDescription>
-                Schedule a buyer call, internal meeting, or shipping dispatch for{" "}
-                {companyName}.
+                {form.editingEvent
+                  ? `Update timing, reminder, or notes in ${companyName}.`
+                  : `Saved directly to your ${companyName} ProxiPilot schedule with server-backed in-app reminders.`}
               </DialogDescription>
             </DialogHeader>
 
+            {form.editingEvent?.isRecurring ? (
+              <div className="rounded-xl border border-border bg-muted/40 p-2.5 text-xs">
+                <div className="mb-1.5 font-semibold text-foreground">
+                  Apply changes to:
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {(
+                    [
+                      ["single", "This occurrence only"],
+                      ["this_and_future", "This & following"],
+                      ["series", "Entire series"],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() =>
+                        setForm((f) => ({ ...f, editScope: val }))
+                      }
+                      className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
+                        form.editScope === val
+                          ? "border-indigo-500 bg-indigo-500/12 text-indigo-600 dark:text-indigo-400"
+                          : "border-border bg-card text-muted-foreground"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
             <div className="flex flex-col gap-3">
               <label className="flex flex-col gap-1 text-[0.74rem] font-semibold text-muted-foreground">
-                <span>Event / Dispatch Title *</span>
+                <span>Title *</span>
                 <input
                   type="text"
                   required
-                  value={newTitle}
-                  onChange={(e) => setNewTitle(e.target.value)}
-                  placeholder="e.g. Bharat Heavy RFQ Review or Chakan Dispatch"
+                  value={form.title}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, title: e.target.value }))
+                  }
+                  placeholder="e.g. Client call, RFQ closing, or dispatch check"
                   className="h-9 w-full rounded-[10px] border border-border bg-card px-3 text-[0.8rem] text-foreground outline-none focus:border-indigo-500"
                 />
               </label>
 
               <div className="grid grid-cols-2 gap-2.5">
                 <div className="flex flex-col gap-1 text-[0.74rem] font-semibold text-muted-foreground">
+                  <span>Entry Kind</span>
+                  <Select
+                    value={form.kind}
+                    onValueChange={(next) =>
+                      setForm((f) => ({
+                        ...f,
+                        kind: next as ScheduleEventKind,
+                        platform:
+                          next === "reminder"
+                            ? "reminder"
+                            : next === "dispatch"
+                              ? "dispatch"
+                              : f.platform,
+                      }))
+                    }
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="meeting">Meeting</SelectItem>
+                      <SelectItem value="reminder">Point Reminder</SelectItem>
+                      <SelectItem value="deadline">Deadline</SelectItem>
+                      <SelectItem value="dispatch">Dispatch</SelectItem>
+                      <SelectItem value="task">Follow-up / Task</SelectItem>
+                      <SelectItem value="custom">Custom Event</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="flex flex-col gap-1 text-[0.74rem] font-semibold text-muted-foreground">
+                  <span>Schedule Type / Icon</span>
+                  <Select
+                    value={form.platform}
+                    onValueChange={(next) =>
+                      setForm((f) => ({
+                        ...f,
+                        platform: next as SchedulePlatformKey,
+                      }))
+                    }
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {(
+                        Object.keys(PLATFORM_CONFIG) as Array<SchedulePlatformKey>
+                      ).map((pKey) => (
+                        <SelectItem key={pKey} value={pKey}>
+                          <span className="inline-flex items-center gap-1.5">
+                            <PlatformIcon platform={pKey} size={12} />
+                            <span>{PLATFORM_CONFIG[pKey].label}</span>
+                          </span>
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="flex flex-col gap-1 text-[0.74rem] font-semibold text-muted-foreground">
                   <span>Category</span>
                   <Select
-                    value={newCategory}
+                    value={form.categoryKey}
                     onValueChange={(next) =>
-                      setNewCategory(next as ScheduleCategoryKey)
+                      setForm((f) => ({
+                        ...f,
+                        categoryKey: next as ScheduleCategoryKey,
+                      }))
                     }
                   >
                     <SelectTrigger>
@@ -1781,83 +2416,268 @@ export function ScheduleCenterView() {
                         ) as Array<ScheduleCategoryKey>
                       ).map((key) => (
                         <SelectItem key={key} value={key}>
-                          {CATEGORY_STYLES[key].label}
+                          <span className="inline-flex items-center gap-1.5">
+                            <CategoryIcon categoryKey={key} size={12} />
+                            <span>{CATEGORY_STYLES[key].label}</span>
+                          </span>
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
                 </div>
 
+                {form.categoryKey === "custom" ? (
+                  <label className="flex flex-col gap-1 text-[0.74rem] font-semibold text-muted-foreground">
+                    <span>Custom Category Name</span>
+                    <input
+                      type="text"
+                      value={form.customCategoryLabel}
+                      onChange={(e) =>
+                        setForm((f) => ({
+                          ...f,
+                          customCategoryLabel: e.target.value,
+                        }))
+                      }
+                      placeholder="e.g. Site Inspection"
+                      className="h-9 w-full rounded-[10px] border border-border bg-card px-2.5 text-[0.78rem] text-foreground outline-none focus:border-indigo-500"
+                    />
+                  </label>
+                ) : canManageShared && !form.editingEvent ? (
+                  <div className="flex flex-col gap-1 text-[0.74rem] font-semibold text-muted-foreground">
+                    <span>Visibility</span>
+                    <Select
+                      value={form.visibility}
+                      onValueChange={(next) =>
+                        setForm((f) => ({
+                          ...f,
+                          visibility: next as SchedulePrivacy,
+                        }))
+                      }
+                    >
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="private">Private (Only me)</SelectItem>
+                        <SelectItem value="workspace_shared">
+                          Workspace Shared
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-1 text-[0.74rem] font-semibold text-muted-foreground">
+                    <span>Timezone</span>
+                    <Select
+                      value={form.timezone}
+                      onValueChange={(next) =>
+                        setForm((f) => ({ ...f, timezone: next }))
+                      }
+                    >
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {Array.from(
+                          new Set([form.timezone, effectiveTimezone, ...COMMON_TIMEZONES])
+                        ).map((tz) => (
+                          <SelectItem key={tz} value={tz}>
+                            {tz}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
+
+                <label className="flex flex-col gap-1 text-[0.74rem] font-semibold text-muted-foreground">
+                  <span>Date</span>
+                  <input
+                    type="date"
+                    required
+                    value={form.dateKey}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, dateKey: e.target.value }))
+                    }
+                    className="h-9 w-full rounded-[10px] border border-border bg-card px-2.5 text-[0.78rem] text-foreground outline-none focus:border-indigo-500"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1 text-[0.74rem] font-semibold text-muted-foreground">
+                  <span>Start Time (exact minutes)</span>
+                  <input
+                    type="time"
+                    disabled={form.allDay}
+                    value={form.startTime}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, startTime: e.target.value }))
+                    }
+                    className="h-9 w-full rounded-[10px] border border-border bg-card px-2.5 text-[0.78rem] text-foreground outline-none focus:border-indigo-500 disabled:opacity-50"
+                  />
+                </label>
+
                 <div className="flex flex-col gap-1 text-[0.74rem] font-semibold text-muted-foreground">
-                  <span>Channel / Logistics</span>
+                  <span>Duration</span>
                   <Select
-                    value={newPlatform}
+                    disabled={form.allDay || form.kind === "reminder"}
+                    value={form.durationMinutes}
                     onValueChange={(next) =>
-                      setNewPlatform(next as SchedulePlatformKey)
+                      setForm((f) => ({ ...f, durationMinutes: next }))
                     }
                   >
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="meet">Google Meet</SelectItem>
-                      <SelectItem value="zoom">Zoom</SelectItem>
-                      <SelectItem value="teams">Microsoft Teams</SelectItem>
-                      <SelectItem value="dispatch">Shipping Dispatch</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <label className="flex flex-col gap-1 text-[0.74rem] font-semibold text-muted-foreground">
-                  <span>Date</span>
-                  <input
-                    type="date"
-                    value={newDateKey}
-                    onChange={(e) => setNewDateKey(e.target.value)}
-                    className="h-9 w-full rounded-[10px] border border-border bg-card px-2.5 text-[0.78rem] text-foreground outline-none focus:border-indigo-500"
-                  />
-                </label>
-
-                <div className="flex flex-col gap-1 text-[0.74rem] font-semibold text-muted-foreground">
-                  <span>Start Slot</span>
-                  <Select value={newHour} onValueChange={setNewHour}>
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {Array.from({ length: 24 }, (_, hr) => (
-                        <SelectItem key={hr} value={String(hr)}>
-                          {formatHourLabel(hr)}
+                      {DURATION_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {opt.label}
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
                 </div>
+
+                <div className="flex flex-col gap-1 text-[0.74rem] font-semibold text-muted-foreground">
+                  <span>In-App Reminder</span>
+                  <Select
+                    value={form.reminderOption}
+                    onValueChange={(next) =>
+                      setForm((f) => ({ ...f, reminderOption: next }))
+                    }
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {REMINDER_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="flex flex-col gap-1 text-[0.74rem] font-semibold text-muted-foreground">
+                  <span>Repeat</span>
+                  <Select
+                    value={form.recurrenceRule}
+                    onValueChange={(next) =>
+                      setForm((f) => ({ ...f, recurrenceRule: next }))
+                    }
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {RECURRENCE_PRESETS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <label className="mt-5 flex cursor-pointer items-center gap-2 text-[0.76rem] font-medium text-foreground">
+                  <input
+                    type="checkbox"
+                    checked={form.allDay}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, allDay: e.target.checked }))
+                    }
+                    className="size-4 accent-indigo-600"
+                  />
+                  <span>All-day event / deadline</span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="flex flex-col gap-1 text-[0.74rem] font-semibold text-muted-foreground">
+                  <span>Location (optional)</span>
+                  <input
+                    type="text"
+                    value={form.location}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, location: e.target.value }))
+                    }
+                    placeholder="Office, warehouse, or address"
+                    className="h-9 w-full rounded-[10px] border border-border bg-card px-3 text-[0.78rem] text-foreground outline-none focus:border-indigo-500"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1 text-[0.74rem] font-semibold text-muted-foreground">
+                  <span>Meeting Link (optional)</span>
+                  <input
+                    type="url"
+                    value={form.meetingLink}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, meetingLink: e.target.value }))
+                    }
+                    placeholder="https://meet.google.com/..."
+                    className="h-9 w-full rounded-[10px] border border-border bg-card px-3 text-[0.78rem] text-foreground outline-none focus:border-indigo-500"
+                  />
+                </label>
               </div>
 
               <label className="flex flex-col gap-1 text-[0.74rem] font-semibold text-muted-foreground">
                 <span>Agenda / Dispatch Notes</span>
                 <input
                   type="text"
-                  value={newNotes}
-                  onChange={(e) => setNewNotes(e.target.value)}
-                  placeholder="Optional attendee context, docket ID, or RFQ ref..."
+                  value={form.notes}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, notes: e.target.value }))
+                  }
+                  placeholder="Optional docket ID, RFQ ref, or notes..."
                   className="h-9 w-full rounded-[10px] border border-border bg-card px-3 text-[0.8rem] text-foreground outline-none focus:border-indigo-500"
                 />
               </label>
             </div>
 
+            {formError ? (
+              <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-500">
+                {formError}
+              </div>
+            ) : null}
+
+            {conflictOffer ? (
+              <div className="flex flex-col gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-foreground">
+                <p className="m-0 font-medium">{conflictOffer}</p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isSaving}
+                    onClick={() => void submitForm(true)}
+                    className="rounded-lg bg-amber-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-700"
+                  >
+                    Save anyway (keep overlap)
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
             <DialogFooter className="border-t border-border pt-3">
               <button
                 type="button"
-                onClick={() => setCreateOpen(false)}
+                onClick={() => setFormOpen(false)}
                 className="h-8 cursor-pointer rounded-lg border border-border bg-card px-3 text-[0.75rem] font-semibold text-foreground"
               >
                 Cancel
               </button>
-              <button type="submit" className={styles.newScheduleCta}>
+              <button
+                type="submit"
+                disabled={isSaving}
+                className={styles.newScheduleCta}
+              >
                 <Check size={14} aria-hidden="true" />
-                <span>Create Schedule</span>
+                <span>
+                  {isSaving
+                    ? "Saving..."
+                    : form.editingEvent
+                      ? "Save Changes"
+                      : "Save Schedule"}
+                </span>
               </button>
             </DialogFooter>
           </form>
@@ -1875,50 +2695,144 @@ export function ScheduleCenterView() {
           {summaryEvent ? (
             <div className="flex flex-col gap-3">
               <DialogHeader className="pr-8">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span
                     className={styles.categoryChip}
                     style={{
                       background: CATEGORY_STYLES[summaryEvent.categoryKey].bg,
                       color: CATEGORY_STYLES[summaryEvent.categoryKey].fg,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "3px",
                     }}
                   >
-                    {summaryEvent.categoryLabel}
+                    <CategoryIcon
+                      categoryKey={summaryEvent.categoryKey}
+                      size={10}
+                    />
+                    <span>{summaryEvent.categoryLabel}</span>
                   </span>
                   <PlatformBadge platform={summaryEvent.platform} />
+                  <span className="text-[0.7rem] font-medium text-muted-foreground">
+                    {PLATFORM_CONFIG[summaryEvent.platform]?.label}
+                  </span>
+                  {summaryEvent.visibility === "workspace_shared" ? (
+                    <span className="rounded-full bg-indigo-500/12 px-2 py-0.5 text-[0.66rem] font-semibold text-indigo-600 dark:text-indigo-400">
+                      Workspace Shared
+                    </span>
+                  ) : null}
                 </div>
                 <DialogTitle className="mt-1">{summaryEvent.title}</DialogTitle>
                 <DialogDescription>
                   {formatReadableDate(fromDateKey(summaryEvent.dateKey))} ·{" "}
-                  {summaryEvent.timeRangeLabel}
+                  {summaryEvent.timeRangeLabel} ({summaryEvent.timezone})
                 </DialogDescription>
               </DialogHeader>
 
-              <div className="rounded-xl border border-border bg-muted/35 p-3 text-[0.78rem] leading-relaxed text-foreground">
-                {summaryEvent.notes}
+              {summaryEvent.notes ? (
+                <div className="rounded-xl border border-border bg-muted/35 p-3 text-[0.78rem] leading-relaxed text-foreground">
+                  {summaryEvent.notes}
+                </div>
+              ) : null}
+
+              <div className="flex flex-col gap-1.5 text-[0.74rem] text-muted-foreground">
+                {summaryEvent.location ? (
+                  <div className="flex items-center gap-1.5">
+                    <MapPin size={12} aria-hidden="true" />
+                    <span>{summaryEvent.location}</span>
+                  </div>
+                ) : null}
+                {summaryEvent.meetingLink &&
+                isSafeHttpsUrl(summaryEvent.meetingLink) ? (
+                  <div className="flex items-center gap-1.5">
+                    <ExternalLink size={12} aria-hidden="true" />
+                    <a
+                      href={summaryEvent.meetingLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="truncate font-medium text-indigo-600 underline dark:text-indigo-400"
+                    >
+                      {summaryEvent.meetingLink}
+                    </a>
+                  </div>
+                ) : null}
+                <div className="flex items-center justify-between">
+                  <span className="inline-flex items-center gap-1">
+                    <Globe size={12} aria-hidden="true" />
+                    <span>ProxiPilot calendar entry</span>
+                  </span>
+                  <span>
+                    Reminder:{" "}
+                    {summaryEvent.reminderSet
+                      ? summaryEvent.reminderOffsetMinutes === 0
+                        ? "In-app at event time"
+                        : `In-app ${summaryEvent.reminderOffsetMinutes ?? 15}m before`
+                      : "Off"}
+                  </span>
+                </div>
               </div>
 
-              <div className="flex items-center justify-between text-[0.74rem] text-muted-foreground">
-                <span>
-                  Participants: {summaryEvent.participants.join(", ")}
-                </span>
-                <span>
-                  Alarms:{" "}
-                  {summaryEvent.reminderSet
-                    ? "Calendar · Clock · Email Active"
-                    : "Standard"}
-                </span>
-              </div>
+              {summaryEvent.canEdit ? (
+                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleReminder(summaryEvent)}
+                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-[0.72rem] font-medium hover:border-indigo-400"
+                  >
+                    {summaryEvent.reminderSet ? (
+                      <>
+                        <BellOff size={12} />
+                        <span>Turn Off Reminder</span>
+                      </>
+                    ) : (
+                      <>
+                        <Bell size={12} />
+                        <span>Enable Reminder</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSnoozeEvent(summaryEvent, 15)}
+                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-[0.72rem] font-medium hover:border-indigo-400"
+                  >
+                    <Clock size={12} />
+                    <span>Snooze 15m</span>
+                  </button>
+                  {summaryEvent.status !== "completed" ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleCompleteEvent(summaryEvent)}
+                      className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border border-emerald-500/30 px-2.5 text-[0.72rem] font-medium text-emerald-600 hover:bg-emerald-500/10"
+                    >
+                      <CheckCircle2 size={12} />
+                      <span>Complete</span>
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
 
               <DialogFooter className="border-t border-border pt-3">
-                <button
-                  type="button"
-                  onClick={() => handleDeleteEvent(summaryEvent)}
-                  className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-red-500/30 px-2.5 text-[0.74rem] font-semibold text-red-500 hover:bg-red-500/10"
-                >
-                  <Trash2 size={13} />
-                  <span>Delete</span>
-                </button>
+                {summaryEvent.canEdit ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => requestDeleteEvent(summaryEvent)}
+                      className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-red-500/30 px-2.5 text-[0.74rem] font-semibold text-red-500 hover:bg-red-500/10"
+                    >
+                      <Trash2 size={13} />
+                      <span>Cancel</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openEditForEvent(summaryEvent)}
+                      className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-border bg-card px-3 text-[0.74rem] font-semibold text-foreground hover:border-indigo-400"
+                    >
+                      <Edit3 size={13} />
+                      <span>Edit</span>
+                    </button>
+                  </>
+                ) : null}
                 <button
                   type="button"
                   onClick={() => setSummaryEvent(null)}
@@ -1932,7 +2846,142 @@ export function ScheduleCenterView() {
         </DialogContent>
       </Dialog>
 
-      {/* Concurrent Multi-Event Time-Slot Drawer/Modal */}
+      {/* Recurring Cancel Scope Modal */}
+      <Dialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+      >
+        <DialogContent className="p-5 sm:max-w-[420px]">
+          {deleteTarget ? (
+            <div className="flex flex-col gap-3">
+              <DialogHeader>
+                <DialogTitle>Cancel recurring event</DialogTitle>
+                <DialogDescription>
+                  Choose how much of &ldquo;{deleteTarget.title}&rdquo; to cancel.
+                </DialogDescription>
+              </DialogHeader>
+              <div className="flex flex-col gap-2 text-xs">
+                {(
+                  [
+                    ["single", "This occurrence only"],
+                    ["this_and_future", "This and following occurrences"],
+                    ["series", "All occurrences in this series"],
+                  ] as const
+                ).map(([val, label]) => (
+                  <label
+                    key={val}
+                    className="flex cursor-pointer items-center gap-2 rounded-lg border border-border p-2.5 hover:bg-muted/40"
+                  >
+                    <input
+                      type="radio"
+                      name="cancelScope"
+                      checked={deleteScope === val}
+                      onChange={() => setDeleteScope(val)}
+                      className="accent-indigo-600"
+                    />
+                    <span className="font-medium text-foreground">{label}</span>
+                  </label>
+                ))}
+              </div>
+              <DialogFooter className="border-t border-border pt-3">
+                <button
+                  type="button"
+                  onClick={() => setDeleteTarget(null)}
+                  className="h-8 cursor-pointer rounded-lg border border-border bg-card px-3 text-[0.75rem] font-semibold"
+                >
+                  Keep
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void executeCancelEvent(deleteTarget, deleteScope)}
+                  className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg bg-red-600 px-3 text-[0.75rem] font-semibold text-white hover:bg-red-700"
+                >
+                  <Trash2 size={13} />
+                  <span>Confirm Cancel</span>
+                </button>
+              </DialogFooter>
+            </div>
+          ) : null}
+        </DialogContent>
+      </Dialog>
+
+      {/* Pending Suggestions Modal */}
+      <Dialog open={proposalsOpen} onOpenChange={setProposalsOpen}>
+        <DialogContent className="p-5 sm:max-w-[480px]">
+          <DialogHeader>
+            <DialogTitle>Suggested Schedule Items</DialogTitle>
+            <DialogDescription>
+              Detected from conversations or uploaded documents. Suggestions never fire reminders or block time until you accept them.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex max-h-[340px] flex-col gap-2.5 overflow-y-auto pr-1">
+            {pendingScheduleProposals.length === 0 ? (
+              <p className="py-4 text-center text-xs text-muted-foreground">
+                No pending suggestions right now.
+              </p>
+            ) : (
+              pendingScheduleProposals.map((p) => (
+                <div
+                  key={p.id}
+                  className="rounded-xl border border-border bg-card p-3 text-xs"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="font-bold text-foreground">{p.candidate.title}</div>
+                      <div className="mt-0.5 text-muted-foreground">
+                        {p.candidate.localStartDate ?? "Date TBD"}
+                        {p.candidate.localStartTime ? ` · ${p.candidate.localStartTime}` : " · All day"}{" "}
+                        ({p.candidate.timezone})
+                      </div>
+                      <div className="mt-1 text-[11px] text-muted-foreground">
+                        {p.reasonSummary}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleDismissProposal(p)}
+                      aria-label="Dismiss suggestion"
+                      className="rounded p-1 text-muted-foreground hover:text-foreground"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                  <div className="mt-2.5 flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleAcceptProposal(p)}
+                      className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg bg-indigo-600 px-2.5 text-[11px] font-semibold text-white hover:bg-indigo-700"
+                    >
+                      <Check size={12} />
+                      <span>Add to Schedule</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDismissProposal(p)}
+                      className="inline-flex h-7 cursor-pointer items-center rounded-lg border border-border px-2.5 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+          <DialogFooter className="border-t border-border pt-3">
+            <button
+              type="button"
+              onClick={() => setProposalsOpen(false)}
+              className={styles.newScheduleCta}
+            >
+              Done
+            </button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Concurrent Multi-Event Time-Slot Modal */}
       <Dialog
         open={Boolean(activeSlotModal)}
         onOpenChange={(open) => {
@@ -1963,7 +3012,7 @@ export function ScheduleCenterView() {
                       </span>
                     </div>
                     <DialogDescription>
-                      All concurrent meetings and shipping dispatches in this hour slot.
+                      All concurrent schedules in this hour slot.
                     </DialogDescription>
                   </DialogHeader>
 
@@ -1975,12 +3024,18 @@ export function ScheduleCenterView() {
                     ) : (
                       slotItems.map((ev) => {
                         const badge = CATEGORY_STYLES[ev.categoryKey];
-                        const status = getEventLiveStatus(ev, liveNow);
+                        const status = getEventLiveStatus(
+                          ev,
+                          realTodayKey,
+                          minuteClock.totalMinutes
+                        );
                         return (
                           <div
                             key={ev.id}
                             className={`flex flex-col gap-2 rounded-xl border border-border bg-card p-3 ${
-                              status === "past" ? "opacity-55 grayscale" : ""
+                              status === "past" || status === "completed"
+                                ? "opacity-55 grayscale"
+                                : ""
                             }`}
                           >
                             <div className="flex items-start justify-between gap-2">
@@ -1991,9 +3046,16 @@ export function ScheduleCenterView() {
                                     style={{
                                       background: badge.bg,
                                       color: badge.fg,
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      gap: "3px",
                                     }}
                                   >
-                                    {ev.categoryLabel}
+                                    <CategoryIcon
+                                      categoryKey={ev.categoryKey}
+                                      size={10}
+                                    />
+                                    <span>{ev.categoryLabel}</span>
                                   </span>
                                   <PlatformBadge platform={ev.platform} />
                                   <span className="text-[0.68rem] text-muted-foreground">
@@ -2003,38 +3065,56 @@ export function ScheduleCenterView() {
                                 <h4 className="mt-1 text-[0.82rem] font-bold text-foreground">
                                   {ev.title}
                                 </h4>
-                                <p className="mt-0.5 text-[0.72rem] text-muted-foreground">
-                                  {ev.notes}
-                                </p>
+                                {ev.notes ? (
+                                  <p className="mt-0.5 text-[0.72rem] text-muted-foreground">
+                                    {ev.notes}
+                                  </p>
+                                ) : null}
                               </div>
 
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteEvent(ev)}
-                                aria-label={`Remove ${ev.title}`}
-                                className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-red-500/25 text-red-500 hover:bg-red-500/10"
-                              >
-                                <Trash2 size={12} />
-                              </button>
+                              {ev.canEdit ? (
+                                <button
+                                  type="button"
+                                  onClick={() => requestDeleteEvent(ev)}
+                                  aria-label={`Cancel ${ev.title}`}
+                                  className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-red-500/25 text-red-500 hover:bg-red-500/10"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              ) : null}
                             </div>
 
                             <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-2">
                               <span className="text-[0.69rem] text-muted-foreground">
-                                {ev.participants.join(", ")}
+                                {PLATFORM_CONFIG[ev.platform]?.label}
                               </span>
-                              <button
-                                type="button"
-                                onClick={() => handleCardAction(ev, status)}
-                                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-border bg-muted/40 px-2.5 text-[0.71rem] font-semibold text-foreground hover:border-indigo-400"
-                              >
-                                {status === "past"
-                                  ? "View Summary"
-                                  : status === "ongoing"
-                                    ? "Join / Track"
-                                    : ev.reminderSet
-                                      ? "Reminder Set ✓"
-                                      : "Set Reminder"}
-                              </button>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActiveSlotModal(null);
+                                    setSummaryEvent(ev);
+                                  }}
+                                  className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-border bg-muted/40 px-2.5 text-[0.71rem] font-semibold text-foreground hover:border-indigo-400"
+                                >
+                                  Details
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCardAction(ev, status)}
+                                  className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-border bg-muted/40 px-2.5 text-[0.71rem] font-semibold text-foreground hover:border-indigo-400"
+                                >
+                                  {status === "past" || status === "completed"
+                                    ? "View Details"
+                                    : status === "ongoing" &&
+                                        ev.meetingLink &&
+                                        isSafeHttpsUrl(ev.meetingLink)
+                                      ? "Open Link"
+                                      : ev.reminderSet
+                                        ? "Reminder On"
+                                        : "Set Reminder"}
+                                </button>
+                              </div>
                             </div>
                           </div>
                         );
