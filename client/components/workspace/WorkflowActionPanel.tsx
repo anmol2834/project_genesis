@@ -101,9 +101,31 @@ export function WorkflowActionPanel({
     setErrorMsg(null);
     if (action) {
       if (action.kind === "select_items") {
-        const items = (action.payload.items as Array<{ entityId: string }>) ?? [];
+        const items =
+          (action.payload.items as Array<{
+            entityId: string;
+            defaultQuantity?: string | null;
+            unit?: string | null;
+          }>) ?? [];
+        const distMode =
+          action.payload.quantityDistribution === "each_selected" ? "each_selected" : "single_model";
+        const defaultQty =
+          typeof action.payload.requestedQuantity === "string" && action.payload.requestedQuantity.trim()
+            ? action.payload.requestedQuantity.trim()
+            : "";
         const init: Record<string, { selected: boolean; qty: string }> = {};
-        for (const it of items) init[it.entityId] = { selected: false, qty: "" };
+        for (const it of items) {
+          const itemQty =
+            typeof it.defaultQuantity === "string" && it.defaultQuantity.trim()
+              ? it.defaultQuantity.trim()
+              : distMode === "each_selected"
+                ? defaultQty
+                : "";
+          init[it.entityId] = {
+            selected: false,
+            qty: distMode === "each_selected" || items.length === 1 ? itemQty : "",
+          };
+        }
         setSelectedMap(init);
       } else if (action.kind === "enter_quantities") {
         const lines = (action.payload.lines as Array<{ lineId: string; quotedQuantity?: string | null; unit?: string | null }>) ?? [];
@@ -323,15 +345,29 @@ export function WorkflowActionPanel({
                   type="button"
                   disabled={isMutatingLocked}
                   onClick={() => {
-                    const items = (action.payload.items as Array<{ entityId: string }>) ?? [];
+                    const items =
+                      (action.payload.items as Array<{
+                        entityId: string;
+                        defaultQuantity?: string | null;
+                      }>) ?? [];
+                    const distMode =
+                      action.payload.quantityDistribution === "each_selected" ? "each_selected" : "single_model";
+                    const reqQty =
+                      typeof action.payload.requestedQuantity === "string" && action.payload.requestedQuantity.trim()
+                        ? action.payload.requestedQuantity.trim()
+                        : "";
                     const allChecked = items.every((i) => selectedMap[i.entityId]?.selected);
                     setSelectedMap((prev) => {
                       const next = { ...prev };
                       for (const it of items) {
                         const prevRow = next[it.entityId] ?? { selected: false, qty: "" };
+                        const fallbackQty =
+                          distMode === "each_selected" || items.length === 1
+                            ? (it.defaultQuantity ?? reqQty) || "1"
+                            : "1";
                         next[it.entityId] = allChecked
                           ? { selected: false, qty: prevRow.qty }
-                          : { selected: true, qty: prevRow.qty || "1" };
+                          : { selected: true, qty: prevRow.qty || fallbackQty };
                       }
                       return next;
                     });
@@ -359,14 +395,32 @@ export function WorkflowActionPanel({
             </div>
           </div>
           <div className="divide-y divide-[var(--border-subtle)]">
-            {((action.payload.items as Array<{ entityId: string; code: string; title: string; priceAmount?: string | null; currency?: string | null }>) ?? []).map(
+            {((action.payload.items as Array<{ entityId: string; code: string; title: string; priceAmount?: string | null; currency?: string | null; defaultQuantity?: string | null; unit?: string | null }>) ?? []).map(
               (item) => {
                 const st = selectedMap[item.entityId] ?? { selected: false, qty: "" };
+                const reqQty =
+                  typeof action.payload.requestedQuantity === "string" && action.payload.requestedQuantity.trim()
+                    ? action.payload.requestedQuantity.trim()
+                    : "";
+                const distMode =
+                  action.payload.quantityDistribution === "each_selected" ? "each_selected" : "single_model";
                 const toggleRow = () =>
-                  setSelectedMap((prev) => ({
-                    ...prev,
-                    [item.entityId]: { selected: !st.selected, qty: !st.selected && !st.qty ? "1" : st.qty },
-                  }));
+                  setSelectedMap((prev) => {
+                    const nextSelected = !st.selected;
+                    let defaultForRow = st.qty;
+                    if (nextSelected && !defaultForRow) {
+                      const selectedCount = Object.values(prev).filter((v) => v.selected).length;
+                      if (distMode === "each_selected" || selectedCount === 0) {
+                        defaultForRow = item.defaultQuantity?.trim() || reqQty || "1";
+                      } else {
+                        defaultForRow = "1";
+                      }
+                    }
+                    return {
+                      ...prev,
+                      [item.entityId]: { selected: nextSelected, qty: defaultForRow },
+                    };
+                  });
                 return (
                   <div
                     key={item.entityId}
@@ -424,7 +478,13 @@ export function WorkflowActionPanel({
               type="button"
               disabled={isMutatingLocked || !Object.values(selectedMap).some((s) => s.selected)}
               onClick={async () => {
-                const rawItems = (action.payload.items as Array<{ entityId: string; code: string; title: string }>) ?? [];
+                const rawItems =
+                  (action.payload.items as Array<{ entityId: string; code: string; title: string; unit?: string | null }>) ??
+                  [];
+                const requestedUnit =
+                  typeof action.payload.requestedUnit === "string" && action.payload.requestedUnit.trim()
+                    ? action.payload.requestedUnit.trim()
+                    : null;
                 const picked = rawItems
                   .filter((i) => selectedMap[i.entityId]?.selected)
                   .map((i) => ({
@@ -432,6 +492,7 @@ export function WorkflowActionPanel({
                     code: i.code,
                     title: i.title,
                     quantity: selectedMap[i.entityId]?.qty.trim() || null,
+                    unit: i.unit ?? requestedUnit ?? null,
                   }));
                 if (picked.length === 0) return;
                 setBusy(true);
@@ -440,6 +501,8 @@ export function WorkflowActionPanel({
                 try {
                   const res = await startQuoteFromSelection(workspaceId, threadId, {
                     audience,
+                    actionId: action.id,
+                    expectedRevision: workflow?.revision,
                     items: picked,
                   });
                   onWorkflowUpdated(res.workflow, res.review);

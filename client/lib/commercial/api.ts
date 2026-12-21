@@ -686,6 +686,8 @@ export function startQuoteFromSelection(
   input: {
     audience: Audience;
     buyerName?: string | null;
+    actionId?: string;
+    expectedRevision?: number;
     items: Array<{
       entityId: string;
       code?: string | null;

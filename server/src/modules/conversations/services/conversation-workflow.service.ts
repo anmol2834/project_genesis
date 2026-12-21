@@ -40,6 +40,8 @@ export const startQuoteFromSelectionSchema = z.object({
   idempotencyKey: z.string().trim().min(6).max(120),
   audience: z.enum(['buyer', 'internal']).default('buyer'),
   buyerName: z.string().trim().max(240).nullable().optional(),
+  actionId: z.string().uuid().optional(),
+  expectedRevision: z.number().int().min(1).optional(),
   items: z
     .array(
       z.object({
@@ -229,17 +231,13 @@ export class ConversationWorkflowService {
 
     const activeLines = review.lines.filter((l) => !l.excluded);
 
-    // 1b) Blocking commercial safety checks (unaccepted substitutions, spec mismatch, unresolved item/price, mixed currencies, unresolved freight)
-    const blockingDecisions = review.unresolvedDecisions.filter(
-      (d) =>
-        d.severity === 'blocking' &&
-        (d.code === 'substitution_unaccepted' ||
-          d.code === 'specification_mismatch' ||
-          d.code === 'entity_unresolved' ||
-          d.code === 'price_unresolved' ||
-          d.code === 'price_restricted' ||
-          d.code === 'mixed_currencies' ||
-          d.code === 'freight_unresolved'),
+    // 1b) Blocking commercial safety checks: ANY blocking decision other than missing quantity / unit conflict
+    //     (including offering_unmatched, price_missing, price_stale, price_conflicting, price_ineligible,
+    //     price_restricted, visibility_revoked, substitution_unaccepted, specification_mismatch,
+    //     mixed_currencies, freight_unresolved, rfq_line_pending, rfq_line_failed, etc.) MUST block review_ready!
+    const allBlockingDecisions = review.unresolvedDecisions.filter((d) => d.severity === 'blocking');
+    const blockingDecisions = allBlockingDecisions.filter(
+      (d) => d.code !== 'quantity_missing' && d.code !== 'unit_conflict',
     );
     if (blockingDecisions.length > 0) {
       const affectedLineIds = activeLines
@@ -252,7 +250,9 @@ export class ConversationWorkflowService {
         canSkip: false,
         reviewId: review.id,
         revision: review.revision,
+        blockingCount: allBlockingDecisions.length,
         blockingDecisions,
+        unresolvedDecisions: review.unresolvedDecisions,
         totals: review.totals,
       });
       return {
@@ -645,6 +645,82 @@ export class ConversationWorkflowService {
       { userId: actor.userId, canViewAll: actor.capabilities.includes('conversations.view_all') },
       'write',
     );
+    // Idempotent replay by idempotencyKey: never create duplicate reviews on retry / double-click
+    const existingByIdem = await this.database.withTenant(ws, (tx) =>
+      one<{ id: string; review_id: string | null }>(
+        tx,
+        sql`SELECT id, review_id
+            FROM conversation_workflow_actions
+            WHERE workspace_id = ${ws} AND thread_id = ${threadId} AND idempotency_key = ${input.idempotencyKey}
+            LIMIT 1`,
+      ),
+    );
+    if (existingByIdem?.review_id) {
+      const existingReview = await this.quotations.getReview(ws, existingByIdem.review_id, input.audience);
+      const existingWf = await this.getThreadWorkflow(ws, threadId, input.audience, actor.capabilities);
+      return {
+        review: existingReview,
+        workflow:
+          existingWf.workflow ??
+          (await this.computeContractForReview(ws, threadId, existingReview.id, input.audience, actor.capabilities)),
+        idempotentReplay: true,
+      };
+    }
+
+    // If an originating select_items actionId was supplied, validate ownership/state/revision and recover server-owned commercial facts
+    let carriedFacts: Record<string, unknown> | null = null;
+    let carriedUnit: string | null = null;
+    let settledSelectActionId: string | null = null;
+    if (input.actionId) {
+      const selectAction = await this.database.withTenant(ws, (tx) =>
+        one<{
+          id: string;
+          action_kind: WorkflowActionKind;
+          state: string;
+          effective_audience: Audience;
+          revision: number;
+          payload_json: Record<string, unknown>;
+        }>(
+          tx,
+          sql`SELECT id, action_kind, state, effective_audience, revision, payload_json
+              FROM conversation_workflow_actions
+              WHERE workspace_id = ${ws} AND thread_id = ${threadId} AND id = ${input.actionId}`,
+        ),
+      );
+      if (!selectAction || selectAction.action_kind !== 'select_items') {
+        throw apiError(HttpStatus.NOT_FOUND, 'workflow_action_not_found', 'Selection action not found for this thread.');
+      }
+      if (selectAction.state !== 'proposed') {
+        throw apiError(
+          HttpStatus.CONFLICT,
+          'workflow_action_already_settled',
+          `This selection action has already been ${selectAction.state}. Refresh to see the current step.`,
+        );
+      }
+      if (selectAction.effective_audience !== input.audience) {
+        throw apiError(
+          HttpStatus.FORBIDDEN,
+          'workflow_audience_mismatch',
+          'Selection action does not match the authorized audience scope.',
+        );
+      }
+      if (input.expectedRevision !== undefined && selectAction.revision !== input.expectedRevision) {
+        throw apiError(
+          HttpStatus.CONFLICT,
+          'workflow_revision_conflict',
+          `Workflow revision changed (current ${selectAction.revision}, expected ${input.expectedRevision}).`,
+        );
+      }
+      const p = selectAction.payload_json ?? {};
+      if (p.commercialFacts && typeof p.commercialFacts === 'object') {
+        carriedFacts = p.commercialFacts as Record<string, unknown>;
+      }
+      if (typeof p.requestedUnit === 'string' && p.requestedUnit.trim()) {
+        carriedUnit = p.requestedUnit.trim();
+      }
+      settledSelectActionId = selectAction.id;
+    }
+
     const requestedIds = input.items.map((item) => item.entityId);
     const liveEntities = await this.database.withTenant(ws, (tx) =>
       q<{ id: string; entity_kind: string; entity_key: string; title: string; visibility: string }>(
@@ -679,9 +755,48 @@ export class ConversationWorkflowService {
       }
     }
 
+    const strOrNull = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
+    const carriedBuyerName = strOrNull(carriedFacts?.buyerName);
+    const carriedBuyerDetails: Record<string, string | null> = {};
+    const cContact = strOrNull(carriedFacts?.buyerContactName);
+    const cPhone = strOrNull(carriedFacts?.buyerPhone);
+    const cEmail = strOrNull(carriedFacts?.buyerEmail);
+    const cAddress = strOrNull(carriedFacts?.buyerAddress);
+    const cTaxId = strOrNull(carriedFacts?.buyerTaxId);
+    if (cContact) carriedBuyerDetails.contactName = cContact;
+    if (cPhone) carriedBuyerDetails.phone = cPhone;
+    if (cEmail) carriedBuyerDetails.email = cEmail;
+    if (cAddress) carriedBuyerDetails.address = cAddress;
+    if (cTaxId) carriedBuyerDetails.taxId = cTaxId;
+
+    const cFreightMode = strOrNull(carriedFacts?.freightMode) as
+      | 'included'
+      | 'chargeable'
+      | 'waived'
+      | 'inapplicable'
+      | 'unresolved'
+      | null;
+    const carriedFreight = cFreightMode
+      ? {
+          mode: cFreightMode,
+          amount: strOrNull(carriedFacts?.freightAmount) ?? '0',
+          currency: strOrNull(carriedFacts?.freightCurrency) ?? 'INR',
+          taxable: true,
+          payer: 'buyer' as const,
+        }
+      : undefined;
+    const carriedPaymentTerms = strOrNull(carriedFacts?.paymentTerms);
+    const carriedDiscountPct =
+      typeof carriedFacts?.discountPct === 'number' && Number.isFinite(carriedFacts.discountPct)
+        ? carriedFacts.discountPct
+        : 0;
+
     const review = await this.quotations.createReview(ws, actor.userId, input.audience, {
       threadId,
-      buyerName: input.buyerName ?? null,
+      buyerName: input.buyerName ?? carriedBuyerName ?? null,
+      ...(Object.keys(carriedBuyerDetails).length > 0 ? { buyerDetails: carriedBuyerDetails } : {}),
+      ...(carriedFreight ? { freightCharge: carriedFreight } : {}),
+      ...(carriedPaymentTerms ? { terms: { paymentTerms: carriedPaymentTerms } } : {}),
       audience: input.audience,
       lines: input.items.map((item) => {
         const live = liveById.get(item.entityId)!;
@@ -695,14 +810,38 @@ export class ConversationWorkflowService {
           itemKind: live.entity_kind === 'service_offering' ? 'service_offering' : 'product_variant',
           requestedQuantity: item.quantity ?? null,
           quotedQuantity: item.quantity ?? null,
-          unit: item.unit ?? null,
+          unit: item.unit ?? carriedUnit ?? null,
           location: 'default',
-          discountPct: 0,
+          discountPct: carriedDiscountPct,
           excluded: false,
           excludedAcknowledged: false,
         };
       }),
     });
+
+    if (settledSelectActionId) {
+      await this.database.withTenant(
+        ws,
+        async (tx) => {
+          await tx.execute(sql`
+            UPDATE conversation_workflow_actions
+            SET state = 'committed',
+                review_id = ${review.id},
+                idempotency_key = ${input.idempotencyKey},
+                actor_user_id = ${actor.userId},
+                receipt_json = ${jsonb({
+                  summary: `Started quote review with ${review.lines.length} selected item(s).`,
+                  decision: 'start_quote',
+                  settledBy: actor.userId,
+                  settledAt: new Date().toISOString(),
+                })},
+                settled_at = now(),
+                updated_at = now()
+            WHERE workspace_id = ${ws} AND id = ${settledSelectActionId}`);
+        },
+        { userId: actor.userId },
+      );
+    }
 
     const workflow = await this.computeContractForReview(ws, threadId, review.id, input.audience, actor.capabilities);
 
@@ -715,6 +854,7 @@ export class ConversationWorkflowService {
         );
         const nextMem: ThreadMemoryState = {
           ...(th?.memory_state ?? {}),
+          pendingQuoteStart: false,
           activeReviewId: review.id,
           activeWorkflowId: workflow.workflowId,
           lastPendingActionId: workflow.nextAction?.id ?? null,

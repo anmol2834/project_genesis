@@ -205,10 +205,12 @@ export class RfqService {
        * worker job immediately without blocking the request on S3 download / parsing / OCR.
        */
       asyncExtract?: boolean;
-      /** Whole-message commercial facts accompanying an RFQ upload (buyer name, phone, freight, etc.). */
+      /** Whole-message commercial facts accompanying an RFQ upload (buyer name, contact, phone, email, freight, etc.). */
       messageFacts?: {
         buyerName?: string | null;
+        buyerContactName?: string | null;
         buyerPhone?: string | null;
+        buyerEmail?: string | null;
         buyerAddress?: string | null;
         buyerTaxId?: string | null;
         freightCharge?: {
@@ -929,7 +931,13 @@ export class RfqService {
             )
             WHERE r.workspace_id = ${ws} AND r.rfq_job_id = ${rfqJobId}
               AND r.rfq_line_id = x.rfq_line_id AND r.revision = ${revision}
-              AND r.status = 'pending'`);
+              AND r.status = 'pending'
+              AND NOT EXISTS (
+                SELECT 1 FROM rfq_line_results r2
+                WHERE r2.workspace_id = r.workspace_id
+                  AND r2.rfq_line_id = r.rfq_line_id
+                  AND r2.revision > r.revision
+              )`);
 
           if (updateLiveCounters) {
             await tx.execute(sql`

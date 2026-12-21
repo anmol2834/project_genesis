@@ -55,6 +55,48 @@ import { ResultSessionService } from './result-session.service.js';
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 
+function formatBriefMoney(amt: string | null | undefined, cur: string | null | undefined): string {
+  if (!amt) return '—';
+  const num = Number(amt);
+  const code = (cur || 'INR').toUpperCase();
+  const formatted = Number.isFinite(num)
+    ? new Intl.NumberFormat(code === 'INR' ? 'en-IN' : 'en-US', { maximumFractionDigits: 2 }).format(num)
+    : amt;
+  return code === 'INR' ? `₹${formatted}` : `${code} ${formatted}`;
+}
+
+/**
+ * Distinguishes a genuine buyer replacement ("Acme Corp" -> "North Star Pvt Ltd")
+ * from a minor spelling/suffix adjustment ("Acme Inc" -> "Acme Incorporation").
+ */
+function isGenuineBuyerReplacement(prev: string | null | undefined, next: string | null | undefined): boolean {
+  if (!prev || !next) return false;
+  const normA = prev.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  const normB = next.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!normA || !normB || normA === normB) return false;
+  if (normA.includes(normB) || normB.includes(normA)) return false;
+  const STOP = new Set(['pvt', 'ltd', 'private', 'limited', 'inc', 'incorporation', 'corp', 'corporation', 'llp', 'llc', 'co', 'company', 'services', 'solutions', 'india']);
+  const tokA = new Set(normA.split(' ').filter((t) => t.length >= 2 && !STOP.has(t)));
+  const tokB = new Set(normB.split(' ').filter((t) => t.length >= 2 && !STOP.has(t)));
+  if (tokA.size === 0 || tokB.size === 0) return normA !== normB;
+  let shared = 0;
+  for (const t of tokA) {
+    if (tokB.has(t)) shared += 1;
+  }
+  const overlap = shared / Math.min(tokA.size, tokB.size);
+  if (overlap >= 0.5) return false;
+  // Simple Levenshtein check for 1-2 character typo fixes
+  if (Math.abs(normA.length - normB.length) <= 2 && Math.max(normA.length, normB.length) <= 40) {
+    let diffs = 0;
+    const minLen = Math.min(normA.length, normB.length);
+    for (let i = 0; i < minLen; i += 1) {
+      if (normA[i] !== normB[i]) diffs += 1;
+    }
+    if (diffs + Math.abs(normA.length - normB.length) <= 2) return false;
+  }
+  return true;
+}
+
 export interface PersistedTurnView {
   id: string;
   threadId: string;
@@ -827,7 +869,9 @@ export class ConversationService {
               ? {
                   messageFacts: {
                     buyerName: cf?.buyerName ?? req.buyerName ?? null,
+                    buyerContactName: cf?.buyerContactName ?? req.buyerContactName ?? null,
                     buyerPhone: cf?.buyerPhone ?? req.buyerPhone ?? null,
+                    buyerEmail: cf?.buyerEmail ?? req.buyerEmail ?? null,
                     buyerAddress: cf?.buyerAddress ?? req.buyerAddress ?? null,
                     buyerTaxId: cf?.buyerTaxId ?? req.buyerTaxId ?? null,
                     freightCharge: rfqFreight,
@@ -1088,6 +1132,7 @@ export class ConversationService {
     const actorScope: ConversationActorScope | undefined = scope.actorId
       ? { userId: scope.actorId, canViewAll: scope.capabilities.includes('conversations.view_all') }
       : undefined;
+    let nextPendingQuoteStart = false;
 
     if (isMetaClarify) {
       const currentWf = await this.workflows.getThreadWorkflow(ws, ctx.threadId, scope.effectiveAudience, scope.capabilities);
@@ -1242,14 +1287,20 @@ export class ConversationService {
             : undefined;
 
       const buyerName = commercialFacts?.buyerName ?? requirements.find((r) => r.buyerName)?.buyerName ?? null;
+      const buyerContactName =
+        commercialFacts?.buyerContactName ?? requirements.find((r) => r.buyerContactName)?.buyerContactName ?? null;
       const buyerPhone = commercialFacts?.buyerPhone ?? requirements.find((r) => r.buyerPhone)?.buyerPhone ?? null;
+      const buyerEmail = commercialFacts?.buyerEmail ?? requirements.find((r) => r.buyerEmail)?.buyerEmail ?? null;
       const buyerAddress = commercialFacts?.buyerAddress ?? requirements.find((r) => r.buyerAddress)?.buyerAddress ?? null;
       const buyerTaxId = commercialFacts?.buyerTaxId ?? requirements.find((r) => r.buyerTaxId)?.buyerTaxId ?? null;
       const buyerTaxIdPlaceholder =
         commercialFacts?.buyerTaxIdPlaceholder ?? requirements.find((r) => r.buyerTaxIdPlaceholder)?.buyerTaxIdPlaceholder ?? null;
+      const combinedTotal = requirements.find((r) => r.combinedTotalAllocation)?.combinedTotalAllocation ?? null;
 
       const initialBuyerDetails: Record<string, string | null> = {};
+      if (buyerContactName) initialBuyerDetails.contactName = buyerContactName;
       if (buyerPhone) initialBuyerDetails.phone = buyerPhone;
+      if (buyerEmail) initialBuyerDetails.email = buyerEmail;
       if (buyerAddress) initialBuyerDetails.address = buyerAddress;
       if (buyerTaxId) initialBuyerDetails.taxId = buyerTaxId; // NEVER stores placeholder like XXXXXXXX as verified!
 
@@ -1288,21 +1339,12 @@ export class ConversationService {
         { turnId: ctx.turnId },
       );
 
-      const fmtBriefAmt = (amt: string | null | undefined, cur: string | null | undefined): string => {
-        if (!amt) return '—';
-        const num = Number(amt);
-        const code = (cur || 'INR').toUpperCase();
-        const formatted = Number.isFinite(num)
-          ? new Intl.NumberFormat(code === 'INR' ? 'en-IN' : 'en-US', { maximumFractionDigits: 2 }).format(num)
-          : amt;
-        return code === 'INR' ? `₹${formatted}` : `${code} ${formatted}`;
-      };
       const curCode = review.totals?.currency ?? freightCharge?.currency ?? 'INR';
       const totalAmt = review.totals?.grandTotal ?? review.totals?.subtotal ?? null;
       const taxSuffix = review.totals?.taxConfirmed ? ' incl. tax' : ' before tax';
       const freightNote =
         freightCharge?.mode === 'chargeable' && freightCharge.amount
-          ? `Including ${fmtBriefAmt(freightCharge.amount, freightCharge.currency ?? curCode)} shipping, `
+          ? `Including ${formatBriefMoney(freightCharge.amount, freightCharge.currency ?? curCode)} shipping, `
           : freightCharge?.mode === 'included'
             ? 'With shipping included, '
             : freightCharge?.mode === 'waived'
@@ -1312,53 +1354,103 @@ export class ConversationService {
         ? ` (Note: \`${buyerTaxIdPlaceholder}\` looks like a placeholder and was not saved as a verified Tax ID.)`
         : '';
 
+      const activeReviewLines = review.lines.filter((l) => !l.excluded);
+      const blockingDecisions =
+        (workflowContract.nextAction?.payload?.blockingDecisions as Array<{ code: string; message: string }> | undefined) ?? [];
+      const hasCommercialBlockers = workflowContract.state === 'needs_decision' && blockingDecisions.length > 0;
+      const hasMissingQty = activeReviewLines.some((l) => !l.quotedQuantity || Number(l.quotedQuantity) <= 0);
+      const stockAdvisories =
+        (workflowContract.nextAction?.payload?.stockAdvisories as Array<{ note: string }> | undefined) ?? [];
+      const hasStockAdvisory =
+        stockAdvisories.length > 0 ||
+        activeReviewLines.some(
+          (l) =>
+            l.itemKind === 'product_variant' &&
+            (l.stockStatus === 'stale' ||
+              l.stockStatus === 'insufficient' ||
+              l.stockStatus === 'unverified' ||
+              l.stockStatus === 'on_hand_only'),
+        );
+
       const missingBuyer =
         workflowContract.nextAction?.kind === 'provide_quote_details'
           ? ((workflowContract.nextAction.payload?.missingFields as string[] | undefined) ?? [])
           : [];
-      const nextStepQuestion =
-        workflowContract.nextAction?.kind === 'enter_quantities'
-          ? 'Please enter the quantity for the line(s) below.'
+      const nextStepQuestion = hasCommercialBlockers
+        ? `Before generating a PDF, please resolve: ${blockingDecisions.map((b) => b.message).join(' ')}`
+        : workflowContract.nextAction?.kind === 'enter_quantities'
+          ? combinedTotal
+            ? `You asked for ${combinedTotal.total}${combinedTotal.unit ? ` ${combinedTotal.unit}` : ''} total across ${combinedTotal.skus.join(' and ')}. How many of each would you like to quote?`
+            : 'Please enter the missing quantity for the line(s) below.'
           : missingBuyer.length === 1 && missingBuyer[0] === 'phone'
             ? "What's the client's phone number?"
             : missingBuyer.length === 1 && missingBuyer[0] === 'buyerName'
               ? "What's the client's name?"
               : missingBuyer.length >= 2
                 ? "What's the client's name and phone number?"
-                : workflowContract.nextAction?.kind === 'review_quote'
-                  ? 'Everything is ready — click **Generate draft PDF** below when you want to create the draft.'
+                : workflowContract.state === 'review_ready'
+                  ? review.lines.length === 1
+                    ? 'Everything is ready — click **Generate draft PDF** below when you want to create the draft.'
+                    : 'Review the details below and select **Generate Quotation PDF** when you’re ready.'
                   : 'Please resolve the highlighted item below to continue.';
+
+      const totalIsDisplayable = Boolean(totalAmt) && Number(totalAmt) > 0 && !hasMissingQty && !hasCommercialBlockers;
 
       if (review.lines.length === 1) {
         const l0 = review.lines[0];
-        const qtyPart = l0.quotedQuantity ? `${l0.quotedQuantity} × ` : '';
+        const qtyPart = l0.quotedQuantity ? `${l0.quotedQuantity}${l0.unit ? ` ${l0.unit}` : ''} × ` : '';
         const itemLabel = l0.itemCode ?? l0.itemTitle ?? l0.requirementText;
         const forBuyer = buyerName ? ` for ${buyerName}` : '';
-        const totalSentence = totalAmt
-          ? `${freightNote}the total is ${fmtBriefAmt(totalAmt, curCode)}${taxSuffix}.`
+        const totalSentence = totalIsDisplayable
+          ? `${freightNote}the total is ${formatBriefMoney(totalAmt, curCode)}${taxSuffix}.`
           : '';
         directResponseText = `I’ve added ${qtyPart}${itemLabel}${forBuyer}. ${totalSentence}${placeholderNote} ${nextStepQuestion}`
           .replace(/\s+/g, ' ')
           .trim();
+      } else if (workflowContract.state === 'review_ready' && totalIsDisplayable) {
+        const numericQtys = activeReviewLines.map((l) => Number(l.quotedQuantity ?? 0));
+        const totalUnits = numericQtys.reduce((acc, n) => acc + n, 0);
+        const allSameQty = numericQtys.length > 0 && numericQtys.every((n) => n === numericQtys[0]);
+        const qtyPhrase = allSameQty
+          ? `with ${activeReviewLines[0].quotedQuantity} of each item, ${totalUnits} units in total`
+          : `with ${activeReviewLines.length} items (${totalUnits} units in total)`;
+        const subtotalSentence = freightNote
+          ? `${freightNote[0].toUpperCase()}${freightNote.slice(1)}the subtotal is **${formatBriefMoney(totalAmt, curCode)}**${taxSuffix}.`
+          : `The subtotal is **${formatBriefMoney(totalAmt, curCode)}**${taxSuffix}.`;
+        const availabilitySentence = hasStockAdvisory ? ' Availability still needs confirmation.' : '';
+        directResponseText =
+          `I’ve prepared the quotation${buyerName ? ` for **${buyerName}**` : ''} ${qtyPhrase}. ` +
+          `${subtotalSentence}${availabilitySentence}${placeholderNote} ${nextStepQuestion}`;
       } else {
         const lineSummary = review.lines
           .map(
             (l) =>
-              `- **${l.itemTitle ?? l.itemCode ?? l.requirementText}** (${l.itemCode ?? '—'}) · Qty: ${l.quotedQuantity ?? 'missing'}${l.unit ? ` ${l.unit}` : ''}${l.lineSubtotal ? ` · ${fmtBriefAmt(l.lineSubtotal, l.currency ?? curCode)}` : ''}`,
+              `- **${l.itemTitle ?? l.itemCode ?? l.requirementText}** (${l.itemCode ?? '—'}) · Qty: ${l.quotedQuantity ?? 'missing'}${l.unit ? ` ${l.unit}` : ''}${l.lineSubtotal && Number(l.lineSubtotal) > 0 ? ` · ${formatBriefMoney(l.lineSubtotal, l.currency ?? curCode)}` : ''}`,
           )
           .join('\n');
-        const totalLine = totalAmt
-          ? `\n\n${freightNote ? `${freightNote[0].toUpperCase()}${freightNote.slice(1)}` : ''}Total: **${fmtBriefAmt(totalAmt, curCode)}**${taxSuffix}.`
-          : '';
+        const totalLine =
+          totalIsDisplayable
+            ? `\n\n${freightNote ? `${freightNote[0].toUpperCase()}${freightNote.slice(1)}` : ''}Subtotal: **${formatBriefMoney(totalAmt, curCode)}**${taxSuffix}.`
+            : totalAmt && Number(totalAmt) > 0
+              ? `\n\nPartial subtotal (resolved lines only): **${formatBriefMoney(totalAmt, curCode)}**${taxSuffix}.`
+              : '';
         directResponseText = `I’ve added **${review.lines.length} items**${buyerName ? ` for **${buyerName}**` : ''}:\n\n${lineSummary}${totalLine}${placeholderNote}\n\n${nextStepQuestion}`;
       }
     } else if (isQuoteDiscovery) {
-      // Phase 2: "Create a quotation for 10 air curtains, 2 metre models"
-      // Preserve the quote task, requested quantity, and dimensional filter, and offer matching models when ambiguous!
+      // Phase 2: "Quote 10 air curtains, 2 metre models for Acme Corp, phone +91..."
+      // Distinguish provider/search failure from genuine zero matches, and carry full commercial facts + quantity semantics!
       const req0 = requirements[0];
+      const exec0 = reqResults[0];
+      const hasSearchError = Boolean(
+        exec0?.status === 'failed' ||
+          exec0?.gaps.some((g) => g.kind === 'branch_error' || g.kind === 'incomplete_search'),
+      );
       const matches = rawDisplayed.filter((d) => !d.entityKind || isSelectableCatalogKind(d.entityKind));
-      if (matches.length === 0) {
-        directResponseText = `I kept your quotation request${req0.quantity ? ` (Qty: **${req0.quantity}**)` : ''}, but I did not find verified catalog items matching all requested specifications. Please confirm the exact model code or relax a filter.`;
+      if (hasSearchError && matches.length === 0) {
+        directResponseText =
+          'I could not complete the catalog search right now due to a temporary lookup error. Please retry in a moment or share the exact catalog code(s).';
+      } else if (matches.length === 0) {
+        directResponseText = `I kept your quotation request${req0.quantity ? ` (Qty: **${req0.quantity}${req0.unit ? ` ${req0.unit}` : ''}**)` : ''}, but I did not find verified catalog items matching all requested specifications. Please confirm the exact model code or relax a filter.`;
       } else {
         const wfId = this.workflows.newWorkflowId();
         const selectAction = await this.workflows.proposeAction(ws, {
@@ -1376,6 +1468,8 @@ export class ConversationService {
             allowedChoices: ['start_quote'],
             canSkip: true,
             requestedQuantity: req0.quantity ?? null,
+            requestedUnit: req0.unit ?? null,
+            quantityDistribution: req0.quantityDistribution ?? 'single_model',
             commercialFacts: req0.commercialFacts ?? null,
             items: matches.slice(0, 10).map((d) => ({
               entityId: d.entityId,
@@ -1385,6 +1479,7 @@ export class ConversationService {
               currency: d.currency ?? null,
               basis: d.basis ?? null,
               defaultQuantity: req0.quantity ?? null,
+              unit: req0.unit ?? null,
             })),
           },
         });
@@ -1398,11 +1493,11 @@ export class ConversationService {
         };
         const listLines = matches
           .slice(0, 8)
-          .map((m, i) => `${i + 1}. **${m.title}** (\`${m.code}\`)${m.priceAmount ? ` — ${m.currency ?? 'INR'} ${m.priceAmount}` : ''}`)
+          .map((m, i) => `${i + 1}. **${m.title}** (\`${m.code}\`)${m.priceAmount ? ` — ${formatBriefMoney(m.priceAmount, m.currency)}` : ''}`)
           .join('\n');
         directResponseText =
           `I found **${matches.length}** verified option(s) matching your criteria for this quotation` +
-          `${req0.quantity ? ` (requested quantity: **${req0.quantity}**)` : ''}. Select which model(s) to include below:\n\n${listLines}`;
+          `${req0.quantity ? ` (requested quantity: **${req0.quantity}${req0.unit ? ` ${req0.unit}` : ''}**)` : ''}. Select which model(s) to include below:\n\n${listLines}`;
       }
     } else if (isPureQuoteStart) {
       const req0 = requirements[0];
@@ -1414,17 +1509,16 @@ export class ConversationService {
         if (activeRev) {
           if (cmd.kind === 'update_buyer_details') {
             const sparseBuyerDetails: Record<string, string | null> = {};
-            const buyerChanged =
-              Boolean(cmd.buyerName) &&
-              Boolean(activeRev.buyerName) &&
-              cmd.buyerName!.trim().toLowerCase() !== activeRev.buyerName!.trim().toLowerCase();
-            if (buyerChanged) {
-              // When buyer identity changes cleanly, clear stale unrelated buyer details unless explicitly provided now
-              sparseBuyerDetails.contactName = null;
+            const buyerReplaced = isGenuineBuyerReplacement(activeRev.buyerName, cmd.buyerName);
+            if (buyerReplaced) {
+              // When genuinely replacing the buyer with a different entity, clear stale unrelated contact details unless newly provided
+              sparseBuyerDetails.contactName = cmd.buyerContactName ?? null;
+              sparseBuyerDetails.phone = cmd.buyerPhone ?? null;
               sparseBuyerDetails.email = cmd.buyerEmail ?? null;
               sparseBuyerDetails.address = cmd.buyerAddress ?? null;
               sparseBuyerDetails.taxId = cmd.buyerTaxId ?? null;
             }
+            if (cmd.buyerContactName) sparseBuyerDetails.contactName = cmd.buyerContactName;
             if (cmd.buyerPhone) sparseBuyerDetails.phone = cmd.buyerPhone;
             if (cmd.buyerEmail) sparseBuyerDetails.email = cmd.buyerEmail;
             if (cmd.buyerAddress) sparseBuyerDetails.address = cmd.buyerAddress;
@@ -1448,62 +1542,109 @@ export class ConversationService {
               workflowContract.nextAction?.kind === 'provide_quote_details'
                 ? ((workflowContract.nextAction.payload?.missingFields as string[] | undefined) ?? [])
                 : [];
-            if (stillMissing.includes('buyerName')) {
+            const blockers =
+              (workflowContract.nextAction?.payload?.blockingDecisions as Array<{ code: string; message: string }> | undefined) ?? [];
+
+            if (workflowContract.state === 'needs_decision' && blockers.length > 0) {
+              directResponseText = `Saved client details${updated.buyerName ? ` for **${updated.buyerName}**` : ''}, but the quotation still cannot be generated yet: ${blockers.map((b) => b.message).join(' ')}`;
+            } else if (workflowContract.state === 'needs_quantities') {
+              directResponseText = `Saved client details${updated.buyerName ? ` for **${updated.buyerName}**` : ''}. Please enter the remaining line quantities below.`;
+            } else if (stillMissing.includes('buyerName')) {
               directResponseText = 'Saved the phone number. What’s the client’s name?';
             } else if (stillMissing.includes('phone')) {
               directResponseText = `Updated client name to **${updated.buyerName}**. What’s the client’s phone number?`;
+            } else if (workflowContract.state === 'review_ready') {
+              directResponseText = `Saved client details${updated.buyerName ? ` for **${updated.buyerName}**` : ''}. Your quotation is ready — select **Generate Quotation PDF** below when you're ready.`;
             } else {
-              directResponseText = `Saved client details${updated.buyerName ? ` for **${updated.buyerName}**` : ''}. Your draft is ready — click **Generate draft PDF** below when you're ready.`;
+              directResponseText = `Saved client details${updated.buyerName ? ` for **${updated.buyerName}**` : ''}. Continue with the remaining step below.`;
             }
           } else if (cmd.kind === 'update_quantity') {
             const activeUnexcluded = activeRev.lines.filter((l) => !l.excluded);
-            const targetLine = cmd.targetOrdinal
-              ? activeRev.lines.find((l) => l.ordinal === cmd.targetOrdinal)
-              : cmd.targetCode
-                ? activeRev.lines.find((l) => {
-                    const metaReqCode = typeof l.metadata?.requestedCode === 'string' ? l.metadata.requestedCode : null;
-                    return (
-                      l.itemCode?.toLowerCase() === cmd.targetCode!.toLowerCase() ||
-                      metaReqCode?.toLowerCase() === cmd.targetCode!.toLowerCase()
-                    );
-                  })
-                : cmd.focusedLine
-                  ? (ctx.memory.activeFocusLineId
-                      ? activeUnexcluded.find((l) => l.id === ctx.memory.activeFocusLineId)
-                      : activeUnexcluded.length === 1
-                        ? activeUnexcluded[0]
-                        : null)
-                  : null;
-            if (targetLine && cmd.newQuantity) {
-              const prevQty = targetLine.quotedQuantity ?? targetLine.requestedQuantity ?? '—';
-              const prevTotal = activeRev.totals?.grandTotal ?? '—';
-              const updated = await this.quotations.patchReview(ws, scope.actorId, scope.effectiveAudience, activeRev.id, {
-                expectedRevision: activeRev.revision,
-                audience: scope.effectiveAudience,
-                lineUpdates: [
-                  {
-                    lineId: targetLine.id,
-                    quotedQuantity: cmd.newQuantity,
-                    unit: cmd.unit ?? targetLine.unit,
-                  },
-                ],
-              });
-              workflowContract = await this.workflows.computeContractForReview(
-                ws,
-                ctx.threadId,
-                updated.id,
-                scope.effectiveAudience,
-                scope.capabilities,
-                { turnId: ctx.turnId },
-              );
-              const refreshedLine = updated.lines.find((l) => l.id === targetLine.id);
-              directResponseText =
-                `Updated **${targetLine.itemCode ?? targetLine.itemTitle}** quantity **${prevQty} → ${cmd.newQuantity}**` +
-                `${updated.lines.length > 1 ? ` (other ${updated.lines.length - 1} line(s) preserved)` : ''}.\n` +
-                `- Line subtotal: ${refreshedLine?.currency ?? ''} ${refreshedLine?.lineSubtotal ?? '—'}\n` +
-                `- Quotation total: ${updated.totals?.currency ?? ''} ${prevTotal} → **${updated.totals?.grandTotal ?? '—'}**`;
-            } else if (cmd.focusedLine && activeUnexcluded.length > 1) {
-              directResponseText = `Which line should I update to **${cmd.newQuantity}**? Reply with the item code or line number (1–${activeUnexcluded.length}).`;
+            if (cmd.allPendingQty && cmd.newQuantity) {
+              const missingQtyLines = activeUnexcluded.filter((l) => !l.quotedQuantity || Number(l.quotedQuantity) <= 0);
+              const targets = missingQtyLines.length > 0 ? missingQtyLines : activeUnexcluded;
+              if (targets.length > 0) {
+                const updated = await this.quotations.patchReview(ws, scope.actorId, scope.effectiveAudience, activeRev.id, {
+                  expectedRevision: activeRev.revision,
+                  audience: scope.effectiveAudience,
+                  lineUpdates: targets.map((l) => ({
+                    lineId: l.id,
+                    quotedQuantity: cmd.newQuantity!,
+                    unit: cmd.unit ?? l.unit,
+                  })),
+                });
+                workflowContract = await this.workflows.computeContractForReview(
+                  ws,
+                  ctx.threadId,
+                  updated.id,
+                  scope.effectiveAudience,
+                  scope.capabilities,
+                  { turnId: ctx.turnId },
+                );
+                const updTotal = formatBriefMoney(updated.totals?.grandTotal ?? updated.totals?.subtotal, updated.totals?.currency);
+                const taxLabel = updated.totals?.taxConfirmed ? 'incl. tax' : 'before tax';
+                directResponseText =
+                  parsed.language === 'hinglish' || parsed.language === 'hi'
+                    ? `${targets.length} item(s) ki quantity **${cmd.newQuantity}** set kar di hai. Naya subtotal ${updated.totals?.taxConfirmed ? 'tax ke saath' : 'tax se pehle'} **${updTotal}** hai.`
+                    : `Updated ${targets.length} item(s) to **${cmd.newQuantity}** each. The new subtotal is **${updTotal}** ${taxLabel}.`;
+              }
+            } else {
+              const targetLine = cmd.targetOrdinal
+                ? activeRev.lines.find((l) => l.ordinal === cmd.targetOrdinal)
+                : cmd.targetCode
+                  ? activeRev.lines.find((l) => {
+                      const metaReqCode = typeof l.metadata?.requestedCode === 'string' ? l.metadata.requestedCode : null;
+                      return (
+                        l.itemCode?.toLowerCase() === cmd.targetCode!.toLowerCase() ||
+                        metaReqCode?.toLowerCase() === cmd.targetCode!.toLowerCase()
+                      );
+                    })
+                  : cmd.focusedLine
+                    ? (ctx.memory.activeFocusLineId
+                        ? activeUnexcluded.find((l) => l.id === ctx.memory.activeFocusLineId)
+                        : activeUnexcluded.length === 1
+                          ? activeUnexcluded[0]
+                          : null)
+                    : null;
+              if (targetLine && cmd.newQuantity) {
+                const prevQty = targetLine.quotedQuantity ?? targetLine.requestedQuantity ?? '—';
+                const prevTotal = activeRev.totals?.grandTotal ?? activeRev.totals?.subtotal ?? null;
+                const updated = await this.quotations.patchReview(ws, scope.actorId, scope.effectiveAudience, activeRev.id, {
+                  expectedRevision: activeRev.revision,
+                  audience: scope.effectiveAudience,
+                  lineUpdates: [
+                    {
+                      lineId: targetLine.id,
+                      quotedQuantity: cmd.newQuantity,
+                      unit: cmd.unit ?? targetLine.unit,
+                    },
+                  ],
+                });
+                workflowContract = await this.workflows.computeContractForReview(
+                  ws,
+                  ctx.threadId,
+                  updated.id,
+                  scope.effectiveAudience,
+                  scope.capabilities,
+                  { turnId: ctx.turnId },
+                );
+                const refreshedLine = updated.lines.find((l) => l.id === targetLine.id);
+                const cur = updated.totals?.currency ?? refreshedLine?.currency ?? 'INR';
+                const nextTotalAmt = updated.totals?.grandTotal ?? updated.totals?.subtotal ?? null;
+                const codeLabel = targetLine.itemCode ?? targetLine.itemTitle ?? `Line #${targetLine.ordinal}`;
+                if (parsed.language === 'hinglish' || parsed.language === 'hi') {
+                  const taxPhrase = updated.totals?.taxConfirmed ? 'tax ke saath' : 'tax se pehle';
+                  directResponseText = `${codeLabel} ki quantity ${prevQty} se ${cmd.newQuantity} kar di hai. Naya subtotal ${taxPhrase} ${formatBriefMoney(nextTotalAmt, cur)} hai.`;
+                } else {
+                  directResponseText =
+                    `Updated **${codeLabel}** quantity **${prevQty} → ${cmd.newQuantity}**` +
+                    `${updated.lines.length > 1 ? ` (other ${updated.lines.length - 1} line(s) preserved)` : ''}.\n` +
+                    `- Line subtotal: ${formatBriefMoney(refreshedLine?.lineSubtotal, cur)}\n` +
+                    `- Quotation total: ${formatBriefMoney(prevTotal, cur)} → **${formatBriefMoney(nextTotalAmt, cur)}**${updated.totals?.taxConfirmed ? ' incl. tax' : ' before tax'}`;
+                }
+              } else if (cmd.focusedLine && activeUnexcluded.length > 1) {
+                directResponseText = `Which line should I update to **${cmd.newQuantity}**? Reply with the item code or line number (1–${activeUnexcluded.length}).`;
+              }
             }
           } else if (cmd.kind === 'apply_discount' && typeof cmd.discountPct === 'number') {
             const prevTotal = activeRev.totals?.grandTotal ?? '—';
@@ -1725,8 +1866,9 @@ export class ConversationService {
           directResponseText =
             'Yes — I can prepare a quotation. Select which of your recent options below you want to include (with quantities), or upload an RFQ file.';
         } else {
+          nextPendingQuoteStart = true;
           directResponseText =
-            'Yes — I can prepare a quotation. Tell me which product or service codes and quantities you want to quote, or attach an RFQ spreadsheet/PDF.';
+            'Yes. What would you like to quote? Send the products or services with quantities, or attach an RFQ.';
         }
       }
     }
@@ -2067,6 +2209,7 @@ export class ConversationService {
       activeResultSessionId: activeSessionMeta?.sessionId ?? ctx.memory.activeResultSessionId ?? null,
       activeWorkflowId: workflowContract?.workflowId ?? ctx.memory.activeWorkflowId ?? null,
       activeReviewId: nextActiveReviewId,
+      pendingQuoteStart: nextPendingQuoteStart,
       lastPendingActionId: workflowContract?.nextAction?.id ?? ctx.memory.lastPendingActionId ?? null,
       lastPendingActionKind: workflowContract?.nextAction?.kind ?? ctx.memory.lastPendingActionKind ?? null,
       lastTask: (turnResult.task ?? parsed.task) as TurnTask,

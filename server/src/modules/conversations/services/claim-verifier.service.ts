@@ -254,6 +254,12 @@ export class ClaimVerifierService {
           if (nonDocRefs.length === 1) {
             return await this.verifyPriceLookup(scope, req, onProgress);
           }
+          if (req.intent === 'quote_workflow' && req.queryMode === 'discovery') {
+            if (req.hardPredicates.length > 0) {
+              return await this.verifyMeasureAndDiscovery(scope, req, onProgress, options);
+            }
+            return await this.verifyDiscovery(scope, req, onProgress, options);
+          }
           return {
             requirement: req,
             status: 'verified',

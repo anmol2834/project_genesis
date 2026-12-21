@@ -6128,6 +6128,9 @@ export interface operations {
                      */
                     audience?: "buyer" | "internal";
                     buyerName?: string | null;
+                    /** Format: uuid */
+                    actionId?: string;
+                    expectedRevision?: number;
                     items: {
                         /** Format: uuid */
                         entityId: string;

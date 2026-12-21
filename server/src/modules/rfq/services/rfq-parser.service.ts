@@ -22,6 +22,7 @@ import { inventorySpreadsheet } from '../../knowledge/parsing/spreadsheet.js';
 import type { InventoryRegion } from '../../knowledge/parsing/types.js';
 import { normalizeIdentifierCode } from '../../knowledge/services/knowledge-retrieval.service.js';
 import { extractQuantity, extractSkuRefs } from '../../conversations/services/request-parser.service.js';
+import { isAddressLikeLine } from '../../conversations/domain/commercial-source-parser.js';
 import { extractRfqDocumentIntelligence, type RfqDocumentIntelligence } from '../rfq-document-intelligence.js';
 
 export interface ParsedRfqLine {
@@ -198,8 +199,9 @@ export class RfqParserService {
             .map((l) => l.trim())
             .filter((l) => l.length >= 3);
           rawLines.forEach((rawLine, idx) => {
-            // Skip pure boilerplate headings
+            // Skip pure boilerplate headings and repeated street/postal address headers
             if (p.kind === 'heading' && rawLines.length === 1) return;
+            if (isAddressLikeLine(rawLine)) return;
             const subParts = this.splitMultiDemandLine(rawLine);
             subParts.forEach((part, subIdx) => {
               const skus = extractSkuRefs(part);
@@ -318,7 +320,7 @@ export class RfqParserService {
   private extractTableLines(
     region: InventoryRegion,
     pushLine: (entry: Omit<ParsedRfqLine, 'lineOrdinal' | 'isDuplicate' | 'groupKey'>) => void,
-  ): { hiddenRowsSkipped: number; subtotalRowsSkipped: number } {
+  ): { hiddenRowsSkipped: number; subtotalRowsSkipped: number; addressRowsSkipped: number } {
     const cols = region.columns;
     const findCol = (re: RegExp) => cols.find((c) => re.test(c.headerPath.join(' ')) || re.test(c.display))?.ordinal ?? null;
 
@@ -332,6 +334,7 @@ export class RfqParserService {
     let currentSharedHeading: string | null = null;
     let hiddenRowsSkipped = 0;
     let subtotalRowsSkipped = 0;
+    let addressRowsSkipped = 0;
     const SUBTOTAL_ROW_RE = /^(?:sub[\s-]?total|grand\s+total|total\s+(?:amount|qty|quantity|value|price|net)?|net\s+total|tax\s+total|gst\s+total)\b/i;
 
     for (const row of region.rows) {
@@ -372,6 +375,11 @@ export class RfqParserService {
       const rawNotes = cellAt(notesCol);
 
       const rawText = nonEmpty.map((c) => c.display.trim()).join(' | ');
+      // Skip repeated street/postal address headers inside RFQ tables when no SKU code or quantity is present
+      if (!rawCode && !rawQty && isAddressLikeLine(rawText)) {
+        addressRowsSkipped += 1;
+        continue;
+      }
       const fallbackDesc = rawDesc || rawCode || rawText;
       if (!fallbackDesc) continue;
 
@@ -410,7 +418,7 @@ export class RfqParserService {
         });
       });
     }
-    return { hiddenRowsSkipped, subtotalRowsSkipped };
+    return { hiddenRowsSkipped, subtotalRowsSkipped, addressRowsSkipped };
   }
 
   /** Splits explicit multi-demand lines like "SKU-101 (10 pcs) + SKU-102 (20 pcs)" while leaving single descriptions intact. */

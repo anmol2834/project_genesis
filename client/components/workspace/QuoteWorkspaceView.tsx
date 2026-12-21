@@ -155,6 +155,10 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
   // Manual form state (minimal core: client name + phone; optional details collapsible)
   const [buyerNameInput, setBuyerNameInput] = React.useState("");
   const [buyerPhoneInput, setBuyerPhoneInput] = React.useState("");
+  const [buyerContactInput, setBuyerContactInput] = React.useState("");
+  const [buyerEmailInput, setBuyerEmailInput] = React.useState("");
+  const [buyerAddressInput, setBuyerAddressInput] = React.useState("");
+  const [buyerTaxIdInput, setBuyerTaxIdInput] = React.useState("");
   const [optionalDetailsOpen, setOptionalDetailsOpen] = React.useState(false);
   const [paymentTermsInput, setPaymentTermsInput] = React.useState("");
   const [freightModeInput, setFreightModeInput] = React.useState<
@@ -197,6 +201,10 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
     const fc = (tr.freightCharge ?? null) as { mode?: string; amount?: string | null } | null;
     setBuyerNameInput(rev.buyerName ?? "");
     setBuyerPhoneInput(String(bd.phone ?? ""));
+    setBuyerContactInput(String(bd.contactName ?? ""));
+    setBuyerEmailInput(String(bd.email ?? ""));
+    setBuyerAddressInput(String(bd.address ?? ""));
+    setBuyerTaxIdInput(String(bd.taxId ?? ""));
     setPaymentTermsInput(rev.terms?.paymentTerms ?? "");
     const fMode =
       fc?.mode === "included" ||
@@ -312,11 +320,26 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
     return (
       buyerNameInput.trim() !== (review.buyerName ?? "").trim() ||
       buyerPhoneInput.trim() !== String(bd.phone ?? "").trim() ||
+      buyerContactInput.trim() !== String(bd.contactName ?? "").trim() ||
+      buyerEmailInput.trim() !== String(bd.email ?? "").trim() ||
+      buyerAddressInput.trim() !== String(bd.address ?? "").trim() ||
+      buyerTaxIdInput.trim() !== String(bd.taxId ?? "").trim() ||
       paymentTermsInput.trim() !== String(review.terms?.paymentTerms ?? "").trim() ||
       freightModeInput !== curMode ||
       (freightModeInput === "chargeable" && freightAmountInput.trim() !== curAmt)
     );
-  }, [buyerNameInput, buyerPhoneInput, freightAmountInput, freightModeInput, paymentTermsInput, review]);
+  }, [
+    buyerAddressInput,
+    buyerContactInput,
+    buyerEmailInput,
+    buyerNameInput,
+    buyerPhoneInput,
+    buyerTaxIdInput,
+    freightAmountInput,
+    freightModeInput,
+    paymentTermsInput,
+    review,
+  ]);
 
   /** Saves ONLY changed fields sparsely in a single atomic revision bump. */
   const saveChangedHeaderFields = React.useCallback(async (): Promise<number | null> => {
@@ -329,11 +352,24 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
 
     const nameChanged = buyerNameInput.trim() !== (review.buyerName ?? "").trim();
     const phoneChanged = buyerPhoneInput.trim() !== String(bd.phone ?? "").trim();
+    const contactChanged = buyerContactInput.trim() !== String(bd.contactName ?? "").trim();
+    const emailChanged = buyerEmailInput.trim() !== String(bd.email ?? "").trim();
+    const addressChanged = buyerAddressInput.trim() !== String(bd.address ?? "").trim();
+    const taxIdChanged = buyerTaxIdInput.trim() !== String(bd.taxId ?? "").trim();
     const termsChanged = paymentTermsInput.trim() !== String(review.terms?.paymentTerms ?? "").trim();
     const freightChanged =
       freightModeInput !== curMode || (freightModeInput === "chargeable" && freightAmountInput.trim() !== curAmt);
 
-    if (!nameChanged && !phoneChanged && !termsChanged && !freightChanged) {
+    if (
+      !nameChanged &&
+      !phoneChanged &&
+      !contactChanged &&
+      !emailChanged &&
+      !addressChanged &&
+      !taxIdChanged &&
+      !termsChanged &&
+      !freightChanged
+    ) {
       return review.revision;
     }
 
@@ -342,12 +378,19 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
     setConflictMsg(null);
     try {
       let latestRev = review;
-      if (nameChanged || phoneChanged || termsChanged) {
+      const sparseBuyerDetails: Record<string, string | null> = {};
+      if (phoneChanged) sparseBuyerDetails.phone = buyerPhoneInput.trim() || null;
+      if (contactChanged) sparseBuyerDetails.contactName = buyerContactInput.trim() || null;
+      if (emailChanged) sparseBuyerDetails.email = buyerEmailInput.trim() || null;
+      if (addressChanged) sparseBuyerDetails.address = buyerAddressInput.trim() || null;
+      if (taxIdChanged) sparseBuyerDetails.taxId = buyerTaxIdInput.trim() || null;
+
+      if (nameChanged || Object.keys(sparseBuyerDetails).length > 0 || termsChanged) {
         latestRev = await patchQuoteReview(workspace.id, latestRev.id, {
           expectedRevision: latestRev.revision,
           audience,
           ...(nameChanged ? { buyerName: buyerNameInput.trim() || null } : {}),
-          ...(phoneChanged ? { buyerDetails: { phone: buyerPhoneInput.trim() || null } } : {}),
+          ...(Object.keys(sparseBuyerDetails).length > 0 ? { buyerDetails: sparseBuyerDetails } : {}),
           ...(termsChanged ? { terms: { paymentTerms: paymentTermsInput.trim() || undefined } } : {}),
         });
       }
@@ -384,8 +427,12 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
     }
   }, [
     audience,
+    buyerAddressInput,
+    buyerContactInput,
+    buyerEmailInput,
     buyerNameInput,
     buyerPhoneInput,
+    buyerTaxIdInput,
     freightAmountInput,
     freightModeInput,
     paymentTermsInput,
@@ -746,12 +793,51 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
                       className={styles.btn}
                       onClick={() => setOptionalDetailsOpen((v) => !v)}
                     >
-                      {optionalDetailsOpen ? "Hide optional terms & freight" : "Optional: Payment Terms & Freight"}
+                      {optionalDetailsOpen
+                        ? "Hide optional contact, address & terms"
+                        : "Optional: Contact, Email, Address, Tax ID & Terms"}
                     </button>
                   </div>
 
                   {optionalDetailsOpen && (
                     <div className={styles.grid2} style={{ marginTop: 12 }}>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>Contact Person</span>
+                        <input
+                          className={styles.input}
+                          value={buyerContactInput}
+                          onChange={(e) => setBuyerContactInput(e.target.value)}
+                          placeholder="e.g. Aman Shah"
+                        />
+                      </label>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>Client Email</span>
+                        <input
+                          type="email"
+                          className={styles.input}
+                          value={buyerEmailInput}
+                          onChange={(e) => setBuyerEmailInput(e.target.value)}
+                          placeholder="e.g. aman@example.org"
+                        />
+                      </label>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>Billing / Delivery Address</span>
+                        <input
+                          className={styles.input}
+                          value={buyerAddressInput}
+                          onChange={(e) => setBuyerAddressInput(e.target.value)}
+                          placeholder="Street, tower, city, postal code"
+                        />
+                      </label>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>Tax ID / GSTIN</span>
+                        <input
+                          className={styles.input}
+                          value={buyerTaxIdInput}
+                          onChange={(e) => setBuyerTaxIdInput(e.target.value)}
+                          placeholder="Optional"
+                        />
+                      </label>
                       <label className={styles.field}>
                         <span className={styles.fieldLabel}>Payment Terms</span>
                         <input

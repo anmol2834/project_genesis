@@ -1069,7 +1069,9 @@ export class QuotationsService {
     }
     let rfqCarriedFacts: {
       buyerName?: string | null;
+      buyerContactName?: string | null;
       buyerPhone?: string | null;
+      buyerEmail?: string | null;
       buyerAddress?: string | null;
       buyerTaxId?: string | null;
       freightCharge?: FreightChargeInput | null;
@@ -1120,12 +1122,16 @@ export class QuotationsService {
         typeof di?.clientName === 'string' && di.clientName.trim() ? di.clientName.trim() : null;
       const diPhone =
         Array.isArray(di?.phones) && typeof di.phones[0] === 'string' ? di.phones[0] : null;
+      const diEmail =
+        Array.isArray(di?.emails) && typeof di.emails[0] === 'string' ? di.emails[0] : null;
       const diGstin =
         Array.isArray(di?.gstins) && typeof di.gstins[0] === 'string' ? di.gstins[0] : null;
       if (mf || di) {
         rfqCarriedFacts = {
           buyerName: (typeof mf?.buyerName === 'string' ? mf.buyerName : null) ?? diClient,
+          buyerContactName: typeof mf?.buyerContactName === 'string' ? mf.buyerContactName : null,
           buyerPhone: (typeof mf?.buyerPhone === 'string' ? mf.buyerPhone : null) ?? diPhone,
+          buyerEmail: (typeof mf?.buyerEmail === 'string' ? mf.buyerEmail : null) ?? diEmail,
           buyerAddress: typeof mf?.buyerAddress === 'string' ? mf.buyerAddress : null,
           buyerTaxId: (typeof mf?.buyerTaxId === 'string' ? mf.buyerTaxId : null) ?? diGstin,
           freightCharge: (mf?.freightCharge as FreightChargeInput | null | undefined) ?? null,
@@ -1344,7 +1350,9 @@ export class QuotationsService {
     const activeLogoHash = activeLogo.status === 'present' ? activeLogo.metadata.sha256 : null;
     const resolvedBuyerName = input.buyerName ?? rfqCarriedFacts?.buyerName ?? null;
     const resolvedBuyerDetails = {
+      ...(rfqCarriedFacts?.buyerContactName ? { contactName: rfqCarriedFacts.buyerContactName } : {}),
       ...(rfqCarriedFacts?.buyerPhone ? { phone: rfqCarriedFacts.buyerPhone } : {}),
+      ...(rfqCarriedFacts?.buyerEmail ? { email: rfqCarriedFacts.buyerEmail } : {}),
       ...(rfqCarriedFacts?.buyerAddress ? { address: rfqCarriedFacts.buyerAddress } : {}),
       ...(rfqCarriedFacts?.buyerTaxId ? { taxId: rfqCarriedFacts.buyerTaxId } : {}),
       ...(input.buyerDetails ?? {}),

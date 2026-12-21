@@ -341,10 +341,13 @@ export interface HardPredicate {
 
 export interface WholeMessageCommercialFacts {
   buyerName?: string | null;
+  buyerContactName?: string | null;
   buyerPhone?: string | null;
+  buyerEmail?: string | null;
   buyerAddress?: string | null;
   buyerTaxId?: string | null;
   buyerTaxIdPlaceholder?: string | null;
+  buyerAmbiguousNote?: string | null;
   freightMode?: 'included' | 'chargeable' | 'waived' | 'inapplicable' | 'unresolved' | null;
   freightAmount?: string | null;
   freightCurrency?: string | null;
@@ -376,6 +379,7 @@ export interface QuoteEditCommandIntent {
     | 'update_freight'
     | 'update_buyer_details';
   focusedLine?: boolean;
+  allPendingQty?: boolean;
   targetOrdinal?: number | null;
   targetCode?: string | null;
   replacementCode?: string | null;
@@ -387,6 +391,7 @@ export interface QuoteEditCommandIntent {
   freightAmount?: string | null;
   freightCurrency?: string | null;
   buyerName?: string | null;
+  buyerContactName?: string | null;
   buyerPhone?: string | null;
   buyerEmail?: string | null;
   buyerAddress?: string | null;
@@ -417,11 +422,15 @@ export interface Requirement {
   unit?: string | null;
   shippingCharges?: string | null;
   buyerName?: string | null;
+  buyerContactName?: string | null;
   buyerPhone?: string | null;
+  buyerEmail?: string | null;
   buyerAddress?: string | null;
   buyerTaxId?: string | null;
   buyerTaxIdPlaceholder?: string | null;
   commercialFacts?: WholeMessageCommercialFacts | null;
+  combinedTotalAllocation?: { total: string; unit: string | null; skus: string[] } | null;
+  quantityDistribution?: 'single_model' | 'each_selected' | null;
   quoteDocumentRef?: QuoteDocumentActionRef | null;
   quoteEditCommand?: QuoteEditCommandIntent | null;
   extremeDirection?: 'min' | 'max' | null;
@@ -616,6 +625,7 @@ export interface ThreadMemoryState {
   activeWorkflowId?: string | null;
   activeReviewId?: string | null;
   activeFocusLineId?: string | null;
+  pendingQuoteStart?: boolean;
   lastPendingActionId?: string | null;
   lastPendingActionKind?: WorkflowActionKind | null;
   lastTask?: TurnTask | null;
