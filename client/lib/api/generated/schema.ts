@@ -3820,7 +3820,14 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": {
+                    includeUnmatched?: boolean;
+                    lineIds?: string[];
+                };
+            };
+        };
         responses: {
             200: {
                 headers: {
@@ -4087,6 +4094,8 @@ export interface operations {
                 "application/json": {
                     /** Format: uuid */
                     threadId?: string | null;
+                    /** Format: uuid */
+                    caseId?: string | null;
                     /** Format: uuid */
                     rfqJobId?: string | null;
                     /** Format: uuid */
@@ -4458,6 +4467,10 @@ export interface operations {
                      * @enum {string}
                      */
                     audience?: "buyer" | "internal";
+                    /** Format: uuid */
+                    ownerTurnId?: string | null;
+                    /** Format: uuid */
+                    caseId?: string | null;
                 };
             };
         };
@@ -5804,6 +5817,7 @@ export interface operations {
                      * @enum {string}
                      */
                     requestedAudience?: "buyer" | "internal";
+                    async?: boolean;
                 };
             };
         };

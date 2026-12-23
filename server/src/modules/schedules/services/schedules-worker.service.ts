@@ -52,6 +52,10 @@ export class SchedulesWorkerService implements OnApplicationShutdown {
   private readonly owner = `sw-${process.pid}-${randomUUID().slice(0, 8)}`;
   private timer: NodeJS.Timeout | null = null;
   private horizonTimer: NodeJS.Timeout | null = null;
+  private runningLoop = false;
+  private baseIntervalMs = 2_000;
+  private currentPollMs = 2_000;
+  private readonly maxIdlePollMs = 10_000;
   private stopping = false;
   private busy = false;
   private lastTickAtMs: number | null = null;
@@ -62,11 +66,13 @@ export class SchedulesWorkerService implements OnApplicationShutdown {
   ) {}
 
   start(intervalMs = 2_000): void {
-    if (this.timer) return;
+    if (this.runningLoop && !this.stopping) return;
     this.stopping = false;
+    this.runningLoop = true;
+    this.baseIntervalMs = Math.max(500, intervalMs);
+    this.currentPollMs = this.baseIntervalMs;
     this.lastTickAtMs = Date.now();
-    this.timer = setInterval(() => void this.tick(), intervalMs);
-    this.timer.unref?.();
+    this.scheduleNextPoll(this.baseIntervalMs);
     this.horizonTimer = setInterval(
       () => void this.replenishRecurringHorizons().catch((err: unknown) => {
         this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Recurring horizon replenishment failed');
@@ -74,12 +80,42 @@ export class SchedulesWorkerService implements OnApplicationShutdown {
       HORIZON_REPLENISH_INTERVAL_MS,
     );
     this.horizonTimer.unref?.();
-    this.logger.log(`Schedule reminder worker started (${this.owner}, poll ${intervalMs}ms)`);
+    this.logger.log(`Schedule reminder worker started (${this.owner}, adaptive poll ${this.baseIntervalMs}..${this.maxIdlePollMs}ms)`);
+  }
+
+  private scheduleNextPoll(delayMs: number): void {
+    if (this.stopping || !this.runningLoop) return;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      void this.tick()
+        .then((res) => {
+          if (res.claimed > 0) {
+            this.currentPollMs = this.baseIntervalMs;
+          } else {
+            this.currentPollMs = Math.min(this.maxIdlePollMs, Math.round(this.currentPollMs * 1.6));
+          }
+        })
+        .catch(() => {
+          this.currentPollMs = Math.min(this.maxIdlePollMs, Math.round(this.currentPollMs * 2));
+        })
+        .finally(() => {
+          this.scheduleNextPoll(this.currentPollMs);
+        });
+    }, delayMs);
+    this.timer.unref?.();
+  }
+
+  wake(): void {
+    if (!this.runningLoop || this.stopping) return;
+    this.currentPollMs = this.baseIntervalMs;
+    setImmediate(() => void this.tick());
   }
 
   stop(): void {
     this.stopping = true;
-    if (this.timer) clearInterval(this.timer);
+    this.runningLoop = false;
+    if (this.timer) clearTimeout(this.timer);
     if (this.horizonTimer) clearInterval(this.horizonTimer);
     this.timer = null;
     this.horizonTimer = null;
@@ -393,7 +429,7 @@ export class SchedulesWorkerService implements OnApplicationShutdown {
   async getOperationalMetrics() {
     const base = {
       workerOwner: this.owner,
-      running: Boolean(this.timer),
+      running: this.runningLoop,
       lastTickAt: this.lastTickAtMs ? new Date(this.lastTickAtMs).toISOString() : null,
     };
     if (!this.database.isConfigured) return { ...base, queue: null };

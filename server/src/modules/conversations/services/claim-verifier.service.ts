@@ -156,6 +156,8 @@ export class ClaimVerifierService {
         case 'platform_help':
         case 'attachment_summary':
         case 'workflow_clarify':
+        case 'workflow_defer':
+        case 'workflow_objection':
           return {
             requirement: req,
             status: 'verified',
@@ -255,7 +257,8 @@ export class ClaimVerifierService {
             return await this.verifyPriceLookup(scope, req, onProgress);
           }
           if (req.intent === 'quote_workflow' && req.queryMode === 'discovery') {
-            if (req.hardPredicates.length > 0) {
+            const hasMeasurePredicate = req.hardPredicates.some((p) => p.kind === 'measure');
+            if (hasMeasurePredicate) {
               return await this.verifyMeasureAndDiscovery(scope, req, onProgress, options);
             }
             return await this.verifyDiscovery(scope, req, onProgress, options);
@@ -1404,8 +1407,11 @@ export class ClaimVerifierService {
     onProgress: ProgressCallback,
     options?: { disableSemantic?: boolean; disableCapability?: boolean },
   ): Promise<RequirementExecutionResult> {
-    await onProgress('Verifying technical specifications against requirements', { requirementId: req.id });
     const measurePreds = req.hardPredicates.filter((p) => p.kind === 'measure');
+    if (measurePreds.length === 0) {
+      return await this.verifyDiscovery(scope, req, onProgress, options);
+    }
+    await onProgress('Verifying technical specifications against requirements', { requirementId: req.id });
     const started = Date.now();
     const branchOutcomes: BranchOutcome[] = [];
     const supportedClaims: Claim[] = [];
@@ -1512,17 +1518,47 @@ export class ClaimVerifierService {
       );
     }
 
-    // Apply explicit price ceiling if present
+    // For named quote requests, narrow surviving measure-verified candidates to exact/unique title matches
+    // when discovery found a verified title match among them (preventing unrelated models sharing a threshold).
+    const normTitleKey = (s: string) =>
+      s
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (req.intent === 'quote_workflow' && survivingIds.length > 1) {
+      const targetNorm = normTitleKey(searchQuery);
+      const exactTitleSurvivors = survivingIds.filter((id) => {
+        const cand = discovery.candidates.find((c) => c.entityId === id);
+        return cand?.title ? normTitleKey(cand.title) === targetNorm : false;
+      });
+      if (exactTitleSurvivors.length === 1) {
+        survivingIds = exactTitleSurvivors;
+      } else if (discovery.candidates.length > 0) {
+        const discIds = new Set(discovery.candidates.map((c) => c.entityId).filter(Boolean));
+        const inDisc = survivingIds.filter((id) => discIds.has(id));
+        if (inDisc.length > 0) survivingIds = inDisc;
+      }
+    }
+
+    // Apply explicit price ceiling & price range if present
     const priceCeiling = req.hardPredicates.find((p) => p.kind === 'price_ceiling');
+    const priceRange = req.hardPredicates.find((p) => p.kind === 'price_range');
     for (const entityId of survivingIds) {
       const snap = await this.retrieval.getEntitySnapshot(scope.workspaceId, entityId, scope.effectiveAudience);
       if (!snap) continue;
-      const priceObs = snap.observations.find((o) => o.kind === 'price' && (o.valueState === 'value' || o.valueState === 'zero'));
-      if (priceCeiling && priceObs?.amount) {
+      const priceObs = snap.observations.find((o) => o.kind === 'price' && (o.valueState === 'value' || o.valueState === 'zero' || o.valueState === 'known'));
+      if (priceCeiling) {
+        if (!priceObs?.amount) continue;
         const amt = new Decimal(priceObs.amount);
         const ceil = new Decimal(priceCeiling.value);
         const passes = priceCeiling.operator === '<' ? amt.lessThan(ceil) : amt.lessThanOrEqualTo(ceil);
         if (!passes) continue;
+      }
+      if (priceRange && priceRange.maxValue) {
+        if (!priceObs?.amount) continue;
+        const amt = new Decimal(priceObs.amount);
+        if (amt.lessThan(priceRange.value) || amt.greaterThan(priceRange.maxValue)) continue;
       }
 
       for (const mp of measurePreds) {
@@ -1638,11 +1674,17 @@ export class ClaimVerifierService {
         : req.hardPredicates.length === 1 || req.exclusions.length === 1
           ? 'medium'
           : 'low';
-    const countMatch = req.rawText.match(/\b(?:top|show|list|give|want|need|find)\s+(\d{1,2})\s+(?:types?|models?|options?|items?|products?|services?)\b/i);
-    const parsedRequestedCount = countMatch ? Math.min(50, Math.max(6, Number(countMatch[1]))) : null;
-    const requestedDepth = Math.max(6, parsedRequestedCount ?? 6);
-    const pass1Budget = Math.min(180, Math.max(50, requestedDepth * 5 + req.hardPredicates.length * 25));
-    const pass2Budget = Math.min(250, Math.max(120, pass1Budget * 2));
+    const countMatch = req.rawText.match(
+      /\b(?:top|show(?:\s+me)?|list|give(?:\s+me)?|want|need|find|see)\s+(\d{1,3})\s+(?:distinct\s+|verified\s+|matching\s+)?(?:types?\s+of\s+|models?\s+of\s+|options?\s+for\s+)?(?:types?|models?|options?|items?|products?|services?|results?|[a-z]+)/i,
+    );
+    const parsedRequestedCount =
+      req.requestedCount ?? (countMatch ? Math.min(100, Math.max(1, Number(countMatch[1]))) : null);
+    // Keep visible page size independent of internal search depth:
+    // - Explicit count (1, 2, 3, ..., 100) honored directly without clamping to 6!
+    // - Open-ended discovery defaults to 10 rows per page.
+    const PAGE_SIZE = parsedRequestedCount ?? 10;
+    const pass1Budget = Math.min(200, Math.max(60, PAGE_SIZE * 3 + req.hardPredicates.length * 25));
+    const pass2Budget = Math.min(300, Math.max(120, pass1Budget * 2));
 
     const runDiscoveryAndFilter = async (kBudget: number, categoryHint: string | null) => {
       const entityKinds =
@@ -1666,10 +1708,29 @@ export class ClaimVerifierService {
         asOf: scope.currentTime,
       });
 
-      const filtered = discovery.candidates.filter((c) => {
+      const nonExcluded = discovery.candidates.filter((c) => {
         if (this.isExcluded(c.entityId ?? '', c.code ?? '', c.title ?? '', req.exclusions)) return false;
         // Exclude offerings that explicitly exclude the matched capability!
         if (c.capabilities.some((cap) => cap.polarity === 'excludes')) return false;
+        // Classify unpriced non-commercial spreadsheet metadata/summary rows (e.g. "Discount", "Subtotal", "Notes")
+        // using source semantics: zero price observations, zero structured specs/facts, and non-offering commercial role.
+        const hasAnyPriceObs = c.observations.some((o) => o.kind === 'price' && o.amount !== null);
+        if (!hasAnyPriceObs && c.facts.length === 0 && c.capabilities.length === 0) {
+          const titleClean = (c.title ?? '').trim().toLowerCase();
+          const codeClean = (c.code ?? '').trim().toLowerCase();
+          if (
+            (!codeClean || titleClean === codeClean) &&
+            /^(?:discount|discounts|subtotal|sub-total|grand\s+total|total|tax|gst|vat|shipping|freight|delivery|terms|conditions|note|notes|remarks|header|summary)$/i.test(
+              titleClean,
+            )
+          ) {
+            return false;
+          }
+        }
+        return true;
+      });
+
+      let filtered = nonExcluded.filter((c) => {
         // Never recommend a spare part / component as a complete product unless explicitly requested (A04)!
         if (!wantsSpareOrAccessory) {
           const capRoles = c.capabilities.map((cap) => cap.role);
@@ -1681,6 +1742,20 @@ export class ClaimVerifierService {
         }
         return true;
       });
+      // If the user explicitly asked to quote a named consumable/refill (e.g. "liquid soap" -> "Liquid Soap 5L Refill")
+      // and the spare-part heuristic filtered out EVERY candidate, preserve candidates whose title matches all query tokens.
+      if (filtered.length === 0 && nonExcluded.length > 0 && req.intent === 'quote_workflow') {
+        const qToks = searchQuery
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, ' ')
+          .split(' ')
+          .filter((t) => t.length >= 2);
+        const directMatches = nonExcluded.filter((c) => {
+          const tLow = (c.title ?? '').toLowerCase();
+          return qToks.length > 0 && qToks.every((tok) => tLow.includes(tok));
+        });
+        if (directMatches.length > 0) filtered = directMatches;
+      }
 
       const priceCeiling = req.hardPredicates.find((p) => p.kind === 'price_ceiling');
       const evaluatedAll: Array<{
@@ -1757,7 +1832,37 @@ export class ClaimVerifierService {
     const conditionalClaims: Claim[] = [];
     const gaps: TurnGap[] = [];
     const displayedItems: Omit<DisplayedItemMemory, 'ordinal' | 'turnId'>[] = [];
-    const PAGE_SIZE = 6;
+
+    // For named quote_workflow discovery, narrow to exact normalized title/code match when unique
+    // so an exact offering request never gets padded with unrelated catalog neighbors!
+    if (req.intent === 'quote_workflow' && evaluatedAll.length > 1) {
+      const normKey = (s: string) =>
+        s
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+      const targetNorm = normKey(searchQuery);
+      const targetTokens = targetNorm.split(' ').filter((t) => t.length >= 2);
+      const exactTitleHits = evaluatedAll.filter(
+        (e) =>
+          e.verified &&
+          ((e.cand.title && normKey(e.cand.title) === targetNorm) ||
+            (e.cand.code && normKey(e.cand.code) === targetNorm)),
+      );
+      if (exactTitleHits.length === 1) {
+        evaluatedAll = exactTitleHits;
+      } else if (targetTokens.length >= 2) {
+        const allTokenHits = evaluatedAll.filter((e) => {
+          if (!e.verified || !e.cand.title) return false;
+          const candNorm = normKey(e.cand.title);
+          return targetTokens.every((tok) => candNorm.includes(tok));
+        });
+        if (allTokenHits.length === 1) {
+          evaluatedAll = allTokenHits;
+        }
+      }
+    }
 
     // Build full eligible list ONLY from genuinely selectable catalog offerings (never company_profile / policy / FAQ!)
     const allEligibleCandidates: StoredResultCandidate[] = evaluatedAll
@@ -2153,7 +2258,7 @@ export class ClaimVerifierService {
     const resolvedPrice = priceOutcome.status === 'resolved' ? priceOutcome : null;
     const resolvedPriceAmount = resolvedPrice?.effectiveAmount ?? null;
 
-    // Price ceiling check (applied to ALL eligible candidates before slicing to top 6!)
+    // Price ceiling & price range check (applied to ALL eligible candidates before slicing to visible page!)
     if (priceCeiling) {
       if (resolvedPriceAmount !== null) {
         const amt = new Decimal(resolvedPriceAmount);
@@ -2162,6 +2267,17 @@ export class ClaimVerifierService {
         if (!ok) return { rejected: true, verified: false, claims: [], resolvedPriceAmount };
       } else {
         // Unknown or ineligible price under an explicit ceiling -> conditional, never verified!
+        verified = false;
+      }
+    }
+    const priceRange = req.hardPredicates.find((p) => p.kind === 'price_range');
+    if (priceRange && priceRange.maxValue) {
+      if (resolvedPriceAmount !== null) {
+        const amt = new Decimal(resolvedPriceAmount);
+        if (amt.lessThan(priceRange.value) || amt.greaterThan(priceRange.maxValue)) {
+          return { rejected: true, verified: false, claims: [], resolvedPriceAmount };
+        }
+      } else {
         verified = false;
       }
     }

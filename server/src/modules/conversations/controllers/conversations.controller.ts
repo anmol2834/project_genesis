@@ -229,7 +229,18 @@ export class ConversationsController {
       actorScopeFromAccess(user.userId, access),
     );
     if (query.format === 'json') {
-      return reply.send({ turnId, afterSeq: query.afterSeq, turnStatus: turn.status, events });
+      const isTerminal =
+        turn.status === 'completed' ||
+        turn.status === 'partial' ||
+        turn.status === 'failed' ||
+        turn.status === 'cancelled';
+      return reply.send({
+        turnId,
+        afterSeq: query.afterSeq,
+        turnStatus: turn.status,
+        ...(isTerminal ? { turn } : {}),
+        events,
+      });
     }
 
     const isTerminalStatus =
@@ -248,7 +259,7 @@ export class ConversationsController {
 
     if (isTerminalStatus) {
       const ssePayload = events.map(formatFrame).join('');
-      const doneFrame = `event: done\ndata: ${JSON.stringify({ turnId, status: turn.status })}\n\n`;
+      const doneFrame = `event: done\ndata: ${JSON.stringify({ turnId, status: turn.status, turn })}\n\n`;
       return reply
         .header('Content-Type', 'text/event-stream; charset=utf-8')
         .header('Cache-Control', 'no-cache, no-transform')
@@ -266,15 +277,16 @@ export class ConversationsController {
       'X-Accel-Buffering': 'no',
     });
 
+    // Emit an explicit connected event immediately so clients confirm live streaming
+    // and never trigger redundant JSON polling while SSE is healthy.
+    raw.write(`event: connected\ndata: ${JSON.stringify({ turnId, status: turn.status })}\n\n`);
+
     let lastSeq = query.afterSeq;
     for (const ev of events) {
       if (ev.seq > lastSeq) {
         lastSeq = ev.seq;
         raw.write(formatFrame(ev));
       }
-    }
-    if (events.length === 0) {
-      raw.write(': connected\n\n');
     }
 
     let closed = false;
@@ -302,9 +314,24 @@ export class ConversationsController {
       if (ev.seq <= lastSeq) return;
       lastSeq = ev.seq;
       try {
-        raw.write(formatFrame(ev));
-        if (ev.event_type === 'completed' || ev.event_type === 'failed' || ev.event_type === 'cancelled') {
-          raw.write(`event: done\ndata: ${JSON.stringify({ turnId, status: ev.event_type })}\n\n`);
+        const isTerminal =
+          ev.event_type === 'completed' || ev.event_type === 'failed' || ev.event_type === 'cancelled';
+        const committedTurn = isTerminal && ev.payload && 'turn' in ev.payload ? ev.payload.turn : undefined;
+        const safePayload =
+          committedTurn !== undefined
+            ? Object.fromEntries(Object.entries(ev.payload).filter(([k]) => k !== 'turn'))
+            : ev.payload;
+        raw.write(formatFrame({ ...ev, payload: safePayload }));
+        if (isTerminal) {
+          const finalStatus =
+            typeof safePayload?.status === 'string' ? safePayload.status : ev.event_type;
+          raw.write(
+            `event: done\ndata: ${JSON.stringify({
+              turnId,
+              status: finalStatus,
+              ...(committedTurn ? { turn: committedTurn } : {}),
+            })}\n\n`,
+          );
           cleanup();
         }
       } catch {

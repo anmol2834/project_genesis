@@ -54,10 +54,23 @@ export class OcrAdapter {
 
     const lines = (result.Blocks ?? [])
       .filter((block) => block.BlockType === 'LINE' && typeof block.Text === 'string')
-      .map((block) => ({
-        text: block.Text as string,
-        confidence: block.Confidence ?? 0,
-      }));
+      .map((block) => {
+        const bb = block.Geometry?.BoundingBox;
+        const geometry =
+          bb &&
+          typeof bb.Left === 'number' &&
+          typeof bb.Top === 'number' &&
+          typeof bb.Width === 'number' &&
+          typeof bb.Height === 'number'
+            ? { left: bb.Left, top: bb.Top, width: bb.Width, height: bb.Height }
+            : null;
+        return {
+          text: block.Text as string,
+          confidence: block.Confidence ?? 0,
+          page: typeof block.Page === 'number' ? block.Page : 1,
+          geometry,
+        };
+      });
 
     return {
       provider: 'textract',

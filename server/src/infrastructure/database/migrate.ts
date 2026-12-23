@@ -46,7 +46,7 @@ async function runMigrations(): Promise<void> {
   const pool = new Pool({
     connectionString: migrationUrl,
     max: 2,
-    connectionTimeoutMillis: 5000,
+    connectionTimeoutMillis: 15_000,
     ...(legacyIssuer
       ? { options: `-c proxipilot.legacy_oidc_issuer=${legacyIssuer}` }
       : {}),

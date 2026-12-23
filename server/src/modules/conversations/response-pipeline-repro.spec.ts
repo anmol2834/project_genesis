@@ -9,6 +9,7 @@ import { ClaimVerifierService } from './services/claim-verifier.service.js';
 import { ConversationService } from './services/conversation.service.js';
 import { ConversationWorkflowService } from './services/conversation-workflow.service.js';
 import { RequestParserService } from './services/request-parser.service.js';
+import { createWorkflowTestDouble } from './testing/workflow-test-double.js';
 import type { Claim, ThreadMemoryState, TrustedScope, TurnResult } from './dto/conversation.contracts.js';
 
 function createParser(aiOverride?: unknown) {
@@ -436,11 +437,18 @@ function createConversationHarness(opts?: {
     patchReview: vi.fn(),
   };
 
-  const workflows = {
+  const workflows = createWorkflowTestDouble({
     newWorkflowId: () => 'wf-1',
-    getThreadWorkflow: vi.fn(async () => ({ workflow: null })),
-    explainActiveWorkflowField: vi.fn(() => 'Enter confirmed units per line.'),
-    proposeAction: vi.fn(async (_ws: string, a: Record<string, unknown>) => ({ id: 'act-1', ...a })),
+    proposeAction: vi.fn(async (_ws, a) => ({
+      id: 'act-1',
+      kind: a.kind,
+      reason: String(a.payload.reason ?? a.kind),
+      lineIds: Array.isArray(a.payload.lineIds) ? (a.payload.lineIds as string[]) : [],
+      allowedChoices: Array.isArray(a.payload.allowedChoices) ? (a.payload.allowedChoices as string[]) : [],
+      canSkip: Boolean(a.payload.canSkip),
+      dependencyVersion: a.dependencyVersion,
+      payload: a.payload,
+    })),
     computeContractForReview: vi.fn(async () => ({
       workflowId: 'wf-1',
       reviewId: 'rev-1',
@@ -458,7 +466,7 @@ function createConversationHarness(opts?: {
         payload: {},
       },
     })),
-  };
+  });
 
   const ai = { provider: opts?.aiProvider ?? 'mock' };
   const parser = new RequestParserService(ai as never);

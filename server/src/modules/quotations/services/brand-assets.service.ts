@@ -85,11 +85,20 @@ function detectSafeRasterMagic(buf: Buffer): 'png' | 'jpeg' | 'webp' | null {
 @Injectable()
 export class BrandAssetsService {
   private readonly logger = new Logger(BrandAssetsService.name);
+  private readonly logoCache = new Map<string, { expiresAt: number; value: ActiveLogoResolution }>();
+  private static readonly CACHE_TTL_MS = 60_000;
 
   constructor(
     @Inject(DatabaseService) private readonly database: DatabaseService,
     @Inject(StorageService) private readonly storage: StorageService,
   ) {}
+
+  private invalidateWorkspaceCache(ws: string): void {
+    const prefix = `${ws}:`;
+    for (const key of this.logoCache.keys()) {
+      if (key.startsWith(prefix)) this.logoCache.delete(key);
+    }
+  }
 
   async uploadSellerLogo(
     ws: string,
@@ -208,7 +217,7 @@ export class BrandAssetsService {
           requestId,
         });
 
-        return {
+        const meta: BrandLogoMetadata = {
           id: inserted!.id,
           sha256: inserted!.sha256,
           contentType: inserted!.content_type,
@@ -217,6 +226,8 @@ export class BrandAssetsService {
           heightPx: inserted!.height_px,
           createdAt: inserted!.created_at,
         };
+        this.invalidateWorkspaceCache(ws);
+        return meta;
       },
       { userId },
     );
@@ -244,6 +255,7 @@ export class BrandAssetsService {
             requestId,
           });
         }
+        this.invalidateWorkspaceCache(ws);
         return { removed: Boolean(current) };
       },
       { userId },
@@ -251,6 +263,15 @@ export class BrandAssetsService {
   }
 
   async resolveSellerLogo(ws: string, assetId?: string | null): Promise<ActiveLogoResolution> {
+    const useCache = !process.env.VITEST && process.env.NODE_ENV !== 'test';
+    const cacheKey = `${ws}:${assetId ?? 'active'}`;
+    if (useCache) {
+      const hit = this.logoCache.get(cacheKey);
+      if (hit && hit.expiresAt > Date.now()) {
+        return hit.value;
+      }
+    }
+
     const row = await this.database.withTenant(ws, (tx) =>
       one<{
         id: string;
@@ -275,7 +296,14 @@ export class BrandAssetsService {
       ),
     );
 
-    if (!row) return { status: 'absent' };
+    if (!row) {
+      const absent: ActiveLogoResolution = { status: 'absent' };
+      if (useCache) {
+        if (this.logoCache.size > 250) this.logoCache.clear();
+        this.logoCache.set(cacheKey, { expiresAt: Date.now() + BrandAssetsService.CACHE_TTL_MS, value: absent });
+      }
+      return absent;
+    }
 
     const metadata: BrandLogoMetadata = {
       id: row.id,
@@ -290,7 +318,7 @@ export class BrandAssetsService {
     try {
       const bytes = await this.storage.getObjectBuffer(row.object_key);
       const dataUri = `data:${row.content_type};base64,${bytes.toString('base64')}`;
-      return {
+      const present: ActiveLogoResolution = {
         status: 'present',
         metadata,
         logo: {
@@ -302,6 +330,11 @@ export class BrandAssetsService {
           heightPx: row.height_px,
         },
       };
+      if (useCache) {
+        if (this.logoCache.size > 250) this.logoCache.clear();
+        this.logoCache.set(cacheKey, { expiresAt: Date.now() + BrandAssetsService.CACHE_TTL_MS, value: present });
+      }
+      return present;
     } catch (err) {
       this.logger.warn(
         { assetId: row.id, err: err instanceof Error ? err.message : 'unknown' },

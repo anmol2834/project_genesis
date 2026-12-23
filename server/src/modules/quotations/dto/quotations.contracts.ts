@@ -112,6 +112,7 @@ export const quoteReviewLineInputSchema = z.object({
 
 export const createQuoteReviewSchema = z.object({
   threadId: uuid.nullable().optional(),
+  caseId: uuid.nullable().optional(),
   rfqJobId: uuid.nullable().optional(),
   customerId: uuid.nullable().optional(),
   buyerName: z.string().trim().max(240).nullable().optional(),
@@ -195,6 +196,8 @@ export const confirmDraftGenerationSchema = z.object({
   idempotencyKey: z.string().trim().min(8).max(128),
   explicitConfirmation: z.literal(true),
   audience: audienceSchema,
+  ownerTurnId: uuid.nullable().optional(),
+  caseId: uuid.nullable().optional(),
 });
 
 export type QuoteReviewStatus =

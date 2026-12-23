@@ -293,6 +293,8 @@ export interface WorkflowNextAction {
 
 export interface WorkflowInteractionContract {
   workflowId: string;
+  caseId?: string | null;
+  ownerTurnId?: string | null;
   reviewId: string | null;
   draftId?: string | null;
   revision: number;
@@ -300,6 +302,31 @@ export interface WorkflowInteractionContract {
   actionState: "proposed" | "committed" | "skipped" | "superseded";
   nextAction: WorkflowNextAction | null;
   receipt?: Record<string, unknown> | null;
+}
+
+export interface TurnOwnedArtifactView {
+  id: string;
+  ownerTurnId: string;
+  caseId?: string | null;
+  reviewId: string;
+  draftVersionId: string;
+  draftCode: string;
+  versionNumber: number;
+  fileName: string;
+  buyerName?: string | null;
+  approvalStatus: string;
+  pdfStatus: "queued" | "rendering" | "ready" | "failed";
+  pdfPageCount?: number | null;
+  pdfSizeBytes?: number | null;
+  pdfError?: string | null;
+  generationSource?: "manual_confirm" | "chat_requested_draft" | "rfq_requested_draft" | "legacy_backfill";
+  totals?: {
+    currency?: string | null;
+    subtotal?: string | null;
+    grandTotal?: string | null;
+    taxConfirmed?: boolean;
+  } | null;
+  createdAt: string;
 }
 
 export interface BrowseCatalogItemView {
@@ -370,6 +397,7 @@ export interface TurnResult {
   rfqJobId: string | null;
   sourceVersions: string[];
   workflow?: WorkflowInteractionContract | null;
+  artifacts?: TurnOwnedArtifactView[];
   browseItems?: BrowseCatalogItemView[];
 }
 
@@ -390,6 +418,7 @@ export interface PersistedTurn {
   answerLanguage: string;
   displayedEntityIds: string[];
   result: TurnResult | null;
+  artifacts?: TurnOwnedArtifactView[];
   errorCode: string | null;
   errorMessage: string | null;
   createdAt: string;
@@ -485,12 +514,16 @@ export interface RfqLinesPage {
   items: RfqLineItemView[];
 }
 
-function randomId(prefix: string): string {
+export function createClientRequestId(prefix = "turn"): string {
   const rand =
     typeof crypto !== "undefined" && "randomUUID" in crypto
       ? crypto.randomUUID().replace(/-/g, "").slice(0, 16)
       : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   return `${prefix}_${rand}`;
+}
+
+function randomId(prefix: string): string {
+  return createClientRequestId(prefix);
 }
 
 export function listConversationThreads(workspaceId: string, limit = 40): Promise<ConversationThreadItem[]> {
@@ -518,6 +551,7 @@ export function submitConversationTurn(
     message: string;
     attachmentIds?: string[];
     requestedAudience: Audience;
+    async?: boolean;
   },
 ): Promise<PersistedTurn> {
   return apiRequest<PersistedTurn>(
@@ -531,6 +565,7 @@ export function submitConversationTurn(
         message: input.message,
         attachmentIds: input.attachmentIds ?? [],
         requestedAudience: input.requestedAudience,
+        ...(input.async ? { async: true } : {}),
       }),
     },
   );
@@ -626,7 +661,7 @@ export function listRfqLines(
   const qs = new URLSearchParams({
     audience,
     page: String(params.page),
-    pageSize: String(params.pageSize ?? 25),
+    pageSize: String(params.pageSize ?? 10),
   });
   if (params.status) qs.set("status", params.status);
   return apiRequest<RfqLinesPage>(
@@ -634,10 +669,41 @@ export function listRfqLines(
   );
 }
 
-export function retryRfqJob(workspaceId: string, rfqJobId: string): Promise<{ retriedLines: number }> {
+export function patchRfqLine(
+  workspaceId: string,
+  rfqJobId: string,
+  lineId: string,
+  body: {
+    audience: Audience;
+    quantity?: string | null;
+    selectedEntityId?: string | null;
+    exclude?: boolean;
+    note?: string | null;
+  },
+): Promise<{
+  rfqJobId: string;
+  lineId: string;
+  revision: number;
+  status: string;
+  verdict: string;
+}> {
+  return apiRequest(
+    `/workspaces/${encodeURIComponent(workspaceId)}/rfqs/${encodeURIComponent(rfqJobId)}/lines/${encodeURIComponent(lineId)}`,
+    { method: "PATCH", body: JSON.stringify(body) },
+  );
+}
+
+export function retryRfqJob(
+  workspaceId: string,
+  rfqJobId: string,
+  options?: { includeUnmatched?: boolean; lineIds?: string[] },
+): Promise<{ retriedLines: number }> {
   return apiRequest<{ retriedLines: number }>(
     `/workspaces/${encodeURIComponent(workspaceId)}/rfqs/${encodeURIComponent(rfqJobId)}/retry`,
-    { method: "POST" },
+    {
+      method: "POST",
+      ...(options ? { body: JSON.stringify(options) } : {}),
+    },
   );
 }
 
@@ -660,8 +726,20 @@ export function listTurnEvents(
   turnId: string,
   audience: Audience,
   afterSeq = 0,
-): Promise<{ turnId: string; afterSeq: number; turnStatus?: string; events: TurnProgressEvent[] }> {
-  return apiRequest<{ turnId: string; afterSeq: number; turnStatus?: string; events: TurnProgressEvent[] }>(
+): Promise<{
+  turnId: string;
+  afterSeq: number;
+  turnStatus?: string;
+  turn?: PersistedTurn;
+  events: TurnProgressEvent[];
+}> {
+  return apiRequest<{
+    turnId: string;
+    afterSeq: number;
+    turnStatus?: string;
+    turn?: PersistedTurn;
+    events: TurnProgressEvent[];
+  }>(
     `/workspaces/${encodeURIComponent(workspaceId)}/conversations/turns/${encodeURIComponent(turnId)}/events?audience=${audience}&afterSeq=${afterSeq}&format=json`,
   );
 }
@@ -677,13 +755,15 @@ export function subscribeTurnEvents(
   handlers: {
     afterSeq?: number;
     onEvent: (event: TurnProgressEvent) => void;
-    onDone?: (status: string) => void;
+    onDone?: (status: string, completedTurn?: PersistedTurn) => void;
   },
 ): () => void {
   let lastSeq = handlers.afterSeq ?? 0;
   let closed = false;
   let es: EventSource | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let receivedAnySseSignal = false;
+  let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
 
   const stop = () => {
     if (closed) return;
@@ -694,31 +774,38 @@ export function subscribeTurnEvents(
       clearInterval(pollTimer);
       pollTimer = null;
     }
+    if (watchdogTimer) {
+      clearTimeout(watchdogTimer);
+      watchdogTimer = null;
+    }
+  };
+
+  const pollOnce = () => {
+    if (closed) return;
+    void listTurnEvents(workspaceId, turnId, audience, lastSeq)
+      .then((res) => {
+        if (closed) return;
+        for (const ev of res.events) {
+          if (ev.seq > lastSeq) {
+            lastSeq = ev.seq;
+            handlers.onEvent(ev);
+          }
+        }
+        const st = res.turnStatus;
+        if (st === "completed" || st === "partial" || st === "failed" || st === "cancelled") {
+          handlers.onDone?.(st, res.turn);
+          stop();
+        }
+      })
+      .catch(() => {
+        // transient poll failure; retry on next tick
+      });
   };
 
   const startJsonFallback = () => {
     if (closed || pollTimer) return;
-    pollTimer = setInterval(() => {
-      if (closed) return;
-      void listTurnEvents(workspaceId, turnId, audience, lastSeq)
-        .then((res) => {
-          if (closed) return;
-          for (const ev of res.events) {
-            if (ev.seq > lastSeq) {
-              lastSeq = ev.seq;
-              handlers.onEvent(ev);
-            }
-          }
-          const st = res.turnStatus;
-          if (st === "completed" || st === "partial" || st === "failed" || st === "cancelled") {
-            handlers.onDone?.(st);
-            stop();
-          }
-        })
-        .catch(() => {
-          // transient poll failure; retry on next tick
-        });
-    }, 1200);
+    pollOnce();
+    pollTimer = setInterval(pollOnce, 1500);
   };
 
   if (typeof window !== "undefined" && typeof EventSource !== "undefined") {
@@ -726,8 +813,15 @@ export function subscribeTurnEvents(
       `/workspaces/${encodeURIComponent(workspaceId)}/conversations/turns/${encodeURIComponent(turnId)}/events?audience=${audience}&afterSeq=${lastSeq}&format=sse`,
     );
     es = new EventSource(url, { withCredentials: true });
+    es.onopen = () => {
+      receivedAnySseSignal = true;
+    };
+    es.addEventListener("connected", () => {
+      receivedAnySseSignal = true;
+    });
     const handleIncoming = (msg: MessageEvent) => {
       if (closed) return;
+      receivedAnySseSignal = true;
       try {
         const parsed = JSON.parse(msg.data) as TurnProgressEvent;
         if (typeof parsed.seq === "number" && parsed.seq > lastSeq) {
@@ -745,9 +839,10 @@ export function subscribeTurnEvents(
     es.addEventListener("cancelled", handleIncoming as EventListener);
     es.addEventListener("done", ((msg: MessageEvent) => {
       if (closed) return;
+      receivedAnySseSignal = true;
       try {
-        const data = JSON.parse(msg.data) as { status?: string };
-        handlers.onDone?.(data.status ?? "completed");
+        const data = JSON.parse(msg.data) as { status?: string; turn?: PersistedTurn };
+        handlers.onDone?.(data.status ?? "completed", data.turn);
       } catch {
         handlers.onDone?.("completed");
       }
@@ -758,6 +853,12 @@ export function subscribeTurnEvents(
       es = null;
       startJsonFallback();
     };
+    // Safety watchdog: ONLY kick off JSON polling if SSE never even opened/connected within 3.5s
+    watchdogTimer = setTimeout(() => {
+      if (!closed && !receivedAnySseSignal) {
+        startJsonFallback();
+      }
+    }, 3500);
   } else {
     startJsonFallback();
   }

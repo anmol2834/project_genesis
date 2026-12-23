@@ -162,7 +162,7 @@ export class RfqController {
         audience: audienceSchema,
         status: z.enum(['pending', 'verified', 'clarification_needed', 'no_verified_match', 'failed']).optional(),
         page: z.coerce.number().int().min(1).default(1),
-        pageSize: z.coerce.number().int().min(1).max(200).default(50),
+        pageSize: z.coerce.number().int().min(1).max(200).default(10),
       }),
     })
     query: { audience: Projection; status?: string; page: number; pageSize: number },
@@ -228,12 +228,22 @@ export class RfqController {
     @CurrentUser() user: AuthContext,
     @CurrentWorkspace() access: WorkspaceAccess,
     @Param('rfqJobId', { schema: uuid }) rfqJobId: string,
+    @Body({
+      schema: z
+        .object({
+          includeUnmatched: z.boolean().optional(),
+          lineIds: z.array(uuid).max(500).optional(),
+        })
+        .optional(),
+    })
+    body?: { includeUnmatched?: boolean; lineIds?: string[] },
   ) {
     return this.rfq.retryFailed(
       access.workspaceId,
       user.userId,
       rfqJobId,
       access.capabilities.includes('conversations.view_all'),
+      body,
     );
   }
 

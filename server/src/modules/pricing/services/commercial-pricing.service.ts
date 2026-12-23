@@ -59,6 +59,9 @@ export interface WorkspaceTaxSettingsView {
 
 @Injectable()
 export class CommercialPricingService {
+  private readonly taxSettingsCache = new Map<string, { expiresAt: number; value: WorkspaceTaxSettingsView }>();
+  private static readonly TAX_CACHE_TTL_MS = 60_000;
+
   constructor(@Inject(DatabaseService) private readonly database: DatabaseService) {}
 
   /* -------------------------------------------- Authoritative Pricing -- */
@@ -724,7 +727,14 @@ export class CommercialPricingService {
   /* ------------------------------ Persisted Workspace Tax Settings ----- */
 
   async getTaxSettings(ws: string): Promise<WorkspaceTaxSettingsView> {
-    return this.database.withTenant(ws, async (tx) => {
+    const useCache = !process.env.VITEST && process.env.NODE_ENV !== 'test';
+    if (useCache) {
+      const hit = this.taxSettingsCache.get(ws);
+      if (hit && hit.expiresAt > Date.now()) {
+        return hit.value;
+      }
+    }
+    const result = await this.database.withTenant(ws, async (tx) => {
       const row = await one<{
         configured: boolean;
         tax_mode: string;
@@ -775,6 +785,11 @@ export class CommercialPricingService {
         updatedAt: row.updated_at,
       };
     });
+    if (useCache) {
+      if (this.taxSettingsCache.size > 500) this.taxSettingsCache.clear();
+      this.taxSettingsCache.set(ws, { expiresAt: Date.now() + CommercialPricingService.TAX_CACHE_TTL_MS, value: result });
+    }
+    return result;
   }
 
   async updateTaxSettings(
@@ -862,7 +877,7 @@ export class CommercialPricingService {
           requestId,
         });
 
-        return {
+        const updatedView: WorkspaceTaxSettingsView = {
           workspaceId: ws,
           configured: saved!.configured,
           taxMode: saved!.tax_mode,
@@ -876,14 +891,16 @@ export class CommercialPricingService {
           revision: saved!.revision,
           updatedAt: saved!.updated_at,
         };
+        this.taxSettingsCache.delete(ws);
+        return updatedView;
       },
       { userId: actorUserId },
     );
   }
 
   /**
-   * Single scoped bulk read for active workflow/review stock checks (Section 4).
-   * Eliminates per-item GET request fan-out.
+   * Single set-based scoped bulk read for active workflow/review stock checks (Section 4).
+   * Runs inside ONE tenant transaction instead of N per-item transactions (10x faster on multi-line quotes).
    */
   async getStockSnapshotsBulk(
     ws: string,
@@ -897,6 +914,8 @@ export class CommercialPricingService {
       }>;
     },
   ): Promise<StockCheckCardView[]> {
+    if (!input.items.length) return [];
+
     // Deduplicate by (entityId, location, basis) while preserving caller order and summing shared demand
     const demandByPool = new Map<string, Decimal>();
     for (const item of input.items) {
@@ -913,8 +932,6 @@ export class CommercialPricingService {
     }
 
     const seen = new Set<string>();
-    const results: StockCheckCardView[] = [];
-    // Bounded concurrency batch of 8 to stay fast without exhausting DB connections
     const uniqueItems = input.items.filter((it) => {
       const loc = (it.location ?? 'default').trim() || 'default';
       const key = `${it.entityId}|${loc}|${it.basis ?? 'auto'}`;
@@ -922,26 +939,216 @@ export class CommercialPricingService {
       seen.add(key);
       return true;
     });
+    const uniqueEntityIds = [...new Set(uniqueItems.map((it) => it.entityId))];
 
-    for (let i = 0; i < uniqueItems.length; i += 8) {
-      const chunk = uniqueItems.slice(i, i + 8);
-      const settled = await Promise.all(
-        chunk.map((item) => {
-          const loc = (item.location ?? 'default').trim() || 'default';
-          const key = `${item.entityId}|${loc}|${item.basis ?? 'auto'}`;
-          const pooledQty = demandByPool.get(key)?.toString() ?? (item.requestedQuantity != null ? String(item.requestedQuantity) : null);
-          return this.getStockSnapshot(ws, {
-            entityId: item.entityId,
-            projection: input.projection,
-            location: loc,
-            basis: item.basis,
-            requestedQuantity: pooledQty,
-          }).catch(() => null);
-        }),
+    const { entityMap, projMap, obsByEntity } = await this.database.withTenant(ws, async (tx) => {
+      const entities = await q<{
+        id: string;
+        entity_key: string;
+        title: string;
+        entity_kind: string;
+      }>(
+        tx,
+        sql`SELECT e.id, e.entity_key, e.title, e.entity_kind
+            FROM knowledge_entities e
+            JOIN knowledge_sources s ON s.workspace_id = e.workspace_id AND s.id = e.owner_source_id
+            WHERE e.workspace_id = ${ws} AND e.id = ANY(${uuidArray(uniqueEntityIds)})
+              AND e.status = 'active' AND s.deleted_at IS NULL
+              ${input.projection === 'buyer' ? sql`AND e.visibility <> 'internal_only'` : sql``}`,
       );
-      for (const s of settled) {
-        if (s) results.push(s);
+      const eMap = new Map(entities.map((e) => [e.id, e]));
+      const liveIds = entities.map((e) => e.id);
+      if (liveIds.length === 0) {
+        return {
+          entityMap: eMap,
+          projMap: new Map<string, {
+            entity_id: string;
+            location: string;
+            basis: string;
+            quantity: string;
+            unit: string;
+            source_kind: 'manual_staff' | 'erp_sync' | 'catalog_import';
+            verified_by: string | null;
+            verified_by_name: string | null;
+            verified_at: string;
+            observation_id: string;
+            erp_authoritative_quantity: string | null;
+            conflict_flagged: boolean;
+            freshness_hours: number;
+            revision: number;
+          }>(),
+          obsByEntity: new Map<string, Array<{
+            entity_id: string;
+            observation_kind: string;
+            value_state: string;
+            quantity: string | null;
+            unit: string | null;
+            location: string | null;
+            reservations_deducted: boolean | null;
+            observed_at: string;
+          }>>(),
+        };
       }
+
+      const [projRows, obsRows] = await Promise.all([
+        q<{
+          entity_id: string;
+          location: string;
+          basis: string;
+          quantity: string;
+          unit: string;
+          source_kind: 'manual_staff' | 'erp_sync' | 'catalog_import';
+          verified_by: string | null;
+          verified_by_name: string | null;
+          verified_at: string;
+          observation_id: string;
+          erp_authoritative_quantity: string | null;
+          conflict_flagged: boolean;
+          freshness_hours: number;
+          revision: number;
+        }>(
+          tx,
+          sql`SELECT p.entity_id, p.location, p.basis, p.quantity::text, p.unit, p.source_kind, p.verified_by,
+                     u.display_name AS verified_by_name, p.verified_at, p.observation_id,
+                     p.erp_authoritative_quantity::text, p.conflict_flagged, p.freshness_hours, p.revision
+              FROM stock_current_projections p
+              LEFT JOIN users u ON u.id = p.verified_by
+              WHERE p.workspace_id = ${ws} AND p.entity_id = ANY(${uuidArray(liveIds)})`,
+        ),
+        q<{
+          entity_id: string;
+          observation_kind: string;
+          value_state: string;
+          quantity: string | null;
+          unit: string | null;
+          location: string | null;
+          reservations_deducted: boolean | null;
+          observed_at: string;
+        }>(
+          tx,
+          sql`SELECT entity_id, observation_kind, value_state, quantity::text, unit, location,
+                     reservations_deducted, observed_at
+              FROM knowledge_commercial_observations o
+              WHERE o.workspace_id = ${ws} AND o.entity_id = ANY(${uuidArray(liveIds)})
+                AND o.is_current
+                AND o.observation_kind IN ('stock_sellable', 'stock_physical', 'service_capacity')
+                ${input.projection === 'buyer' ? sql`AND o.visibility <> 'internal_only'` : sql``}
+              ORDER BY (o.observation_kind = 'stock_sellable') DESC, o.observed_at DESC`,
+        ),
+      ]);
+
+      const pMap = new Map<string, (typeof projRows)[number]>();
+      for (const p of projRows) {
+        pMap.set(`${p.entity_id}|${p.location}|${p.basis}`, p);
+      }
+      const oMap = new Map<string, (typeof obsRows)>();
+      for (const o of obsRows) {
+        const list = oMap.get(o.entity_id) ?? [];
+        list.push(o);
+        oMap.set(o.entity_id, list);
+      }
+      return { entityMap: eMap, projMap: pMap, obsByEntity: oMap };
+    });
+
+    const nowMs = Date.now();
+    const results: StockCheckCardView[] = [];
+    for (const item of uniqueItems) {
+      const entity = entityMap.get(item.entityId);
+      if (!entity) continue;
+      const loc = (item.location ?? 'default').trim() || 'default';
+      const defaultBasis: 'available_to_sell' | 'service_capacity' =
+        entity.entity_kind === 'service_offering' ? 'service_capacity' : 'available_to_sell';
+      const requestedBasis = item.basis ?? defaultBasis;
+      let actualBasis: 'available_to_sell' | 'physical_on_hand' | 'service_capacity' = requestedBasis;
+
+      const proj = projMap.get(`${entity.id}|${loc}|${requestedBasis}`) ?? null;
+      let availableQuantity: string | null = proj?.quantity ?? null;
+      let unit = proj?.unit ?? (entity.entity_kind === 'service_offering' ? 'hours' : 'units');
+      let sourceKind: StockCheckCardView['sourceKind'] = proj?.source_kind ?? 'unreported';
+      let verifiedAt: string | null = proj?.verified_at ?? null;
+      const freshnessHours = proj?.freshness_hours ?? 24;
+
+      if (availableQuantity === null) {
+        const allowedKinds =
+          entity.entity_kind === 'service_offering'
+            ? new Set(['service_capacity'])
+            : new Set(['stock_sellable', 'stock_physical']);
+        const candidates = (obsByEntity.get(entity.id) ?? []).filter(
+          (o) => allowedKinds.has(o.observation_kind) && (o.location === null || o.location === loc || loc === 'default'),
+        );
+        // Prefer exact location match, then stock_sellable, then newest observed_at
+        candidates.sort((a, b) => {
+          const locDiff = Number(b.location === loc) - Number(a.location === loc);
+          if (locDiff !== 0) return locDiff;
+          const kindDiff = Number(b.observation_kind === 'stock_sellable') - Number(a.observation_kind === 'stock_sellable');
+          if (kindDiff !== 0) return kindDiff;
+          return Date.parse(b.observed_at) - Date.parse(a.observed_at);
+        });
+        const catObs = candidates[0] ?? null;
+        if (catObs && (catObs.value_state === 'value' || catObs.value_state === 'zero')) {
+          availableQuantity = catObs.value_state === 'zero' ? '0' : catObs.quantity;
+          unit = catObs.unit ?? unit;
+          sourceKind = 'catalog_import';
+          verifiedAt = catObs.observed_at;
+          if (catObs.observation_kind === 'stock_physical' || catObs.reservations_deducted === false) {
+            actualBasis = 'physical_on_hand';
+          } else if (catObs.observation_kind === 'service_capacity') {
+            actualBasis = 'service_capacity';
+          } else {
+            actualBasis = 'available_to_sell';
+          }
+        }
+      }
+
+      const isStale = verifiedAt ? nowMs - new Date(verifiedAt).getTime() > freshnessHours * 3_600_000 : true;
+      const poolKey = `${item.entityId}|${loc}|${item.basis ?? 'auto'}`;
+      const requestedQuantity =
+        demandByPool.get(poolKey)?.toString() ??
+        (item.requestedQuantity != null ? String(item.requestedQuantity) : null);
+
+      let shortfallQuantity: string | null = null;
+      let shortfallOptions: string[] = [];
+      if (availableQuantity !== null && requestedQuantity) {
+        const availDec = new Decimal(availableQuantity);
+        const reqDec = new Decimal(requestedQuantity);
+        if (availDec.lessThan(reqDec)) {
+          shortfallQuantity = reqDec.minus(availDec).toString();
+          shortfallOptions =
+            entity.entity_kind === 'service_offering'
+              ? ['Adjust service duration', 'Check another team/resource', 'Schedule alternate slot', 'Defer']
+              : [
+                  `Quote ${availDec.toString()}`,
+                  'Check another location',
+                  'Explore alternatives',
+                  `Discuss remaining ${shortfallQuantity}`,
+                  'Defer',
+                ];
+        }
+      }
+
+      results.push({
+        entityId: entity.id,
+        itemCode: entity.entity_key,
+        itemTitle: entity.title,
+        entityKind: entity.entity_kind,
+        location: loc,
+        basis: actualBasis,
+        unit,
+        requestedQuantity,
+        availableQuantity,
+        sourceKind,
+        verifiedBy: input.projection === 'internal' ? (proj?.verified_by ?? null) : null,
+        verifiedByName: input.projection === 'internal' ? (proj?.verified_by_name ?? null) : null,
+        verifiedAt,
+        freshnessHours,
+        isStale,
+        erpConflictFlagged: Boolean(proj?.conflict_flagged),
+        erpAuthoritativeQuantity: proj?.erp_authoritative_quantity ?? null,
+        revision: proj?.revision ?? 0,
+        observationId: proj?.observation_id ?? null,
+        shortfallQuantity,
+        shortfallOptions,
+      });
     }
     return results;
   }

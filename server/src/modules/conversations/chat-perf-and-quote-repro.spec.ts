@@ -7,6 +7,7 @@ import { ClaimVerifierService } from './services/claim-verifier.service.js';
 import { ConversationService } from './services/conversation.service.js';
 import { ConversationWorkflowService } from './services/conversation-workflow.service.js';
 import { RequestParserService } from './services/request-parser.service.js';
+import { createWorkflowTestDouble } from './testing/workflow-test-double.js';
 import type { ThreadMemoryState, TrustedScope } from './dto/conversation.contracts.js';
 
 function extractSql(node: unknown): { text: string; params: unknown[] } {
@@ -343,7 +344,7 @@ function makeChatProbeHarness() {
     getReview: vi.fn(async () => null),
   };
 
-  const fakeWorkflows = {
+  const fakeWorkflows = createWorkflowTestDouble({
     computeContractForReview: vi.fn(async () => ({
       workflowId: 'wf-1',
       reviewId: 'rev-1',
@@ -361,7 +362,7 @@ function makeChatProbeHarness() {
         payload: {},
       },
     })),
-    proposeAction: vi.fn(async (_ws: string, input: Record<string, unknown>) => ({
+    proposeAction: vi.fn(async (_ws, input) => ({
       id: 'act-sel',
       kind: input.kind,
       reason: 'quote_requires_item_selection',
@@ -371,9 +372,7 @@ function makeChatProbeHarness() {
       dependencyVersion: 'v1',
       payload: input.payload,
     })),
-    newWorkflowId: () => 'wf-new',
-    getThreadWorkflow: vi.fn(async () => ({ workflow: null })),
-  };
+  });
 
   const parser = new RequestParserService(fakeAi as never);
   const verifier = new ClaimVerifierService(fakeRetrieval as never, { calculateLine: vi.fn() } as never);

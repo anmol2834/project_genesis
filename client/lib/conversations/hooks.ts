@@ -69,7 +69,7 @@ export function useRfqLines(
       listRfqLines(workspaceId, rfqJobId!, audience, {
         status: status === "all" ? undefined : status,
         page,
-        pageSize: 20,
+        pageSize: 10,
       }),
     enabled: Boolean(userId && workspaceId && rfqJobId),
   });

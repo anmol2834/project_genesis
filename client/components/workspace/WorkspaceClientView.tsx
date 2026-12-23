@@ -59,6 +59,7 @@ import { EvidenceInspectorModal } from "./EvidenceInspectorModal";
 import { RfqLedgerCard } from "./RfqLedgerCard";
 import { BrowseCatalogCards, splitReplyAroundCatalogTable } from "./BrowseCatalogCards";
 import { WorkflowActionPanel } from "./WorkflowActionPanel";
+import { TurnArtifactCard } from "./TurnArtifactCard";
 import { MarkdownMessageRenderer } from "./MarkdownMessageRenderer";
 import {
   ScheduleChatBlocks,
@@ -77,6 +78,8 @@ import {
   type LegacyRecoveryPreview,
   type SettledActionReceiptView,
   type WorkflowInteractionContract,
+  cancelConversationTurn,
+  createClientRequestId,
   getConversationThread,
   retryConversationTurn,
   submitConversationTurn,
@@ -118,8 +121,10 @@ interface AttachedChatFile {
 }
 
 interface ThreadHandoffEntry {
+  userId: string;
   workspaceId: string;
   threadId: string;
+  audience: Audience;
   messages: WorkspaceMessage[];
   revealingMsgId: string | null;
   workflow: WorkflowInteractionContract | null;
@@ -135,21 +140,24 @@ interface ThreadHandoffEntry {
 const pendingThreadHandoffs = new Map<string, ThreadHandoffEntry>();
 
 function getWarmThreadHandoff(
+  userId: string,
   workspaceId: string,
-  threadId: string | null | undefined
+  threadId: string | null | undefined,
+  audience: Audience
 ): ThreadHandoffEntry | null {
   if (!threadId) return null;
-  const entry = pendingThreadHandoffs.get(`${workspaceId}:${threadId}`);
+  const key = `${userId}:${workspaceId}:${threadId}:${audience}`;
+  const entry = pendingThreadHandoffs.get(key);
   if (!entry) return null;
   if (Date.now() > entry.expiresAt) {
-    pendingThreadHandoffs.delete(`${workspaceId}:${threadId}`);
+    pendingThreadHandoffs.delete(key);
     return null;
   }
   return entry;
 }
 
 function saveWarmThreadHandoff(entry: Omit<ThreadHandoffEntry, "expiresAt">): void {
-  const key = `${entry.workspaceId}:${entry.threadId}`;
+  const key = `${entry.userId}:${entry.workspaceId}:${entry.threadId}:${entry.audience}`;
   pendingThreadHandoffs.set(key, {
     ...entry,
     expiresAt: Date.now() + 10_000,
@@ -186,6 +194,7 @@ interface WorkspaceAssistantTurnProps {
   onToast: (message: string) => void;
   onCopyClipboard: (plain: string, label: string) => Promise<boolean>;
   onSubmitPrompt: (prompt: string) => void;
+  onCancelTurn?: (turnId: string) => void;
   onRetryTurn: (turnId: string, msgId: string) => void;
   onLoadComposerPrompt: (prompt: string, toastMessage: string) => void;
   onToggleAlarmChannel: React.ComponentProps<typeof ScheduleReminderCard>["onToggleAlarmChannel"];
@@ -204,7 +213,6 @@ function WorkspaceAssistantTurn({
   isCurrentlyRevealing,
   onRevealComplete,
   onLineReveal,
-  companyName,
   workspaceId,
   activeThreadId,
   audience,
@@ -219,6 +227,7 @@ function WorkspaceAssistantTurn({
   onToast,
   onCopyClipboard,
   onSubmitPrompt,
+  onCancelTurn,
   onRetryTurn,
   onLoadComposerPrompt,
   onToggleAlarmChannel,
@@ -283,8 +292,11 @@ function WorkspaceAssistantTurn({
 
       {msg.streamPhase === "thinking" ? (
         <ProxiPilotThinkingLoader
-          label={msg.progressLabel || `Searching ${companyName}'s records…`}
-          rotateHints={!msg.progressLabel}
+          label={msg.progressLabel || "Analyzing"}
+          completedSteps={msg.completedStages}
+          onCancel={
+            msg.turnId && onCancelTurn ? () => onCancelTurn(msg.turnId!) : undefined
+          }
         />
       ) : null}
 
@@ -423,7 +435,7 @@ function WorkspaceAssistantTurn({
           })
         : null}
 
-      {!pres && leadText ? (
+      {!pres && msg.streamPhase !== "thinking" && leadText ? (
         <div className={styles.assistantBodyText}>
           <MarkdownMessageRenderer
             text={leadText}
@@ -450,7 +462,7 @@ function WorkspaceAssistantTurn({
         />
       ) : null}
 
-      {!pres && tailText && (!isCurrentlyRevealing || shouldAnimateTailOnly || !leadText) ? (
+      {!pres && msg.streamPhase !== "thinking" && tailText && (!isCurrentlyRevealing || shouldAnimateTailOnly || !leadText) ? (
         <div className={styles.assistantBodyText}>
           <MarkdownMessageRenderer
             text={tailText}
@@ -577,6 +589,19 @@ function WorkspaceAssistantTurn({
         />
       ) : null}
 
+      {msg.artifacts && msg.artifacts.length > 0 && msg.streamPhase !== "thinking"
+        ? msg.artifacts.map((art) => (
+            <TurnArtifactCard
+              key={art.draftVersionId}
+              workspaceId={workspaceId}
+              audience={msg.effectiveAudience ?? audience}
+              artifact={art}
+              readOnly={isReadOnlyThread}
+              onToast={onToast}
+            />
+          ))
+        : null}
+
       {!msg.streamPhase || msg.streamPhase === "done" ? (
         <MessageActions
           onCopy={() => {
@@ -612,9 +637,11 @@ const NON_WORKFLOW_TASKS = new Set([
   "support_qa",
   "compose_email",
   "edit_draft",
+  "exact_lookup",
   "attachment_summary",
   "schedule_action",
   "schedule_read",
+  "clarification",
 ]);
 
 export function WorkspaceClientView({
@@ -666,7 +693,7 @@ export function WorkspaceClientView({
   const [librarySearch, setLibrarySearch] = React.useState("");
   const audience: Audience = "buyer";
   const [initialHandoff] = React.useState<ThreadHandoffEntry | null>(() =>
-    getWarmThreadHandoff(workspaceId, routeThreadId)
+    getWarmThreadHandoff(userId, workspaceId, routeThreadId, audience)
   );
   const [activeThreadId, setActiveThreadId] = React.useState<string | null>(
     () => routeThreadId ?? null
@@ -715,6 +742,7 @@ export function WorkspaceClientView({
     () => initialHandoff?.revealingMsgId ?? null
   );
   const stickToBottomRef = React.useRef(true);
+  const programmaticScrollUntilRef = React.useRef(0);
   const streamScrollRafRef = React.useRef<number | null>(null);
 
   const [integrations, setIntegrations] = React.useState<
@@ -777,8 +805,10 @@ export function WorkspaceClientView({
     if (initialHandoff) {
       const lastMsg = [...initialHandoff.messages].reverse().find((m) => m.role === "assistant");
       const lastTask = lastMsg?.presentation?.task ?? null;
+      const isStillThinking = lastMsg?.streamPhase === "thinking";
       const suppressStaleWorkflow =
-        !initialHandoff.workflow && Boolean(lastTask && NON_WORKFLOW_TASKS.has(lastTask));
+        isStillThinking ||
+        (!initialHandoff.workflow && Boolean(lastTask && NON_WORKFLOW_TASKS.has(lastTask)));
       if (!suppressStaleWorkflow) {
         getThreadWorkflow(workspaceId, routeThreadId, audience)
           .then((wf) => {
@@ -871,11 +901,213 @@ export function WorkspaceClientView({
   const scrollToBottom = React.useCallback((smooth = false) => {
     const el = scrollViewportRef.current;
     if (!el) return;
+    stickToBottomRef.current = true;
+    setStickToBottom(true);
+    programmaticScrollUntilRef.current =
+      typeof performance !== "undefined" ? performance.now() + (smooth ? 600 : 120) : 0;
     el.scrollTo({
       top: el.scrollHeight,
       behavior: smooth ? "smooth" : "auto",
     });
   }, []);
+
+  // Automatically scroll to the very end of the chat whenever a new prompt or reply mounts
+  React.useEffect(() => {
+    if (activeView !== "chat") return;
+    if (isSubmitting || stickToBottomRef.current) {
+      const raf = window.requestAnimationFrame(() => scrollToBottom(true));
+      return () => window.cancelAnimationFrame(raf);
+    }
+  }, [activeView, isSubmitting, messages.length, scrollToBottom]);
+
+  // Authoritative reactive subscription for ANY in-flight async turn.
+  // Survives first-thread router.replace() handoff, full page reloads, and thread switching.
+  let inFlightTurnId: string | null = null;
+  let inFlightThreadId: string | null = null;
+  let inFlightAudience: Audience = audience;
+  if (activeThreadId) {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m.role === "assistant" && m.streamPhase === "thinking" && m.turnId) {
+        inFlightTurnId = m.turnId;
+        inFlightThreadId = m.threadId ?? activeThreadId;
+        inFlightAudience = m.effectiveAudience ?? audience;
+        break;
+      }
+    }
+  }
+
+  React.useEffect(() => {
+    if (!inFlightTurnId || !inFlightThreadId) return;
+    let cancelled = false;
+    const seenSeqs = new Set<number>();
+    turnEventUnsubRef.current?.();
+    const unsub = subscribeTurnEvents(
+      workspaceId,
+      inFlightTurnId,
+      inFlightAudience,
+      {
+        onEvent: (evt) => {
+          if (cancelled) return;
+          if (typeof evt.seq === "number" && seenSeqs.has(evt.seq)) return;
+          if (typeof evt.seq === "number") seenSeqs.add(evt.seq);
+          if (!evt.label) return;
+          const cleanLabel = evt.label.replace(/…$/, "").trim();
+          if (!cleanLabel) return;
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.turnId !== inFlightTurnId || m.role !== "assistant") return m;
+              const prevStages = m.completedStages ?? [];
+              const prevActive = m.progressLabel?.replace(/…$/, "").trim();
+              const nextStages =
+                prevActive &&
+                prevActive !== cleanLabel &&
+                !prevStages.includes(prevActive)
+                  ? [...prevStages, prevActive]
+                  : prevStages;
+              return {
+                ...m,
+                streamPhase: "thinking",
+                progressLabel: cleanLabel,
+                completedStages: nextStages,
+              };
+            })
+          );
+        },
+        onDone: (_status, completedTurn) => {
+          if (cancelled) return;
+          turnEventUnsubRef.current = null;
+
+          // Instant zero-RTT path: server delivered the committed PersistedTurn on the SSE `done` frame!
+          if (
+            completedTurn &&
+            completedTurn.status !== "running" &&
+            completedTurn.status !== "queued"
+          ) {
+            const [, assistantMsg] = persistedTurnToMessages(completedTurn);
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.turnId === completedTurn.id && m.role === "assistant"
+                  ? assistantMsg
+                  : m
+              )
+            );
+            const turnTask =
+              completedTurn.result?.presentation?.task ?? completedTurn.result?.task ?? null;
+            const isNonWorkflow =
+              !completedTurn.result?.workflow &&
+              Boolean(turnTask && NON_WORKFLOW_TASKS.has(turnTask));
+            if (isNonWorkflow) {
+              workflowFetchSeqRef.current += 1;
+              setThreadWorkflow(null);
+              setSettledReceipts([]);
+              setLegacyRecoveryPreview(null);
+            } else if (completedTurn.result?.workflow !== undefined) {
+              const nextWf = completedTurn.result.workflow ?? null;
+              setThreadWorkflow(nextWf);
+              if (nextWf?.reviewId) setSelectedReviewId(nextWf.reviewId);
+              setLegacyRecoveryPreview(null);
+            } else {
+              void refreshThreadWorkflow(inFlightThreadId, inFlightAudience);
+            }
+            if (stickToBottomRef.current) {
+              window.requestAnimationFrame(() => scrollToBottom(true));
+            }
+            if (
+              completedTurn.result?.presentation?.blocks?.some((b) =>
+                b.type.startsWith("schedule_")
+              )
+            ) {
+              void queryClient.invalidateQueries({
+                queryKey: scheduleQueryKeys.all(userId, workspaceId),
+              });
+            }
+            return;
+          }
+
+          // Fallback path: refetch canonical thread with bounded retry if commit is still propagating
+          let attempts = 0;
+          const fetchCanonical = () => {
+            attempts += 1;
+            void getConversationThread(workspaceId, inFlightThreadId, inFlightAudience)
+              .then((threadDetail) => {
+                if (cancelled || activeThreadIdRef.current !== inFlightThreadId) return;
+                const target = threadDetail.turns.find((t) => t.id === inFlightTurnId);
+                if (
+                  target &&
+                  (target.status === "running" || target.status === "queued") &&
+                  attempts < 6
+                ) {
+                  window.setTimeout(fetchCanonical, 500);
+                  return;
+                }
+                const refreshed = threadDetail.turns.flatMap(persistedTurnToMessages);
+                setMessages(refreshed);
+                const latestTurn = threadDetail.turns.at(-1);
+                const latestTask =
+                  latestTurn?.result?.presentation?.task ?? latestTurn?.result?.task ?? null;
+                const latestIsNonWorkflow =
+                  !latestTurn?.result?.workflow &&
+                  Boolean(latestTask && NON_WORKFLOW_TASKS.has(latestTask));
+                if (latestIsNonWorkflow) {
+                  workflowFetchSeqRef.current += 1;
+                  setThreadWorkflow(null);
+                  setSettledReceipts([]);
+                  setLegacyRecoveryPreview(null);
+                } else {
+                  void refreshThreadWorkflow(inFlightThreadId, inFlightAudience);
+                }
+                if (stickToBottomRef.current) {
+                  window.requestAnimationFrame(() => scrollToBottom(true));
+                }
+                void queryClient.invalidateQueries({
+                  queryKey: scheduleQueryKeys.all(userId, workspaceId),
+                });
+              })
+              .catch(() => {
+                if (cancelled || activeThreadIdRef.current !== inFlightThreadId) return;
+                if (attempts < 3) {
+                  window.setTimeout(fetchCanonical, 800);
+                  return;
+                }
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.turnId === inFlightTurnId &&
+                    m.role === "assistant" &&
+                    m.streamPhase === "thinking"
+                      ? {
+                          ...m,
+                          streamPhase: "done",
+                          text: "Could not refresh the completed reply. Please reload or retry.",
+                          retryable: true,
+                        }
+                      : m
+                  )
+                );
+              });
+          };
+          fetchCanonical();
+        },
+      }
+    );
+    turnEventUnsubRef.current = unsub;
+    return () => {
+      cancelled = true;
+      unsub();
+      if (turnEventUnsubRef.current === unsub) {
+        turnEventUnsubRef.current = null;
+      }
+    };
+  }, [
+    inFlightAudience,
+    inFlightThreadId,
+    inFlightTurnId,
+    queryClient,
+    refreshThreadWorkflow,
+    scrollToBottom,
+    userId,
+    workspaceId,
+  ]);
 
   const copyClipboardSafely = React.useCallback(
     async (plain: string, label: string): Promise<boolean> => {
@@ -941,12 +1173,83 @@ export function WorkspaceClientView({
     };
   }, []);
 
+  // Per-turn ownership index for the active editable workflow control (Section 8).
+  // Replaces global workflowAnchorIndex:
+  //  - If a download_draft_pdf draft is already rendered as a per-turn TurnArtifactCard, NEVER render a duplicate panel!
+  //  - Bind active controls strictly to their ownerTurnId (or matching workflowId), NEVER to an unrelated lookup turn!
+  const activeWorkflowOwnerIndex = React.useMemo(() => {
+    if (!threadWorkflow && !legacyRecoveryPreview) return -1;
+    if (
+      threadWorkflow?.nextAction?.kind === "download_draft_pdf" &&
+      threadWorkflow.draftId
+    ) {
+      const alreadyOwnedByTurn = messages.some(
+        (m) =>
+          m.role === "assistant" &&
+          m.artifacts?.some((a) => a.draftVersionId === threadWorkflow.draftId)
+      );
+      if (alreadyOwnedByTurn) return -1;
+    }
+    if (threadWorkflow?.ownerTurnId) {
+      const idx = messages.findIndex(
+        (m) => m.role === "assistant" && m.turnId === threadWorkflow.ownerTurnId
+      );
+      if (idx !== -1) return idx;
+    }
+    if (threadWorkflow?.workflowId) {
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const m = messages[i];
+        if (
+          m.role === "assistant" &&
+          m.streamPhase !== "thinking" &&
+          m.workflow?.workflowId === threadWorkflow.workflowId
+        ) {
+          return i;
+        }
+      }
+    }
+    return -1;
+  }, [messages, threadWorkflow, legacyRecoveryPreview]);
+
+  const handleCancelTurn = React.useCallback(
+    async (turnId: string) => {
+      try {
+        await cancelConversationTurn(workspaceId, turnId);
+        turnEventUnsubRef.current?.();
+        turnEventUnsubRef.current = null;
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.turnId === turnId && m.role === "assistant"
+              ? {
+                  ...m,
+                  streamPhase: "done",
+                  text: m.text && m.text !== "Analyzing…" ? m.text : "Stopped.",
+                }
+              : m
+          )
+        );
+        setIsSubmitting(false);
+        showToast("Stopped response");
+      } catch (err) {
+        showToast(describeApiError(err, "Could not stop this turn."));
+      }
+    },
+    [workspaceId, showToast]
+  );
+
   const handleViewportScroll = () => {
     const el = scrollViewportRef.current;
     if (!el) return;
     const distanceFromBottom =
       el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = distanceFromBottom < 96;
+    if (
+      !nearBottom &&
+      typeof performance !== "undefined" &&
+      performance.now() < programmaticScrollUntilRef.current
+    ) {
+      return;
+    }
     stickToBottomRef.current = nearBottom;
     setStickToBottom(nearBottom);
   };
@@ -985,13 +1288,13 @@ export function WorkspaceClientView({
         minute: "2-digit",
       });
 
-      const optimisticUserId = `pending-user-${now}`;
-      const optimisticAssistantId = `pending-assistant-${now}`;
+      const clientRequestId = createClientRequestId("turn");
+      const optimisticUserId = `pending-user-${clientRequestId}`;
+      const optimisticAssistantId = `pending-assistant-${clientRequestId}`;
       const effectiveAud: Audience = audience;
+      const shouldAutoFollow = stickToBottomRef.current;
 
       setActiveView("chat");
-      stickToBottomRef.current = true;
-      setStickToBottom(true);
       setIsSubmitting(true);
       setMessages((prev) => [
         ...prev.filter((m) => m.id !== "msg-welcome"),
@@ -1000,6 +1303,7 @@ export function WorkspaceClientView({
           role: "user",
           timestamp: timeStr,
           text: effectivePrompt,
+          clientRequestId,
           effectiveAudience: effectiveAud,
         },
         {
@@ -1007,26 +1311,34 @@ export function WorkspaceClientView({
           role: "assistant",
           timestamp: timeStr,
           text: "",
+          clientRequestId,
           streamPhase: "thinking",
           progressLabel:
-            readyAttachments.length > 0
-              ? "Parsing attached RFQ and verifying catalog…"
-              : undefined,
+            readyAttachments.length > 0 ? "Reading RFQ" : "Analyzing",
+          completedStages: [],
           effectiveAudience: effectiveAud,
         },
       ]);
       setComposerText("");
       setAttachedFiles([]);
       setAttachMenuOpen(false);
-      window.requestAnimationFrame(() => window.requestAnimationFrame(() => scrollToBottom(true)));
+      // Preserve scroll position if user deliberately scrolled up; follow bottom only when already near bottom
+      if (shouldAutoFollow) {
+        window.requestAnimationFrame(() => {
+          scrollToBottom(true);
+          window.requestAnimationFrame(() => scrollToBottom(true));
+        });
+      }
 
       const isCreatingThread = !activeThreadId;
       try {
         const persisted = await submitConversationTurn(workspaceId, {
+          requestId: clientRequestId,
           threadId: activeThreadId ?? undefined,
           message: effectivePrompt,
           attachmentIds: readyAttachments.map((a) => a.attachmentId!),
           requestedAudience: effectiveAud,
+          async: true,
         });
 
         setActiveThreadId(persisted.threadId);
@@ -1039,9 +1351,20 @@ export function WorkspaceClientView({
         setActiveThreadMeta(ownerMeta);
 
         const renderedPair = persistedTurnToMessages(persisted).map((m) =>
-          m.role === "assistant" ? { ...m, animateTypewriter: true } : m
+          m.role === "assistant"
+            ? {
+                ...m,
+                animateTypewriter: false,
+                progressLabel:
+                  m.streamPhase === "thinking"
+                    ? readyAttachments.length > 0
+                      ? "Reading RFQ"
+                      : "Analyzing"
+                    : m.progressLabel,
+                completedStages: [],
+              }
+            : m
         );
-        // Paint verified answers, tables, and workflow actions immediately without synthetic reveal lag
         const nextRevealingId: string | null = null;
         setRevealingMsgId(null);
         const nextMessages = [
@@ -1052,45 +1375,12 @@ export function WorkspaceClientView({
         ];
         setMessages(nextMessages);
 
-        // Phase 7: Connect live SSE stream with automatic bounded polling fallback for in-flight turns
-        if (persisted.status === "queued" || persisted.status === "running") {
-          turnEventUnsubRef.current?.();
-          turnEventUnsubRef.current = subscribeTurnEvents(
-            workspaceId,
-            persisted.id,
-            effectiveAud,
-            {
-              onEvent: (evt) => {
-                if (!evt.label) return;
-                setMessages((prev) =>
-                  prev.map((m) =>
-                    m.turnId === persisted.id && m.role === "assistant"
-                      ? { ...m, streamPhase: "thinking", progressLabel: evt.label }
-                      : m,
-                  ),
-                );
-              },
-              onDone: () => {
-                turnEventUnsubRef.current = null;
-                void getConversationThread(workspaceId, persisted.threadId, effectiveAud)
-                  .then((threadDetail) => {
-                    const refreshed = threadDetail.turns.flatMap(persistedTurnToMessages);
-                    setMessages(refreshed);
-                    void refreshThreadWorkflow(persisted.threadId, effectiveAud);
-                    void queryClient.invalidateQueries({
-                      queryKey: scheduleQueryKeys.all(userId, workspaceId),
-                    });
-                  })
-                  .catch(() => undefined);
-              },
-            },
-          );
-        }
-
         if (isCreatingThread) {
           saveWarmThreadHandoff({
+            userId,
             workspaceId,
             threadId: persisted.threadId,
+            audience: effectiveAud,
             messages: nextMessages,
             revealingMsgId: nextRevealingId,
             workflow: persisted.result?.workflow ?? null,
@@ -1098,29 +1388,30 @@ export function WorkspaceClientView({
           });
           router.replace(`${baseRoute}/c/${encodeURIComponent(persisted.threadId)}`);
         } else {
-          window.requestAnimationFrame(() => {
-            const latestNode = scrollViewportRef.current?.querySelector<HTMLElement>(
-              '[data-latest-assistant="true"]'
-            );
-            if (latestNode) {
-              latestNode.scrollIntoView({ behavior: "smooth", block: "nearest" });
-            } else {
+          if (stickToBottomRef.current) {
+            window.requestAnimationFrame(() => {
               scrollToBottom(true);
-            }
-          });
+            });
+          }
           const turnTask = persisted.result?.presentation?.task ?? persisted.result?.task ?? null;
           const isNonWorkflowTurn = Boolean(turnTask && NON_WORKFLOW_TASKS.has(turnTask));
           if (isNonWorkflowTurn && !persisted.result?.workflow) {
-            // Social / help / Q&A / email turns must NEVER surface or resurrect an earlier quote panel
+            // Social / help / Q&A / email / lookup turns must NEVER surface or resurrect an earlier quote panel
             workflowFetchSeqRef.current += 1;
             setThreadWorkflow(null);
             setSettledReceipts([]);
             setLegacyRecoveryPreview(null);
-          } else {
+          } else if (persisted.status !== "queued" && persisted.status !== "running") {
             if (persisted.result?.workflow !== undefined) {
-              setThreadWorkflow(persisted.result.workflow ?? null);
-              if (persisted.result.workflow?.reviewId) {
-                setSelectedReviewId(persisted.result.workflow.reviewId);
+              const nextWf = persisted.result.workflow ?? null;
+              setThreadWorkflow((prevWf) => {
+                if (nextWf?.workflowId !== prevWf?.workflowId) {
+                  setSettledReceipts([]);
+                }
+                return nextWf;
+              });
+              if (nextWf?.reviewId) {
+                setSelectedReviewId(nextWf.reviewId);
               }
               setLegacyRecoveryPreview(null);
             }
@@ -1949,135 +2240,134 @@ export function WorkspaceClientView({
                   </motion.section>
                 ) : activeView === "chat" ? (
                   <>
-                    {messages.map((msg, msgIndex) =>
-                      msg.role === "user" ? (
-                        <motion.div
-                          key={msg.id}
-                          initial={{ opacity: 0, y: 10 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          transition={{ duration: 0.28 }}
-                          className={styles.userMessageRow}
-                        >
-                          <div className={styles.userMetaStrip}>
-                            <div className={styles.messageMicroActions}>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setComposerText(msg.text);
-                                  showToast("Loaded prompt into composer");
-                                }}
-                                className={styles.microIconBtn}
-                                aria-label="Edit prompt"
-                              >
-                                <Edit2 size={13} aria-hidden="true" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handlePinMessage(msg.id)}
-                                className={`${styles.microIconBtn} ${
-                                  msg.pinned ? styles.microIconBtnPinned : ""
-                                }`}
-                                aria-label="Pin prompt"
-                              >
-                                <Pin size={13} aria-hidden="true" />
-                              </button>
+                    {messages.map((msg, msgIndex) => (
+                      <React.Fragment key={msg.id}>
+                        {msg.role === "user" ? (
+                          <motion.div
+                            initial={{ opacity: 0, y: 10 }}
+                            animate={{ opacity: 1, y: 0 }}
+                            transition={{ duration: 0.28 }}
+                            className={styles.userMessageRow}
+                          >
+                            <div className={styles.userMetaStrip}>
+                              <div className={styles.messageMicroActions}>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setComposerText(msg.text);
+                                    showToast("Loaded prompt into composer");
+                                  }}
+                                  className={styles.microIconBtn}
+                                  aria-label="Edit prompt"
+                                >
+                                  <Edit2 size={13} aria-hidden="true" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handlePinMessage(msg.id)}
+                                  className={`${styles.microIconBtn} ${
+                                    msg.pinned ? styles.microIconBtnPinned : ""
+                                  }`}
+                                  aria-label="Pin prompt"
+                                >
+                                  <Pin size={13} aria-hidden="true" />
+                                </button>
+                              </div>
+                              <span className={styles.senderRoleTag}>
+                                <span
+                                  className={styles.senderRoleDot}
+                                  aria-hidden="true"
+                                />
+                                You
+                              </span>
+                              <span className={styles.messageMetaTime}>
+                                · {msg.timestamp}
+                              </span>
                             </div>
-                            <span className={styles.senderRoleTag}>
-                              <span
-                                className={styles.senderRoleDot}
-                                aria-hidden="true"
-                              />
-                              You
-                            </span>
-                            <span className={styles.messageMetaTime}>
-                              · {msg.timestamp}
-                            </span>
-                          </div>
-                          <div className={styles.userBubbleWrap}>
-                            <p className={styles.userText}>{msg.text}</p>
-                          </div>
-                        </motion.div>
-                      ) : (
-                        <WorkspaceAssistantTurn
-                          key={msg.id}
-                          msg={msg}
-                          msgIndex={msgIndex}
-                          isLatestAssistant={msgIndex === messages.length - 1}
-                          isCurrentlyRevealing={revealingMsgId === msg.id}
-                          onRevealComplete={(id) => {
-                            setRevealingMsgId((cur) => (cur === id ? null : cur));
-                            followTypewriterScroll();
-                          }}
-                          onLineReveal={followTypewriterScroll}
-                          companyName={companyName}
-                          workspaceId={workspaceId}
-                          activeThreadId={activeThreadId}
-                          audience={audience}
-                          isSubmitting={isSubmitting}
-                          isReadOnlyThread={isReadOnlyThread}
-                          userId={userId}
-                          selectedReviewId={selectedReviewId}
-                          onReviewCreated={(reviewId) => {
-                            setSelectedReviewId(reviewId);
-                            router.push(`${rfqsRoute}?tab=reviews&reviewId=${encodeURIComponent(reviewId)}`);
-                          }}
-                          onQuoteStarted={(reviewId, wf) => {
-                            setSelectedReviewId(reviewId);
-                            setThreadWorkflow(wf);
-                            setLegacyRecoveryPreview(null);
-                            window.requestAnimationFrame(() =>
-                              window.requestAnimationFrame(() => scrollToBottom(true))
-                            );
-                          }}
-                          onInspectEvidence={(eid) => setInspectEvidenceId(eid)}
-                          onPendingAction={handleWorkflowPendingAction}
-                          onToast={showToast}
-                          onCopyClipboard={copyClipboardSafely}
-                          onSubmitPrompt={submitPrompt}
-                          onRetryTurn={(turnId, id) => void handleRetryTurn(turnId, id)}
-                          onLoadComposerPrompt={(prompt, toastMsg) => {
-                            setComposerText(prompt);
-                            showToast(toastMsg);
-                          }}
-                          onToggleAlarmChannel={handleToggleAlarmChannel}
-                          scheduleCallbacks={scheduleCallbacks}
-                          onConfirmationDecision={(id, decision) =>
-                            handleConfirmationDecision(id, decision)
-                          }
-                          onRestoreCheckpoint={(idx) => handleRestoreCheckpoint(idx)}
-                          onRegenerateTurn={(idx) => handleRegenerateTurn(idx)}
-                          onSaveCheckpoint={(id) => handleSaveCheckpoint(id)}
-                          onFeedback={(id, vote) => handleFeedback(id, vote)}
-                        />
-                      )
-                    )}
-
-                    {/* Backend-driven Active Workflow Panel (only mounts active nextAction, settled receipts, or read-only legacy recovery) */}
-                    {activeThreadId &&
-                    (threadWorkflow ||
-                      settledReceipts.length > 0 ||
-                      legacyRecoveryPreview) ? (
-                      <WorkflowActionPanel
-                        userId={userId}
-                        workspaceId={workspaceId}
-                        threadId={activeThreadId}
-                        audience={audience}
-                        readOnly={isReadOnlyThread}
-                        workflow={threadWorkflow}
-                        settledReceipts={settledReceipts}
-                        legacyRecoveryPreview={legacyRecoveryPreview}
-                        onWorkflowUpdated={(next, review) => {
-                          setThreadWorkflow(next);
-                          if (review?.id) setSelectedReviewId(review.id);
-                          setLegacyRecoveryPreview(null);
-                          void refreshThreadWorkflow(activeThreadId, audience);
-                        }}
-                        onDismissLegacyRecovery={() => setLegacyRecoveryPreview(null)}
-                        onInspectEvidence={(eid) => setInspectEvidenceId(eid)}
-                        onPendingAction={handleWorkflowPendingAction}
-                        onToast={showToast}
-                      />
-                    ) : null}
+                            <div className={styles.userBubbleWrap}>
+                              <p className={styles.userText}>{msg.text}</p>
+                            </div>
+                          </motion.div>
+                        ) : (
+                          <WorkspaceAssistantTurn
+                            msg={msg}
+                            msgIndex={msgIndex}
+                            isLatestAssistant={msgIndex === messages.length - 1}
+                            isCurrentlyRevealing={revealingMsgId === msg.id}
+                            onRevealComplete={(id) => {
+                              setRevealingMsgId((cur) => (cur === id ? null : cur));
+                              followTypewriterScroll();
+                            }}
+                            onLineReveal={followTypewriterScroll}
+                            companyName={companyName}
+                            workspaceId={workspaceId}
+                            activeThreadId={activeThreadId}
+                            audience={audience}
+                            isSubmitting={isSubmitting}
+                            isReadOnlyThread={isReadOnlyThread}
+                            userId={userId}
+                            selectedReviewId={selectedReviewId}
+                            onReviewCreated={(reviewId) => {
+                              setSelectedReviewId(reviewId);
+                              router.push(`${rfqsRoute}?tab=reviews&reviewId=${encodeURIComponent(reviewId)}`);
+                            }}
+                            onQuoteStarted={(reviewId, wf) => {
+                              setSelectedReviewId(reviewId);
+                              setThreadWorkflow(wf);
+                              setLegacyRecoveryPreview(null);
+                              window.requestAnimationFrame(() =>
+                                window.requestAnimationFrame(() => scrollToBottom(true))
+                              );
+                            }}
+                            onInspectEvidence={(eid) => setInspectEvidenceId(eid)}
+                            onPendingAction={handleWorkflowPendingAction}
+                            onToast={showToast}
+                            onCopyClipboard={copyClipboardSafely}
+                            onSubmitPrompt={submitPrompt}
+                            onCancelTurn={(turnId) => void handleCancelTurn(turnId)}
+                            onRetryTurn={(turnId, id) => void handleRetryTurn(turnId, id)}
+                            onLoadComposerPrompt={(prompt, toastMsg) => {
+                              setComposerText(prompt);
+                              showToast(toastMsg);
+                            }}
+                            onToggleAlarmChannel={handleToggleAlarmChannel}
+                            scheduleCallbacks={scheduleCallbacks}
+                            onConfirmationDecision={(id, decision) =>
+                              handleConfirmationDecision(id, decision)
+                            }
+                            onRestoreCheckpoint={(idx) => handleRestoreCheckpoint(idx)}
+                            onRegenerateTurn={(idx) => handleRegenerateTurn(idx)}
+                            onSaveCheckpoint={(id) => handleSaveCheckpoint(id)}
+                            onFeedback={(id, vote) => handleFeedback(id, vote)}
+                          />
+                        )}
+                        {/* Per-turn workflow ownership: mount active editable controls strictly under their owning reply turn */}
+                        {msgIndex === activeWorkflowOwnerIndex &&
+                        activeThreadId &&
+                        (threadWorkflow || legacyRecoveryPreview) ? (
+                          <WorkflowActionPanel
+                            userId={userId}
+                            workspaceId={workspaceId}
+                            threadId={activeThreadId}
+                            audience={audience}
+                            readOnly={isReadOnlyThread}
+                            workflow={threadWorkflow}
+                            settledReceipts={settledReceipts}
+                            legacyRecoveryPreview={legacyRecoveryPreview}
+                            onWorkflowUpdated={(next, review) => {
+                              setThreadWorkflow(next);
+                              if (review?.id) setSelectedReviewId(review.id);
+                              setLegacyRecoveryPreview(null);
+                              void refreshThreadWorkflow(activeThreadId, audience);
+                            }}
+                            onDismissLegacyRecovery={() => setLegacyRecoveryPreview(null)}
+                            onInspectEvidence={(eid) => setInspectEvidenceId(eid)}
+                            onPendingAction={handleWorkflowPendingAction}
+                            onToast={showToast}
+                          />
+                        ) : null}
+                      </React.Fragment>
+                    ))}
 
                     {workflowPending ? (
                       <div

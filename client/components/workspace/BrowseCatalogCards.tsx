@@ -361,7 +361,7 @@ export function BrowseCatalogCards({
                 data-testid="browse-select-all-btn"
                 className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-indigo-400 hover:text-[var(--text-primary)]"
               >
-                {allSelected ? "Deselect all" : "Select all"}
+                {allSelected ? "Deselect page" : "Select visible page"}
               </button>
             ) : null}
             <button

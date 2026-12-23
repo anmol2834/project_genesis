@@ -22,7 +22,7 @@ import { inventorySpreadsheet } from '../../knowledge/parsing/spreadsheet.js';
 import type { InventoryRegion } from '../../knowledge/parsing/types.js';
 import { normalizeIdentifierCode } from '../../knowledge/services/knowledge-retrieval.service.js';
 import { extractQuantity, extractSkuRefs } from '../../conversations/services/request-parser.service.js';
-import { isAddressLikeLine } from '../../conversations/domain/commercial-source-parser.js';
+import { isAddressLikeLine, parseCommercialMessage } from '../../conversations/domain/commercial-source-parser.js';
 import { extractRfqDocumentIntelligence, type RfqDocumentIntelligence } from '../rfq-document-intelligence.js';
 
 export interface ParsedRfqLine {
@@ -66,6 +66,22 @@ const QTY_HEADER_RE = /\b(qty|quantity|nos|units?|count|volume|order[\s_-]?qty|r
 const UNIT_HEADER_RE = /\b(uom|unit|measure)\b/i;
 const TIER_HEADER_RE = /\b(tier|price[\s_-]?list|segment|buyer[\s_-]?type|channel|dealer|wholesale|retail)\b/i;
 const NOTES_HEADER_RE = /\b(notes?|remarks?|condition|spec|delivery|location)\b/i;
+
+const PDF_BOILERPLATE_LINE_RE =
+  /^(?:(?:rfq\s*(?:no|number|ref|date)|ref(?:erence)?\s*(?:no|number)?|quote\s*ref|enquiry\s*(?:no|date)|inquiry\s*(?:no|date)|date|dated|gstin|gst\s*no|pan\s*no|cin|tan|vat\s*(?:id|no)|tax\s*id|phone|tel(?:ephone)?|mob(?:ile)?|contact|email|e-mail|web(?:site)?|subject|attn|kind\s*attn|to|from|ship\s*to|bill\s*to|delivery\s*address|billing\s*address|payment\s*terms|validity)\s*[:#-]|page\s+\d+\s*(?:of\s+\d+)?$|dear\s+(?:sir|madam|team)\b|thank(?:s|\s+you)\b|(?:warm|best|kind)\s+regards\b|yours\s+(?:sincerely|faithfully|truly)\b|authorized\s+signatory\b|terms\s*(?:&|and)\s*conditions\b|(?:sub[\s-]?total|grand\s+total|net\s+total|total\s+(?:amount|value|payable))\b)/i;
+
+const SECTION_HEADING_PREFIX_RE =
+  /^(?:section|phase|floor|level|building|block|tower|wing|zone|package|category|group|part|area|location|annexure|schedule)\b/i;
+
+function isDocumentBoilerplateLine(rawLine: string): boolean {
+  const trimmed = rawLine.trim();
+  if (!trimmed) return true;
+  if (!PDF_BOILERPLATE_LINE_RE.test(trimmed)) return false;
+  // Never drop a line if it carries a real SKU code or an explicit item quantity
+  if (extractSkuRefs(trimmed).length > 0) return false;
+  if (extractQuantity(trimmed) !== null) return false;
+  return true;
+}
 
 function computeGroupKey(
   code: string | null,
@@ -199,9 +215,9 @@ export class RfqParserService {
             .map((l) => l.trim())
             .filter((l) => l.length >= 3);
           rawLines.forEach((rawLine, idx) => {
-            // Skip pure boilerplate headings and repeated street/postal address headers
+            // Skip pure boilerplate headings, document metadata lines, and repeated street/postal address headers
             if (p.kind === 'heading' && rawLines.length === 1) return;
-            if (isAddressLikeLine(rawLine)) return;
+            if (isAddressLikeLine(rawLine) || isDocumentBoilerplateLine(rawLine)) return;
             const subParts = this.splitMultiDemandLine(rawLine);
             subParts.forEach((part, subIdx) => {
               const skus = extractSkuRefs(part);
@@ -248,21 +264,24 @@ export class RfqParserService {
               const ocrAmbiguous = lowConfidence || looksHandwrittenAmbiguous;
               if (ocrAmbiguous) ambiguousDigitLines += 1;
               pushLine({
-                lineKey: `ocr:l${idx + 1}`,
+                lineKey: `ocr:p${ocrLine.page ?? unreadableRegions[0]?.page ?? 1}:l${idx + 1}`,
                 sheetName: null,
-                pageNumber: unreadableRegions[0]?.page ?? 1,
+                pageNumber: ocrLine.page ?? unreadableRegions[0]?.page ?? 1,
                 rowOrdinal: idx + 1,
                 rawText: cleaned,
                 extractedCode: skus[0] ?? null,
                 extractedDescription: cleaned,
-                // Never guess a critical handwritten quantity when OCR confidence is ambiguous!
-                quantity: ocrAmbiguous ? null : qty,
+                // Never guess a critical handwritten quantity when OCR confidence is ambiguous or missing!
+                quantity: ocrAmbiguous || ocrLine.confidence <= 0 ? null : qty,
                 unit: null,
                 requestedTier: null,
                 sharedHeading: isImageFormat ? 'OCR Image Extracted' : 'OCR Extracted',
                 conditions: {
                   ocrConfidence: ocrLine.confidence,
-                  ...(ocrAmbiguous ? { ocrAmbiguous: true, needsHumanReview: true, rawOcrQuantityCandidate: qty } : {}),
+                  ...(ocrLine.geometry ? { ocrGeometry: ocrLine.geometry } : {}),
+                  ...(ocrAmbiguous || ocrLine.confidence <= 0
+                    ? { ocrAmbiguous: true, needsHumanReview: true, rawOcrQuantityCandidate: qty }
+                    : {}),
                 },
               });
             });
@@ -352,16 +371,19 @@ export class RfqParserService {
       }
 
       // Single-cell section heading row inside a multi-column BOQ/RFQ table (e.g. "SECTION A: ELECTRICAL")
-      // Never treat a 1-column description list or a row containing an order quantity ("Sensor tap 2 qty") as a heading!
-      if (
-        cols.length > 1 &&
-        nonEmpty.length === 1 &&
-        nonEmpty[0].display.length <= 100 &&
-        !/\d{3,}/.test(nonEmpty[0].display) &&
-        !codeCol &&
-        extractQuantity(nonEmpty[0].display) === null
-      ) {
-        currentSharedHeading = nonEmpty[0].display.trim();
+      // Works even when a SKU/Code column exists, provided the cell is NOT a SKU code and has NO order quantity!
+      const onlyCellText = nonEmpty.length === 1 ? nonEmpty[0].display.trim() : '';
+      const looksLikeSectionBanner =
+        Boolean(onlyCellText) &&
+        onlyCellText.length <= 100 &&
+        !/\d{3,}/.test(onlyCellText) &&
+        extractSkuRefs(onlyCellText).length === 0 &&
+        extractQuantity(onlyCellText) === null &&
+        (!codeCol ||
+          SECTION_HEADING_PREFIX_RE.test(onlyCellText) ||
+          (onlyCellText === onlyCellText.toUpperCase() && /[A-Z]{3,}/.test(onlyCellText) && !/\d/.test(onlyCellText)));
+      if (cols.length > 1 && nonEmpty.length === 1 && looksLikeSectionBanner) {
+        currentSharedHeading = onlyCellText;
         continue;
       }
 
@@ -383,22 +405,79 @@ export class RfqParserService {
       const fallbackDesc = rawDesc || rawCode || rawText;
       if (!fallbackDesc) continue;
 
-      // Multi-demand row split when a single cell contains " + " or " ; " separating two explicit items
+      // Multi-demand row split:
+      // 1) If no explicit code column and commercial parser detects >= 2 SKUs in a single cell
+      //    (e.g. "AX-01 and BX-02 each 10 quantities", "AX-01 + BX-02"), preserve EVERY SKU and its scoped quantity!
+      const parsedCell = !rawCode ? parseCommercialMessage(fallbackDesc) : null;
+      const parsedRowQty = rawQty ? parseQuantity(rawQty) : null;
+      const rowQtyNumeric =
+        parsedRowQty && (parsedRowQty.state === 'value' || parsedRowQty.state === 'zero')
+          ? parsedRowQty.numeric
+          : null;
+      const hasUnparsedRawQty = Boolean(rawQty && rawQty !== '-' && rawQty !== '—' && rowQtyNumeric === null);
+
+      if (parsedCell && parsedCell.lines.length >= 2) {
+        const hasAnyPerItemQty = parsedCell.lines.some((l) => l.quantity !== null);
+        parsedCell.lines.forEach((scopedLine, subIdx) => {
+          // NEVER blindly duplicate a single row-level Qty (e.g. 20 beside "AX-01 + BX-02") onto every split line!
+          const isAmbiguousSharedRowQty = !hasAnyPerItemQty && rowQtyNumeric !== null;
+          const conditions: Record<string, unknown> = {};
+          if (rawNotes) conditions.notes = rawNotes;
+          if (hasMissingFormula) {
+            conditions.staleOrMissingFormula = true;
+            conditions.needsHumanReview = true;
+          }
+          if (isAmbiguousSharedRowQty) {
+            conditions.sharedRowQuantity = rowQtyNumeric;
+            conditions.needsAllocation = true;
+            conditions.needsHumanReview = true;
+          }
+          if (hasUnparsedRawQty && !scopedLine.quantity) {
+            conditions.unparsedQuantityRaw = rawQty;
+            conditions.needsHumanReview = true;
+          }
+          pushLine({
+            lineKey: `${region.sheetName ?? region.key}:r${row.sourceRow}:${subIdx + 1}`,
+            sheetName: region.sheetName,
+            pageNumber: null,
+            rowOrdinal: row.sourceRow,
+            rawText,
+            extractedCode: scopedLine.sku,
+            extractedDescription: scopedLine.rawSegment || scopedLine.sku,
+            quantity: scopedLine.quantity,
+            unit: scopedLine.unit || rawUnit || parsedRowQty?.unit || null,
+            requestedTier: rawTier || null,
+            sharedHeading: currentSharedHeading,
+            conditions,
+          });
+        });
+        continue;
+      }
+
+      // 2) Fallback multi-demand row split when a single cell contains " + " or " ; " separating plain-text items
       const demandParts = !rawCode ? this.splitMultiDemandLine(fallbackDesc) : [fallbackDesc];
 
       demandParts.forEach((part, subIdx) => {
-        const parsedQty = rawQty ? parseQuantity(rawQty) : null;
-        const qtyStr =
-          parsedQty && (parsedQty.state === 'value' || parsedQty.state === 'zero')
-            ? parsedQty.numeric
-            : extractQuantity(part);
-        const unitStr = rawUnit || parsedQty?.unit || null;
+        const partOwnQty = extractQuantity(part);
+        // Never duplicate a single shared row-level Qty across multiple split items!
+        const isAmbiguousSharedRowQty = demandParts.length > 1 && partOwnQty === null && rowQtyNumeric !== null;
+        const qtyStr = isAmbiguousSharedRowQty ? null : (rowQtyNumeric ?? partOwnQty);
+        const unitStr = rawUnit || parsedRowQty?.unit || null;
         const inferredSkus = rawCode ? [normalizeIdentifierCode(rawCode)] : extractSkuRefs(part);
 
         const conditions: Record<string, unknown> = {};
         if (rawNotes) conditions.notes = rawNotes;
         if (hasMissingFormula) {
           conditions.staleOrMissingFormula = true;
+          conditions.needsHumanReview = true;
+        }
+        if (isAmbiguousSharedRowQty) {
+          conditions.sharedRowQuantity = rowQtyNumeric;
+          conditions.needsAllocation = true;
+          conditions.needsHumanReview = true;
+        }
+        if (hasUnparsedRawQty && !qtyStr) {
+          conditions.unparsedQuantityRaw = rawQty;
           conditions.needsHumanReview = true;
         }
 

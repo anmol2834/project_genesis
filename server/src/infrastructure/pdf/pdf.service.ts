@@ -1,10 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { Inject, Injectable, Logger, type OnModuleDestroy } from '@nestjs/common';
+import { Inject, Injectable, Logger, type OnApplicationBootstrap, type OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { type Browser, chromium } from 'playwright';
 
-let cachedFontCss: string | null = null;
+let cachedLatinFontCss: string | null = null;
+let cachedDevanagariFontCss: string | null = null;
+const DEVANAGARI_RE = /[\u0900-\u097F]/;
 
 export interface PdfRenderOptions {
   landscape?: boolean;
@@ -23,11 +25,7 @@ export interface PdfRenderResult {
   browserReused: boolean;
 }
 
-export function getBundledFontFaceCss(): string {
-  if (cachedFontCss !== null) {
-    return cachedFontCss;
-  }
-
+function loadFontFaceCss(files: string[]): string {
   const fontDir = resolve(
     process.cwd(),
     'node_modules',
@@ -35,26 +33,35 @@ export function getBundledFontFaceCss(): string {
     'noto-sans',
     'files',
   );
-  const files = [
-    'noto-sans-latin-400-normal.woff2',
-    'noto-sans-latin-700-normal.woff2',
-    'noto-sans-devanagari-400-normal.woff2',
-    'noto-sans-devanagari-700-normal.woff2',
-  ];
-
-  const blocks = files.map((fileName) => {
-    const weight = fileName.includes('-700-') ? '700' : '400';
-    const b64 = readFileSync(resolve(fontDir, fileName)).toString('base64');
-    return `@font-face {
+  return files
+    .map((fileName) => {
+      const weight = fileName.includes('-700-') ? '700' : '400';
+      const b64 = readFileSync(resolve(fontDir, fileName)).toString('base64');
+      return `@font-face {
   font-family: 'Noto Sans';
   font-style: normal;
   font-weight: ${weight};
   src: url('data:font/woff2;base64,${b64}') format('woff2');
 }`;
-  });
+    })
+    .join('\n');
+}
 
-  cachedFontCss = blocks.join('\n');
-  return cachedFontCss;
+export function getBundledFontFaceCss(includeDevanagari = true): string {
+  if (cachedLatinFontCss === null) {
+    cachedLatinFontCss = loadFontFaceCss([
+      'noto-sans-latin-400-normal.woff2',
+      'noto-sans-latin-700-normal.woff2',
+    ]);
+  }
+  if (!includeDevanagari) return cachedLatinFontCss;
+  if (cachedDevanagariFontCss === null) {
+    cachedDevanagariFontCss = loadFontFaceCss([
+      'noto-sans-devanagari-400-normal.woff2',
+      'noto-sans-devanagari-700-normal.woff2',
+    ]);
+  }
+  return `${cachedLatinFontCss}\n${cachedDevanagariFontCss}`;
 }
 
 /** Fast, dependency-free PDF page count extraction from generated Chromium PDF bytes. */
@@ -65,7 +72,7 @@ export function countPdfPages(pdf: Buffer): number {
 }
 
 @Injectable()
-export class PdfService implements OnModuleDestroy {
+export class PdfService implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly logger = new Logger(PdfService.name);
   private browser: Browser | null = null;
   private browserLaunchPromise: Promise<Browser> | null = null;
@@ -78,6 +85,24 @@ export class PdfService implements OnModuleDestroy {
   constructor(
     @Inject(ConfigService) private readonly configService: ConfigService,
   ) {}
+
+  onApplicationBootstrap(): void {
+    // Pre-warm headless Chromium asynchronously after boot so the VERY FIRST PDF render
+    // takes ~300-500ms instead of paying a 2-3s cold browser launch during a live user turn.
+    if (process.env.VITEST || process.env.NODE_ENV === 'test' || process.env.PROXIPILOT_PREWARM_PDF === 'false') {
+      return;
+    }
+    const timer = setTimeout(() => {
+      void this.getSupervisedBrowser()
+        .then(() => {
+          this.logger.log('Playwright Chromium pre-warmed for fast PDF rendering');
+        })
+        .catch((err: unknown) => {
+          this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Chromium pre-warm skipped');
+        });
+    }, 1500);
+    timer.unref?.();
+  }
 
   private async acquireSlot(): Promise<void> {
     if (this.activePages < this.maxConcurrentPages) {
@@ -150,7 +175,7 @@ export class PdfService implements OnModuleDestroy {
   async renderHtmlToPdfDetailed(htmlBody: string, options?: PdfRenderOptions): Promise<PdfRenderResult> {
     const startedAt = Date.now();
     const timeoutMs = options?.timeoutMs ?? this.configService.get<number>('ai.pdfRenderTimeoutMs', 20_000);
-    const fontCss = getBundledFontFaceCss();
+    const fontCss = getBundledFontFaceCss(DEVANAGARI_RE.test(htmlBody));
     const isFullDoc = /^\s*<!doctype\s+html/i.test(htmlBody) || /^\s*<html/i.test(htmlBody);
     const documentHtml = isFullDoc
       ? htmlBody.replace('</head>', `<style>${fontCss}</style></head>`)
@@ -198,7 +223,7 @@ export class PdfService implements OnModuleDestroy {
 
       const page = await context.newPage();
       page.setDefaultTimeout(timeoutMs);
-      await page.setContent(documentHtml, { waitUntil: 'load', timeout: timeoutMs });
+      await page.setContent(documentHtml, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
       // Wait for bundled Latin & Devanagari fonts to finish decoding (using CSS Font Loading API via setTimeout tick since JS is disabled)
       const pdfBytes = await page.pdf({
         format: options?.format ?? 'A4',

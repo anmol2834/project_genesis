@@ -27,6 +27,7 @@ import {
   isPlaceholderTaxIdValue,
   normalizePreserveLines,
   parseCommercialMessage,
+  splitPlainOfferingRequirements,
 } from '../domain/commercial-source-parser.js';
 import type {
   AnswerLanguage,
@@ -248,6 +249,93 @@ export function extractQuoteEditCommand(text: string): QuoteEditCommandIntent | 
     }
   }
 
+  // 1b) Remove item on active quote: "Remove this product", "Remove line 2", "Delete DSDR0100"
+  if (/^\s*(?:please\s+|pls\s+)?(?:remove|delete|drop|exclude|hata\s+do|hatado|nikal\s+do)\b/i.test(norm)) {
+    const skus = extractSkuRefs(norm);
+    let targetOrd: number | null = null;
+    for (const [pattern, idx] of ORDINAL_PATTERNS) {
+      if (pattern.test(norm)) {
+        targetOrd = idx;
+        break;
+      }
+    }
+    if (targetOrd === null) {
+      const lineNum = /\b(?:line|item|row|product|#)\s*(\d+)\b/i.exec(norm);
+      if (lineNum?.[1]) targetOrd = Number(lineNum[1]);
+    }
+    const isThisRef = /\b(?:this|that|it|current|above|last)\b/i.test(norm);
+    if (skus.length === 1) {
+      return { kind: 'remove_item', targetCode: skus[0] };
+    }
+    if (targetOrd !== null) {
+      return { kind: 'remove_item', targetOrdinal: targetOrd };
+    }
+    if (isThisRef) {
+      return { kind: 'remove_item', focusedLine: true };
+    }
+  }
+
+  // 2a-0) Direct "#ordinal qty" / "row 6 is 8" / "#3 5, #6 8, #10 12" partial or batch quantity replies (Section 5.3)
+  const hashOrdinalUpdates: Array<{ ordinal: number; quantity: string; unit?: string | null }> = [];
+  const hashPairRe =
+    /(?:^|[\s,;])(?:#\s*(\d{1,4})|\b(?:row|line|item)\s*#?\s*(\d{1,4}))\s*(?:is|are|=|:|-|to|qty|quantity)?\s*(\d[\d,]*(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty)(?:\s*(units?|pcs?|pieces?|nos?|sets?|boxes?|packs?|nag|hours?|hrs?|days?))?(?=\s*(?:[,;.]|$|\band\b))/gi;
+  for (const hm of norm.matchAll(hashPairRe)) {
+    const ord = Number(hm[1] ?? hm[2]);
+    const rawVal = (hm[3] ?? '').toLowerCase();
+    const mapped = NUMBER_WORDS[rawVal] ?? parseIndianNumberExpression(rawVal);
+    if (ord >= 1 && mapped && new Decimal(mapped).greaterThan(0)) {
+      hashOrdinalUpdates.push({
+        ordinal: ord,
+        quantity: mapped,
+        unit: hm[4]?.toLowerCase() ?? null,
+      });
+    }
+  }
+  if (hashOrdinalUpdates.length > 0 && extractSkuRefs(norm).length === 0) {
+    if (hashOrdinalUpdates.length === 1) {
+      return {
+        kind: 'update_quantity',
+        targetOrdinal: hashOrdinalUpdates[0].ordinal,
+        newQuantity: hashOrdinalUpdates[0].quantity,
+        unit: hashOrdinalUpdates[0].unit ?? null,
+        ordinalUpdates: hashOrdinalUpdates,
+      };
+    }
+    return {
+      kind: 'update_quantity',
+      ordinalUpdates: hashOrdinalUpdates,
+    };
+  }
+
+  // 2a-1) Relative missing-list quantity reply ("first two 5 each, last one 12")
+  if (
+    extractSkuRefs(norm).length === 0 &&
+    /\bfirst\s+(?:one|two|three|four|five|\d+)\b/i.test(norm) &&
+    /\blast\s+(?:one|two|three|four|five|\d+)\b/i.test(norm)
+  ) {
+    const firstM =
+      /\bfirst\s+(one|two|three|four|five|\d+)\s*(?:items?|rows?|lines?|ones?)?\s*(?:to|as|at|is|=)?\s*(\d[\d,]*(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty)(?:\s*(units?|pcs?|pieces?|nos?))?(?:\s+each)?\b/i.exec(
+        norm,
+      );
+    const lastM =
+      /\blast\s+(one|two|three|four|five|\d+)\s*(?:items?|rows?|lines?|ones?)?\s*(?:to|as|at|is|=)?\s*(\d[\d,]*(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty)(?:\s*(units?|pcs?|pieces?|nos?))?(?:\s+each)?\b/i.exec(
+        norm,
+      );
+    const fCnt = firstM ? Number(NUMBER_WORDS[firstM[1].toLowerCase()] ?? firstM[1]) : 0;
+    const fQty = firstM ? (NUMBER_WORDS[firstM[2].toLowerCase()] ?? parseIndianNumberExpression(firstM[2])) : null;
+    const lCnt = lastM ? Number(NUMBER_WORDS[lastM[1].toLowerCase()] ?? lastM[1]) : 0;
+    const lQty = lastM ? (NUMBER_WORDS[lastM[2].toLowerCase()] ?? parseIndianNumberExpression(lastM[2])) : null;
+    if (fCnt > 0 && fQty && lCnt > 0 && lQty) {
+      return {
+        kind: 'update_quantity',
+        missingRelativeUpdates: {
+          firstN: { count: fCnt, quantity: fQty, unit: firstM?.[3]?.toLowerCase() ?? null },
+          lastN: { count: lCnt, quantity: lQty, unit: lastM?.[3]?.toLowerCase() ?? null },
+        },
+      };
+    }
+  }
+
   // 2) Quantity edit on ordinal or specific SKU: "Increase first product quantity to 15", "Change the first to four"
   const ordEdit = extractOrdinalEdit(norm);
   if (ordEdit) {
@@ -296,7 +384,54 @@ export function extractQuoteEditCommand(text: string): QuoteEditCommandIntent | 
     }
   }
 
-  // 2c) Distributive quantity follow-up for pending lines ("10 each", "each 10", "10 units each", "sabki 10", "sabki 10-10")
+  // 2c) Explicit bulk quantity edits distinguishing missing-only ("Set the rest to 10", "5 each for remaining", "remaining three 5 each") vs all-included ("change every line to 10")
+  const restQtyMatch =
+    /\b(?:set|fill|make|update|put|keep)\s+(?:the\s+)?(?:rest|remaining|other|missing|blank|empty)(?:\s+(?:two|three|four|five|\d+))?(?:\s+(?:lines?|items?|products?|rows?|ones?|quantities|qty))?\s+(?:to|as|at|with|=)?\s*(\d[\d,]*(?:\.\d+)?|[a-z]+)(?:\s*(units?|pcs?|pieces?|nos?|sets?|boxes?|packs?|nag|hours?|hrs?|days?))?(?:\s+each)?\b/i.exec(
+      norm,
+    ) ??
+    /\b(\d[\d,]*(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty)(?:\s*(units?|pcs?|pieces?|nos?|sets?|boxes?|packs?))?\s*(?:each\s+)?(?:for|to|on)\s+(?:the\s+)?(?:rest|remaining|missing|blank|other)(?:\s+(?:two|three|four|five|\d+))?(?:\s+(?:lines?|items?|products?|rows?|ones?))?\b/i.exec(
+      norm,
+    ) ??
+    /\b(?:the\s+)?(?:rest|remaining|missing|blank)\s+(?:(?:two|three|four|five|\d+)\s+)?(?:lines?|items?|products?|rows?|ones?)?\s*(?:is|are|:|=|-)?\s*(\d[\d,]*(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty)(?:\s*(units?|pcs?|pieces?|nos?|sets?|boxes?|packs?))?\s*(?:each|per\s+item)?\b/i.exec(
+      norm,
+    ) ??
+    /\b(?:baaki|baki)\s+(?:sab(?:hi)?(?:\s+ko|\s+ki)?)\s+(\d[\d,]*(?:\.\d+)?|[a-z]+)(?:\s*(units?|pcs?|pieces?|nos?|qty|quantity))?\s*(?:kar\s+do|kardo|rakh\s+do)?\b/i.exec(
+      norm,
+    );
+  if (restQtyMatch?.[1]) {
+    const rawVal = restQtyMatch[1].toLowerCase();
+    const mapped = NUMBER_WORDS[rawVal] ?? parseIndianNumberExpression(rawVal);
+    if (mapped && new Decimal(mapped).greaterThan(0)) {
+      const rawUnit = restQtyMatch[2] ?? null;
+      return {
+        kind: 'update_quantity',
+        allPendingQty: true,
+        bulkQtyScope: 'missing_only',
+        newQuantity: mapped,
+        unit: rawUnit && !/^(?:qty|quantity)$/i.test(rawUnit) ? rawUnit.toLowerCase() : null,
+      };
+    }
+  }
+
+  const everyLineQtyMatch =
+    /\b(?:change|update|set|make|overwrite)\s+(?:every|all)\s+(?:lines?|items?|rows?|products?)(?:\s+(?:qty|quantity))?\s+(?:to|as|at|=)\s+(\d[\d,]*(?:\.\d+)?|[a-z]+)(?:\s*(units?|pcs?|pieces?|nos?|sets?|boxes?|packs?|nag|hours?|hrs?|days?))?(?:\s+each)?\b/i.exec(
+      norm,
+    );
+  if (everyLineQtyMatch?.[1]) {
+    const rawVal = everyLineQtyMatch[1].toLowerCase();
+    const mapped = NUMBER_WORDS[rawVal] ?? parseIndianNumberExpression(rawVal);
+    if (mapped && new Decimal(mapped).greaterThan(0)) {
+      return {
+        kind: 'update_quantity',
+        allPendingQty: true,
+        bulkQtyScope: 'all_included',
+        newQuantity: mapped,
+        unit: everyLineQtyMatch[2]?.toLowerCase() ?? null,
+      };
+    }
+  }
+
+  // 2d) Distributive quantity follow-up ("10 each", "each 10", "10 units each", "sabki 10", "sabki 10-10")
   const allPendingQtyMatch =
     /^(?:please\s+|pls\s+)?(?:(?:make|set|keep|put)\s+)?(?:(?:all|both|every(?:\s+item)?|sabki|sab\s+ki|har\s+ek(?:\s+ki)?)\s+)?(?:each\s+(\d[\d,]*(?:\.\d+)?|[a-z]+)(?:\s*(units?|pcs?|pieces?|nos?|sets?|boxes?|packs?|nag|hours?|hrs?|days?))?|(\d[\d,]*(?:\.\d+)?|[a-z]+)(?:-\3)?\s*(units?|pcs?|pieces?|nos?|sets?|boxes?|packs?|nag|hours?|hrs?|days?)?\s*(?:each|per\s+item|kar\s+do|kardo)|(?:sabki|sab\s+ki|har\s+ek(?:\s+ki)?)\s+(\d[\d,]*(?:\.\d+)?|[a-z]+)(?:-\5)?(?:\s*(units?|pcs?|pieces?|nos?|sets?|boxes?|packs?|nag|qty|quantity))?(?:\s*(?:kar\s+do|kardo|rakh\s+do))?)[.!?\s]*$/i.exec(
       norm,
@@ -309,6 +444,7 @@ export function extractQuoteEditCommand(text: string): QuoteEditCommandIntent | 
       return {
         kind: 'update_quantity',
         allPendingQty: true,
+        bulkQtyScope: 'missing_only',
         newQuantity: mapped,
         unit: rawUnit && !/^(?:qty|quantity)$/i.test(rawUnit) ? rawUnit.toLowerCase() : null,
       };
@@ -463,6 +599,234 @@ export function extractStructuredLineItems(text: string): StructuredLineToken[] 
   }));
 }
 
+/** Detects user complaints/reconciliation when quantity was already provided ("why are you asking for quantity? i already mentioned above..."). */
+function isQuantityAlreadyMentionedComplaint(text: string): boolean {
+  const norm = text.trim().toLowerCase();
+  if (!norm || norm.length > 320) return false;
+  if (extractSkuRefs(text).length > 0) return false;
+  const mentionsQty = /\b(?:qty|quantity|quantities|how\s+many|kitna|kitni|units?)\b/i.test(norm);
+  if (!mentionsQty) return false;
+  const complainsRepeated =
+    /\b(?:already\s+(?:mentioned|gave|given|told|entered|provided|said|shared|specified|written)|pehle\s+(?:hi\s+)?(?:bata|bol|likh)\s+(?:diya|chuka)|why\s+are\s+you\s+asking(?:\s+me)?\s+(?:again\s+)?for\s+(?:qty|quantity)|kyun?\s+puchh\s+rahe)\b/i.test(
+      norm,
+    );
+  // If they ALSO supply a concrete new number in the same sentence ("all 10 products ... must have 10 quantity, do not ask me again"),
+  // let the list-selection command execute it rather than treating it as a read-only complaint!
+  const suppliesConcreteQty =
+    /\b(?:must\s+(?:be|have)|should\s+(?:be|have)|set\s+to|make\s+it)\s+\d+|\b\d+\s+(?:each|qty|quantity|units?|pcs?)\b/i.test(
+      norm,
+    );
+  return complainsRepeated && !suppliesConcreteQty;
+}
+
+/**
+ * Compositional parser for list-directed selection & bulk quantity commands over a shown option set
+ * (e.g., "quantity of all products must be 10. now create the qoutation.", "All 10 listed, 3 each",
+ *  "All three, 10 each", "10 total across these models", "Only the selected ones, 5 each",
+ *  "All except 2 and 4, five each, last one eight", "the all 10 products which you listed, i want all must have 10 quantity").
+ */
+function parseListSelectionCommand(text: string): QuoteEditCommandIntent | null {
+  const norm = text.trim();
+  if (!norm || norm.length > 420) return null;
+  if (extractSkuRefs(norm).length > 0) return null;
+  if (hasNegatedQuoteIntent(norm)) return null;
+  // Never intercept explicit new product/category searches ("create a quotation for hand dryer products"),
+  // pagination, or missing-only remaining-row commands ("5 each for remaining", "Set the rest to 10")
+  // which belong to extractQuoteEditCommand's missing_only scope!
+  if (/\b(?:show\s+(?:me\s+)?(?:\d+\s+)?more|next\s+page|aur\s+dikhao)\b/i.test(norm)) return null;
+  if (/\b(?:rest|remaining|missing|blank|empty|baaki|baki)\b/i.test(norm)) return null;
+
+  const parseTokenNum = (tok: string | undefined): string | null => {
+    if (!tok) return null;
+    const low = tok.trim().toLowerCase();
+    const mapped = NUMBER_WORDS[low] ?? parseIndianNumberExpression(low);
+    if (!mapped) return null;
+    try {
+      const d = new Decimal(mapped);
+      return d.isFinite() && d.greaterThan(0) ? d.toString() : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const targetEarlierReview = /\b(?:earlier|previous|first|old|pehle\s+wala)\s+(?:quot(?:e|ation)|qout(?:e|ation)|review|draft)\b/i.test(
+    norm,
+  );
+
+  // Strip negative meta-remarks ("now do not ask me again for qty enter") before extracting numbers/intent
+  let work = norm
+    .replace(/\b(?:now\s+)?(?:do\s+not|don'?t|never)\s+ask(?:\s+me)?\s+(?:again\s+)?(?:for\s+)?(?:qty|quantity|quantities|units?|enter(?:ing)?)[^.,;!?]*/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // 1) Shared total across models ("10 total across these models", "total 20 across all") -> NEVER multiply!
+  const sharedTotalRe =
+    /\b(\d[\d,]*(?:\.\d+)?|[a-z]+)\s*(?:units?|pcs?|pieces?|nos?)?\s*(?:total|combined|altogether|in\s+total)\s+(?:across|for|between|among)\s+(?:all\s+)?(?:these|those|the|all)\b|\btotal\s+(?:of\s+)?(\d[\d,]*(?:\.\d+)?|[a-z]+)\s*(?:units?|pcs?|pieces?)?\s+(?:across|for|between|among)\s+(?:all\s+)?(?:these|those|the|all)\b/i;
+  const sharedM = sharedTotalRe.exec(work);
+  if (sharedM) {
+    const totalQty = parseTokenNum(sharedM[1] ?? sharedM[2]);
+    if (totalQty) {
+      return {
+        kind: 'apply_list_selection',
+        targetReviewScope: targetEarlierReview ? 'earlier' : 'active',
+        listSelection: {
+          scope: 'all_listed',
+          defaultQuantity: totalQty,
+          isSharedTotal: true,
+          targetEarlierReview,
+        },
+      };
+    }
+  }
+
+  // 2) Must reference the listed / selected / displayed set (or distributive "each" / "all products" / "all models" / "all items")
+  const hasSelectedOnlyRef =
+    /\bonly\s+(?:the\s+)?selected(?:\s+(?:ones?|items?|products?|models?|rows?|lines?))?\b|\bselected\s+(?:ones?|items?|products?|models?|rows?|lines?)\s*(?:,|\s)+(?:only\b|\d+|[a-z]+\s+each)/i.test(
+      work,
+    );
+  const hasAllOrListRef =
+    hasSelectedOnlyRef ||
+    /\b(?:all|every|both|sab|sabhi|sabki|har\s+ek)\s+(?:(?:of\s+)?(?:the\s+|these\s+|those\s+)?)?(?:(?:\d{1,3}|two|three|four|five|six|seven|eight|nine|ten)\s+)?(?:listed\s+|shown\s+|above\s+|matching\s+)?(?:products?|items?|models?|options?|lines?|rows?|ones?|them|listed|shown|above)\b/i.test(
+      work,
+    ) ||
+    /\b(?:the\s+)?all\s+(?:\d{1,3}|two|three|four|five|six|seven|eight|nine|ten)\s+(?:products?|items?|models?|options?|lines?|rows?|listed)\b/i.test(
+      work,
+    ) ||
+    /\b(?:all|every)\s+(?:except|excluding|but|without|skipping)\b/i.test(work) ||
+    /\b(?:which|that)\s+you\s+(?:listed|showed|shown|gave|found|mentioned)\b/i.test(work) ||
+    /\b(?:these|those)\s+(?:\d{1,3}|two|three|four|five|six|seven|eight|nine|ten|models?|items?|products?|options?)\b/i.test(
+      work,
+    ) ||
+    /^(?:please\s+)?(?:all\s+)?(?:\d[\d,]*(?:\.\d+)?|[a-z]+)\s*(?:units?|pcs?|pieces?|nos?)?\s*(?:each|per\s+item)\b/i.test(
+      work,
+    );
+
+  if (!hasAllOrListRef) return null;
+
+  // Guard: if user is introducing a BRAND-NEW category ("create a quotation for all hand dryer products"), do NOT hijack!
+  // List references talk about generic nouns ("products", "items", "models", "options", "ones", "them", "listed", "these", "selected")
+  // OR explicitly anchor with "which you listed" / "shown" / "these" / "those" / "except".
+  const hasExplicitNewCategory =
+    /\b(?:for|of)\s+(?:all\s+)?(?!the\s+listed\b|these\b|those\b|them\b|selected\b|all\b|products?\b|items?\b|models?\b|options?\b|lines?\b|rows?\b|ones?\b)(?:[a-z]+\s+){1,2}(?:products?|models?|items?|dryers?|dispensers?|curtains?|fans?|cleaners?|services?)\b/i.test(
+      work,
+    ) && !/\b(?:listed|shown|above|these|those|selected|except)\b/i.test(work);
+  if (hasExplicitNewCategory) return null;
+
+  // 3) Extract exclusions first ("except 2 and 4", "excluding #2, #4", "without 2 & 4") and remove span from `work`
+  const excludedOrdinals: number[] = [];
+  const exclRe =
+    /\b(?:except|excluding|without|skip(?:ping)?|leave\s+out|other\s+than)\s+(?:#?\d{1,3}(?:\s*(?:,|and|&|aur)\s*#?\d{1,3})*)/gi;
+  work = work.replace(exclRe, (match) => {
+    for (const nm of match.matchAll(/#?(\d{1,3})\b/g)) {
+      const n = Number(nm[1]);
+      if (Number.isInteger(n) && n >= 1 && !excludedOrdinals.includes(n)) excludedOrdinals.push(n);
+    }
+    return ' ';
+  });
+
+  // 4) Extract per-line ordinal overrides ("last one eight", "first one 12", "3rd one 6", "#5 is 12") and remove span from `work`
+  const ordinalOverrides: Array<{ ordinal: number; quantity: string; unit?: string | null }> = [];
+  const ORD_WORDS: Record<string, number> = {
+    first: 1, '1st': 1, second: 2, '2nd': 2, third: 3, '3rd': 3, fourth: 4, '4th': 4,
+    fifth: 5, '5th': 5, sixth: 6, '6th': 6, seventh: 7, '7th': 7, eighth: 8, '8th': 8,
+    ninth: 9, '9th': 9, tenth: 10, '10th': 10, last: -1,
+  };
+  const overrideRe =
+    /\b(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th|last|#\d{1,3})\s*(?:one|item|model|product|line|row)?\s*(?:to|as|at|is|=|should\s+be|must\s+be|with|qty|quantity)?\s*(\d[\d,]*(?:\.\d+)?|zero|one|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty)(?:\s*(units?|pcs?|pieces?|nos?|sets?|boxes?|packs?|hours?|hrs?|days?|visits?))?\b/gi;
+  work = work.replace(overrideRe, (full, ordTok: string, qtyTok: string, unitTok?: string) => {
+    const oLow = ordTok.toLowerCase();
+    const ord = oLow.startsWith('#') ? Number(oLow.slice(1)) : ORD_WORDS[oLow];
+    const q = parseTokenNum(qtyTok);
+    if (ord && q) {
+      ordinalOverrides.push({ ordinal: ord, quantity: q, unit: unitTok?.toLowerCase() ?? null });
+      return ' ';
+    }
+    return full;
+  });
+
+  // 5) Extract asserted row count ("All 10 listed", "All three", "the all 10 products", "first 5", "these 3") and strip it so row count is NEVER mistaken for quantity!
+  let assertedCount: number | null = null;
+  let scope: 'all_listed' | 'selected_only' | 'first_n' = hasSelectedOnlyRef ? 'selected_only' : 'all_listed';
+
+  const allCountRe =
+    /\b(?:the\s+)?all\s+(?:of\s+(?:the\s+|these\s+|those\s+)?)?(\d{1,3}|two|three|four|five|six|seven|eight|nine|ten)\b(?:\s+(?:listed|shown|above|matching))?(?:\s+(?:products?|items?|models?|options?|lines?|rows?|ones?))?/i;
+  const allCountM = allCountRe.exec(work);
+  if (allCountM) {
+    const cnt = parseTokenNum(allCountM[1]);
+    if (cnt) {
+      assertedCount = Number(cnt);
+      work = `${work.slice(0, allCountM.index)} ${work.slice(allCountM.index + allCountM[0].length)}`;
+    }
+  } else if (!hasSelectedOnlyRef) {
+    const firstNRe =
+      /\b(?:first|top|these|those)\s+(\d{1,3}|two|three|four|five|six|seven|eight|nine|ten)\b(?:\s+(?:listed|shown|above|products?|items?|models?|options?|lines?|rows?))?/i;
+    const firstNM = firstNRe.exec(work);
+    if (firstNM) {
+      const cnt = parseTokenNum(firstNM[1]);
+      if (cnt) {
+        assertedCount = Number(cnt);
+        scope = 'first_n';
+        work = `${work.slice(0, firstNM.index)} ${work.slice(firstNM.index + firstNM[0].length)}`;
+      }
+    }
+  }
+
+  work = work.replace(/\s+/g, ' ').trim();
+
+  // 6) Extract default per-line quantity from the remaining clause
+  let defaultQuantity: string | null = null;
+  let unit: string | null = null;
+
+  const qtyPatterns: RegExp[] = [
+    // "five each", "10 each", "10 units each", "3 per item"
+    /\b(\d[\d,]*(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty|ek|do|teen|char|paanch|das)\s*(units?|pcs?|pieces?|nos?|sets?|boxes?|packs?|hours?|hrs?|days?|visits?)?\s*(?:each|per\s+(?:item|model|product|line)|apiece)\b/i,
+    // "each 10", "each 10 units"
+    /\beach\s+(?:of\s+)?(\d[\d,]*(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty)\s*(units?|pcs?|pieces?|nos?|sets?|boxes?|packs?|hours?|hrs?|days?|visits?)?\b/i,
+    // "must have 10 quantity", "have 10 qty", "10 quantity", "10 qty"
+    /\b(\d[\d,]*(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty)\s*(?:qty|quantity|quantities)\b/i,
+    // "quantity of all products must be 10", "qty must be 10", "quantity is 10", "qty = 10", "qty: 10"
+    /\b(?:qty|quantity|quantities)(?:\s+(?:of|for)\s+(?:all|every|these|those|the|selected)?(?:\s+(?:products?|items?|models?|options?|lines?|ones?|them))?)?\s*(?:must\s+be|should\s+be|will\s+be|would\s+be|is|are|to|as|=|:)?\s*(\d[\d,]*(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty)\s*(units?|pcs?|pieces?|nos?|sets?|boxes?|packs?|hours?|hrs?|days?|visits?)?\b/i,
+    // "must have 10 units", "set to 10", "make all 10"
+    /\b(?:must\s+(?:be|have)|should\s+(?:be|have)|set\s+(?:all\s+)?(?:to|at)|make\s+(?:all\s+)?(?:it\s+)?|with\s+)(\d[\d,]*(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty)\s*(units?|pcs?|pieces?|nos?|sets?|boxes?|packs?|hours?|hrs?|days?|visits?)?\b/i,
+  ];
+
+  for (const re of qtyPatterns) {
+    const m = re.exec(work);
+    if (!m?.[1]) continue;
+    const parsed = parseTokenNum(m[1]);
+    if (parsed) {
+      defaultQuantity = parsed;
+      if (m[2] && !/^(?:qty|quantity|quantities)$/i.test(m[2])) unit = m[2].toLowerCase();
+      break;
+    }
+  }
+
+  // Must have either a per-line quantity, exclusions, overrides, or explicit selected-only quote instruction
+  const hasActionVerb = /\b(?:quot(?:e|ation)|qout(?:e|ation)|create|make|prepare|generate|build|start|add|select|use|include|proceed|confirm)\b/i.test(
+    norm,
+  );
+  if (!defaultQuantity && excludedOrdinals.length === 0 && ordinalOverrides.length === 0 && !(hasSelectedOnlyRef && hasActionVerb)) {
+    return null;
+  }
+
+  return {
+    kind: 'apply_list_selection',
+    targetReviewScope: targetEarlierReview ? 'earlier' : 'active',
+    newQuantity: defaultQuantity,
+    unit,
+    listSelection: {
+      scope,
+      assertedCount,
+      excludedOrdinals,
+      defaultQuantity,
+      unit,
+      isSharedTotal: false,
+      ordinalOverrides,
+      targetEarlierReview,
+    },
+  };
+}
+
 /** Detects workflow meta-questions ("which stock quantity you want?", "why do you need this?"). */
 function isWorkflowClarifyQuestion(text: string): boolean {
   const norm = text.trim().toLowerCase();
@@ -473,6 +837,58 @@ function isWorkflowClarifyQuestion(text: string): boolean {
     ) ||
     /^(?:which|what)\s+(?:stock|quantity|qty)\b.*\??$/i.test(norm) ||
     /\bwhy\s+(?:do\s+you\s+need|are\s+you\s+asking|is\s+stock)\b/i.test(norm)
+  );
+}
+
+/**
+ * Detects conversational deferrals where the user asks the assistant to wait
+ * because they will provide the items/details themselves ("no this i'll tell you
+ * the product to make quotation of", "wait, I'll send the list", "ruko main bataunga").
+ */
+function isUserDeferralMessage(text: string): boolean {
+  const norm = text.trim().toLowerCase();
+  if (!norm || norm.length > 220) return false;
+  if (extractSkuRefs(text).length > 0) return false;
+  return (
+    /\b(?:i'?ll|i\s+will|let\s+me|main|mai)\s+(?:tell|give|send|share|specify|provide|bata|bataunga|bataungi|bata\s+dunga|bhej)\b/i.test(
+      norm,
+    ) &&
+    (/^(?:no|nah|nope|not|wait|hold\s+on|stop|nahi|nahin|ruko)\b/i.test(norm) ||
+      /\b(?:not\s+th(?:is|ese|ose)|not\s+now|don'?t\s+(?:pick|select|search|show)|tell\s+you\s+(?:the|which|what))\b/i.test(
+        norm,
+      ))
+  );
+}
+
+/**
+ * Detects objections about an earlier presentation mismatch or unexpected item count
+ * ("but i onlt asked for 1 model to add why are you showing 6 models?",
+ *  "why did you show 6 options when I asked for 1?", "sirf 1 manga tha 6 kyu dikha rahe ho").
+ */
+function isPresentationObjectionMessage(text: string): boolean {
+  const norm = text.trim().toLowerCase();
+  if (!norm || norm.length > 260) return false;
+  if (extractSkuRefs(text).length > 0) return false;
+  const asksWhyShowing =
+    /\b(?:why|kyu|kyun|kaise)\b.*\b(?:show(?:ing|n)?|list(?:ing|ed)?|display(?:ing|ed)?|giv(?:ing|e)|return(?:ing|ed)?|add(?:ing|ed)?|dikha)\b/i.test(
+      norm,
+    );
+  const mentionsAskedCount =
+    /\b(?:only|onlt|just|sirf|bas)\s+(?:asked|wanted|requested|needed|manga|bola)\b/i.test(norm) ||
+    /\b(?:asked|wanted|requested)\s+(?:for\s+)?(?:only\s+|just\s+)?(?:1|one|single|ek)\s+(?:model|item|product|option|service)\b/i.test(
+      norm,
+    );
+  return asksWhyShowing && (mentionsAskedCount || /\b\d+\s*(?:models?|items?|products?|options?|results?)\b/i.test(norm));
+}
+
+/** Detects explicit commands to quote already-selected items without triggering a literal search for "selected items". */
+function isQuoteSelectedItemsCommand(text: string): boolean {
+  const norm = text.trim().toLowerCase();
+  if (!norm || norm.length > 100 || hasNegatedQuoteIntent(norm)) return false;
+  return /^(?:please\s+|pls\s+)?(?:create\s+(?:a\s+|the\s+)?|make\s+(?:a\s+|the\s+)?|start\s+(?:a\s+|the\s+)?|proceed\s+(?:with\s+)?|continue\s+(?:with\s+)?)?(?:quot(?:e|ation)|qout(?:e|ation))\s+(?:for\s+|of\s+|with\s+)?(?:the\s+|my\s+|these\s+)?selected(?:\s+(?:items?|products?|models?|options?|lines?))?[.!?\s]*$/i.test(
+    norm,
+  ) || /^(?:please\s+|pls\s+)?selected\s+(?:items?|products?|models?|options?)\s+(?:ka|ke|ki)\s+(?:quot(?:e|ation)|qout(?:e|ation))\s*(?:banao|bana\s+do|banado)?[.!?\s]*$/i.test(
+    norm,
   );
 }
 
@@ -695,28 +1111,52 @@ export function extractResponseFormatSpec(
     forbidTables = Boolean(memory.activeConstraints?.forbidTables);
   }
 
-  const namesOnly = /\b(?:only\s+(?:the\s+)?names?|just\s+(?:the\s+)?names?|sirf\s+(?:naam|name)|ke\s+naam\s+batao|naam\s+batao|bas\s+(?:teeno|dono|sab)?\s*ke\s+naam)\b/i.test(
+  const namesOnly = /\b(?:only\s+(?:the\s+)?names?|just\s+(?:the\s+)?names?|(?:the\s+)?names?\s+only|sirf\s+(?:naam|name)|ke\s+naam\s+batao|naam\s+batao|bas\s+(?:teeno|dono|sab)?\s*ke\s+naam)\b/i.test(
     norm,
   );
   if (namesOnly && lastPosIdx === -1) {
     forbidTables = true;
   }
 
-  // Extract explicit column projection ("Ab sirf price aur unit ka table dikhao", "only price and unit")
+  // Extract explicit column projection ONLY when "sirf|only|just" locally scopes display columns
+  // (e.g. "Ab sirf price aur unit ka table dikhao", "only show price and unit", "just the rate and sku").
+  // NEVER scan across recipient/client-name/item/quantity spans ("only DAHD0032 of 20 qty and client name is rishi")!
   const onlyFields: string[] = [];
-  if (/\b(?:sirf|only|just)\b/i.test(norm)) {
-    const fieldMap: Array<[RegExp, string]> = [
-      [/\b(?:price|prices|rate|rates|cost|daam|kimat)\b/i, 'price'],
-      [/\b(?:unit|units|uom|basis)\b/i, 'unit'],
-      [/\b(?:sku|code|codes|model)\b/i, 'code'],
-      [/\b(?:stock|availability|qty)\b/i, 'availability'],
-      [/\b(?:name|title|item)\b/i, 'title'],
-      [/\b(?:brand)\b/i, 'brand'],
-    ];
-    // Look only inside the slice after "sirf|only|just"
-    const onlySlice = norm.slice(norm.search(/\b(?:sirf|only|just)\b/i));
-    for (const [re, key] of fieldMap) {
-      if (re.test(onlySlice) && !onlyFields.includes(key)) {
+  const onlyProjectionClauseRe =
+    /\b(?:sirf|only|just)\s+(?:(?:show|give|list|display|return|include|keep|tell)\s+(?:me\s+)?)?(?:the\s+|in\s+)?([^.!?\n;]{1,80})/gi;
+  const localColumnTokenMap: Array<[RegExp, string]> = [
+    [/\b(?:price|prices|rate|rates|cost|daam|kimat)\b/i, 'price'],
+    [/\b(?:unit|units|uom|basis)\b/i, 'unit'],
+    [/\b(?:sku|code|codes|model\s+codes?)\b/i, 'code'],
+    [/\b(?:stock|availability)\b/i, 'availability'],
+    [/\b(?:names?|titles?|product\s+names?|item\s+names?)\b/i, 'title'],
+    [/\b(?:brand|brands)\b/i, 'brand'],
+  ];
+  for (const m of norm.matchAll(onlyProjectionClauseRe)) {
+    const fullMatch = m[0];
+    const clauseRaw = m[1] ?? '';
+    // Stop the local scope immediately before item/SKU/quantity/buyer/recipient boundaries
+    const localSlice = clauseRaw
+      .split(/\b(?:for|of|from|where|with|client|buyer|customer|party|phone|mobile|number|email|address|gstin|shipping|freight|qty|quantity|quantities|pcs|pieces)\b/i)[0]
+      ?.trim() ?? '';
+    if (!localSlice) continue;
+    // If the word directly after "only|just|sirf" is an SKU/code (e.g. "only DAHD0032") or a number/ordinal ("only 2", "only first"),
+    // "only" is scoping the ITEM SET, NOT output columns!
+    if (/^(?:[A-Za-z]{2,8}[-_/]?\d{2,}[A-Za-z0-9\-]*|\d+|first|second|third|one|two|three|this|that|these|those|the\s+selected)\b/i.test(localSlice)) {
+      continue;
+    }
+    // Strip any accidental "client name" / "buyer name" phrase just in case
+    const sanitizedSlice = localSlice.replace(/\b(?:client|buyer|customer|company|contact|party)(?:'s|\s+ka|\s+ki)?\s+(?:name|naam)\b/gi, '');
+    // Verify the remaining words are actually display column words + connectors (and/aur/&/comma/table/columns/dikhao/batao)
+    const strippedNoise = sanitizedSlice
+      .replace(/\b(?:price|prices|rate|rates|cost|daam|kimat|unit|units|uom|basis|sku|code|codes|model|models|stock|availability|names?|titles?|product|item|brand|brands|and|aur|or|ka|ki|ke|table|columns?|fields?|dikhao|batao|chahiye|show|display|please|pls|the|me)\b/gi, '')
+      .replace(/[,&/+\-\s]+/g, '')
+      .trim();
+    if (strippedNoise.length > 0 && !/\b(?:show|display|table|columns?|fields?|dikhao|batao)\b/i.test(fullMatch)) {
+      continue;
+    }
+    for (const [re, key] of localColumnTokenMap) {
+      if (re.test(sanitizedSlice) && !onlyFields.includes(key)) {
         onlyFields.push(key);
       }
     }
@@ -851,27 +1291,60 @@ function isClearDirectCatalogQuery(text: string, requirements: Requirement[]): b
   );
 }
 
-/** Detects quotation creation / resume / edit intent (EN / HI / Hinglish + common typos like qoutation). */
+/** Detects quotation creation / resume / edit intent (EN / HI / Hinglish + bounded typos like quation/qutation/qutaion). */
 function isQuoteWorkflowRequest(text: string): boolean {
   const norm = text.trim().toLowerCase();
   if (hasNegatedQuoteIntent(norm)) return false;
   if (isPlatformHelpRequest(text)) return false;
-  if (isEmailComposeRequest(text) && !/\b(?:create|start|open|build|generate|prepare)\s+(?:a\s+|an\s+|the\s+)?(?:quot(?:e|ation)|qout(?:e|ation))\b/i.test(norm)) {
+
+  // Bounded typo handling for quotation vocabulary (Latin + Devanagari)
+  const quoteWordSrc =
+    '(?:\\b(?:quot(?:e|ation|ations|ing)?|qout(?:e|ation|ations)?|quat(?:e|ation|ations)?|qut(?:e|ation|ations)?|quation|qutaion|qoute|estimate|proforma|boq\\s+quote)\\b|कोटेशन)';
+  const quoteWord = new RegExp(quoteWordSrc, 'i');
+
+  if (
+    isEmailComposeRequest(text) &&
+    !new RegExp(`\\b(?:create|start|open|build|generate|prepare|make|draft)\\s+(?:a\\s+|an\\s+|the\\s+)?${quoteWordSrc}`, 'i').test(norm)
+  ) {
     return false;
   }
 
-  // Resilient against common misspellings: quotation, qoutation, quatation, qutation, qoute, quote
-  const quoteWord = /\b(quot(?:e|ation|ations|ing)?|qout(?:e|ation|ations)?|quat(?:e|ation)?|qut(?:e|ation)?|estimate|proforma|boq\s+quote)\b/i;
-  const strictQuoteActionVerb =
-    /\b(create|make|prepare|generate|draft|start|build|open|resume|continue|proceed|banao|bana\s+do|banado|taiyar|chahiye)\b/i;
-  const asksActionOnQuote =
-    new RegExp(`${strictQuoteActionVerb.source}\\s+(?:\\w+\\s+){0,3}?${quoteWord.source}|${quoteWord.source}\\s+(?:\\w+\\s+){0,3}?${strictQuoteActionVerb.source}`, 'i');
+  // Protect help/how-to/status/policy questions ("quotation kaise banate hain?", "how to create a quote")
+  if (
+    /\b(?:kaise\s+banat[aei]|how\s+(?:to|do\s+i|can\s+i)\s+(?:create|make|generate|prepare)|what\s+is\s+(?:a\s+)?(?:quote|quotation)|explain|policy|status\s+of)\b/i.test(
+      norm,
+    )
+  ) {
+    return false;
+  }
+
+  // English + Hinglish split-verb + Devanagari Hindi affirmative creation verbs
+  const strictQuoteActionVerbSrc =
+    '(?:\\b(?:create|make|prepare|generate|draft|start|build|open|resume|continue|proceed|banao|bana\\s+(?:ke\\s+|kar\\s+|kr\\s+)?(?:do|de|dena|dijiye|dijiyega|dejiye)|banado|taiyar\\s+(?:karo|kar\\s+do|kardo|kar\\s+dijiye)?|chahiye)\\b|बना\\s*(?:के\\s*)?(?:दो|दीजिए|देना|कर\\s*दो))';
+
+  // Windowed adjacency (up to 6 intervening words in either order, supporting Hinglish "DAHD0032 ka 20 quantity ka quotation bana ke do")
+  const asksActionOnQuote = new RegExp(
+    `${strictQuoteActionVerbSrc}(?:\\s+\\S+){0,6}?\\s+${quoteWordSrc}|${quoteWordSrc}(?:\\s+\\S+){0,6}?\\s+${strictQuoteActionVerbSrc}`,
+    'i',
+  );
   if (asksActionOnQuote.test(norm)) return true;
-  // Direct leading quote command: "quote 10 AC-2000", "quote DAST0015-B 2 qty", "quotation for ..."
-  if (/^(?:please\s+|pls\s+)?(?:quote|qoute|quotation|qoutation|estimate|proforma)\b/i.test(norm) && !/\b(?:how|what|why|when|where|explain|policy|status)\b/i.test(norm)) {
+
+  // Whole-clause check when both an affirmative action verb and a quote word appear in the same non-question sentence
+  const strictActionVerbRe = new RegExp(strictQuoteActionVerbSrc, 'i');
+  if (quoteWord.test(norm) && strictActionVerbRe.test(norm) && !/^(?:what|how|why|when|where|which|who|can\s+you\s+explain)\b/i.test(norm)) {
     return true;
   }
-  if (/^(?:quote|qoute|quotation|qoutation|estimate)\s*(?:please|pls|banao|bana\s+do)?[.!?]*$/i.test(norm)) return true;
+
+  // Direct leading quote command: "quote 10 AC-2000", "quote DAST0015-B 2 qty", "quotation for ...", "quation of ..."
+  if (
+    new RegExp(`^(?:please\\s+|pls\\s+)?${quoteWordSrc}`, 'i').test(norm) &&
+    !/\b(?:how|what|why|when|where|explain|policy|status|kaise)\b/i.test(norm)
+  ) {
+    return true;
+  }
+  if (new RegExp(`^${quoteWordSrc}\\s*(?:please|pls|banao|bana\\s+do|bana\\s+ke\\s+do)?[.!?]*$`, 'i').test(norm)) {
+    return true;
+  }
   if (/\b(?:proceed\s+further|continue\s+(?:with|the\s+quote|my\s+quote)|resume\s+(?:the\s+quote|my\s+quote)|same\s+(?:six|five|four|three|two|\d+|items|list|selection))\b/i.test(norm)) {
     return true;
   }
@@ -1205,6 +1678,36 @@ export function extractMeasurePredicates(text: string): HardPredicate[] {
     });
   }
 
+  // Volume / capacity: "1100ml", "1100 ml", "1.1 L", "500ml", "5 litres", "at least 1 L", "under 500 ml"
+  const volRe =
+    /(?:(at\s+least|min(?:imum)?|>=|>|under|below|max(?:imum)?|<=|<)\s*)?(\d+(?:\.\d+)?)\s*(ml|milliliters?|millilitres?|cc|ltrs?|liters?|litres?|l|gal|gallons?|fl\s*oz|oz)\b/gi;
+  for (const m of norm.matchAll(volRe)) {
+    const qual = (m[1] ?? '').toLowerCase();
+    const val = m[2];
+    const unit = m[3];
+    // For single-letter "l", require either direct attachment ("1.1L") or uppercase "L" so stray lowercase "l" is never misread
+    if (unit.toLowerCase() === 'l' && unit === 'l' && /\s/.test(m[0].slice(m[0].indexOf(val) + val.length, m[0].lastIndexOf(unit)))) {
+      continue;
+    }
+    const operator: HardPredicate['operator'] = /at\s+least|min|>=/.test(qual)
+      ? '>='
+      : />/.test(qual)
+        ? '>'
+        : /under|below|max|<=/.test(qual)
+          ? '<='
+          : /</.test(qual)
+            ? '<'
+            : '=';
+    out.push({
+      kind: 'measure',
+      field: 'capacity',
+      operator,
+      value: val,
+      unit,
+      explicit: true,
+    });
+  }
+
   return out;
 }
 
@@ -1508,6 +2011,38 @@ export class RequestParserService {
       };
     }
 
+    // 1b-0) Quantity-already-provided complaint ("why are you asking for quantity? i already mentioned above...") -> reconcile against committed review/selection instead of stock boilerplate!
+    if (
+      attachmentIds.length === 0 &&
+      !isEmail &&
+      isQuantityAlreadyMentionedComplaint(trimmed) &&
+      (Boolean(memory.activeReviewId) || Boolean(memory.activeSelection) || (memory.displayedLists?.length ?? 0) > 0)
+    ) {
+      return {
+        task: 'start_or_resume_quote',
+        language,
+        responseFormat: { ...responseFormat, forbidTables: true },
+        requirements: [
+          {
+            id: 'req-reconcile-qty-1',
+            originalSpans: [{ start: 0, end: trimmed.length, text: trimmed }],
+            rawText: trimmed,
+            intent: 'quote_workflow',
+            queryMode: 'no_retrieval',
+            requestedFields: ['quote_edit', 'reconcile_quantity_complaint'],
+            entityRefs: [],
+            hardPredicates: [],
+            preferences: [],
+            alternatives: [],
+            exclusions: [],
+            dependencies: [],
+            quoteEditCommand: { kind: 'reconcile_quantity_complaint' },
+          },
+        ],
+        updatedConstraints: memory.activeConstraints,
+      };
+    }
+
     // 1b) Active workflow field clarification ("which stock quantity you want?", "why do you need this?") -> workflow_clarify fast path
     if (attachmentIds.length === 0 && isWorkflowClarifyQuestion(trimmed) && extractSkuRefs(trimmed).length === 0) {
       return {
@@ -1522,6 +2057,84 @@ export class RequestParserService {
             intent: 'workflow_clarify',
             queryMode: 'no_retrieval',
             requestedFields: ['workflow_help'],
+            entityRefs: [],
+            hardPredicates: [],
+            preferences: [],
+            alternatives: [],
+            exclusions: [],
+            dependencies: [],
+          },
+        ],
+        updatedConstraints: memory.activeConstraints,
+      };
+    }
+
+    // 1b-i) User deferral ("no this i'll tell you the product to make quotation of", "wait I'll send the items") -> zero search, retire irrelevant options!
+    if (attachmentIds.length === 0 && !isEmail && isUserDeferralMessage(trimmed)) {
+      return {
+        task: 'clarification',
+        language,
+        responseFormat: { ...responseFormat, forbidTables: true },
+        requirements: [
+          {
+            id: 'req-defer-1',
+            originalSpans: [{ start: 0, end: trimmed.length, text: trimmed }],
+            rawText: trimmed,
+            intent: 'workflow_defer',
+            queryMode: 'no_retrieval',
+            requestedFields: ['defer_to_user'],
+            entityRefs: [],
+            hardPredicates: [],
+            preferences: [],
+            alternatives: [],
+            exclusions: [],
+            dependencies: [],
+          },
+        ],
+        updatedConstraints: memory.activeConstraints,
+      };
+    }
+
+    // 1b-ia) Presentation/cardinality objection ("but i onlt asked for 1 model to add why are you showing 6 models?") -> zero new discovery, recover earlier named model!
+    if (attachmentIds.length === 0 && !isEmail && isPresentationObjectionMessage(trimmed)) {
+      return {
+        task: 'clarification',
+        language,
+        responseFormat: { ...responseFormat, forbidTables: true },
+        requirements: [
+          {
+            id: 'req-objection-1',
+            originalSpans: [{ start: 0, end: trimmed.length, text: trimmed }],
+            rawText: trimmed,
+            intent: 'workflow_objection',
+            queryMode: 'no_retrieval',
+            requestedFields: ['explain_and_narrow'],
+            entityRefs: [],
+            hardPredicates: [],
+            preferences: [],
+            alternatives: [],
+            exclusions: [],
+            dependencies: [],
+          },
+        ],
+        updatedConstraints: memory.activeConstraints,
+      };
+    }
+
+    // 1b-ib) "Quote the selected items" -> operate on stored selection / active review without searching literal "selected items"!
+    if (attachmentIds.length === 0 && !isEmail && isQuoteSelectedItemsCommand(trimmed)) {
+      return {
+        task: 'start_or_resume_quote',
+        language,
+        responseFormat,
+        requirements: [
+          {
+            id: 'req-quote-selected-1',
+            originalSpans: [{ start: 0, end: trimmed.length, text: trimmed }],
+            rawText: trimmed,
+            intent: 'quote_workflow',
+            queryMode: 'no_retrieval',
+            requestedFields: ['quote_selected'],
             entityRefs: [],
             hardPredicates: [],
             preferences: [],
@@ -1636,23 +2249,88 @@ export class RequestParserService {
       };
     }
 
-    // 1b-iv) Typed quote edit command on active quotation ("Increase first product quantity to 15",
-    //        "Make it 4", "Shipping 300 kar do", "+91 98765 43210", "Give 5% discount", "Replace AC-2000 with AC-1500", "50% advance")
-    const hasQuoteOrSelectionContext = Boolean(
-      memory.activeReviewId ||
-        (memory.explicitSelectedItems?.length ?? 0) > 0 ||
-        (memory.displayedLists?.length ?? 0) > 0,
+    // 1b-iv) Check if the current utterance is a FRESH self-contained quotation creation request
+    //        (e.g. "create the quation of only DAHD0032 of 20 quantity and client name is rishi and his number is ...").
+    //        A complete fresh create MUST NOT be intercepted by an earlier pending selection or edit shortcut!
+    const preParsedCommercial = attachmentIds.length === 0 && !isEmail ? parseCommercialMessage(trimmed) : null;
+    const isFreshSelfContainedCreate =
+      attachmentIds.length === 0 &&
+      !isEmail &&
+      !hasNegatedQuoteIntent(trimmed) &&
+      isQuoteWorkflowRequest(trimmed) &&
+      (preParsedCommercial?.lines.length ?? 0) > 0 &&
+      !/\b(?:edit|change|update|modify|remove|delete|replace|existing\s+quote|current\s+quote|that\s+quote|above|listed)\b/i.test(
+        trimmed,
+      );
+
+    // List-directed bulk selection & quantity commands ("quantity of all products must be 10. now create the qoutation.",
+    // "All 10 listed, 3 each", "All except 2 and 4, five each, last one eight", "10 total across these models",
+    // "Only the selected ones, 5 each", "the all 10 products which you listed, i want all must have 10 quantity")
+    // AND typed quote edit commands on active quotation ("Set the rest to 10", "change every line to 10", "10 each", etc.)
+    const hasPendingListContext = Boolean(
+      memory.activeSelection?.items.length ||
+        (memory.selectionHistory?.length ?? 0) > 0 ||
+        (memory.displayedLists?.length ?? 0) > 0 ||
+        (memory.explicitSelectedItems?.length ?? 0) > 0,
     );
-    const quoteEditCommand = attachmentIds.length === 0 && !isEmail ? extractQuoteEditCommand(trimmed) : null;
+    const hasQuoteOrSelectionContext = Boolean(memory.activeReviewId || hasPendingListContext);
+    const listSelectionCmd =
+      !isFreshSelfContainedCreate && attachmentIds.length === 0 && !isEmail && hasQuoteOrSelectionContext
+        ? parseListSelectionCommand(trimmed)
+        : null;
+    if (listSelectionCmd) {
+      const commercialFacts = parseCommercialMessage(trimmed).facts;
+      return {
+        task: 'start_or_resume_quote',
+        language,
+        responseFormat,
+        requirements: [
+          {
+            id: 'req-list-sel-1',
+            originalSpans: [{ start: 0, end: trimmed.length, text: trimmed }],
+            rawText: trimmed,
+            intent: 'quote_workflow',
+            queryMode: 'no_retrieval',
+            requestedFields: ['quote_edit', 'apply_list_selection'],
+            entityRefs: [],
+            hardPredicates: [],
+            preferences: [],
+            alternatives: [],
+            exclusions: [],
+            dependencies: [],
+            quantity: listSelectionCmd.newQuantity ?? null,
+            unit: listSelectionCmd.unit ?? null,
+            buyerName: commercialFacts?.buyerName ?? null,
+            buyerContactName: commercialFacts?.buyerContactName ?? null,
+            buyerPhone: commercialFacts?.buyerPhone ?? null,
+            buyerEmail: commercialFacts?.buyerEmail ?? null,
+            buyerAddress: commercialFacts?.buyerAddress ?? null,
+            buyerTaxId: commercialFacts?.buyerTaxId ?? null,
+            shippingCharges: commercialFacts?.freightMode === 'chargeable' ? (commercialFacts.freightAmount ?? null) : null,
+            commercialFacts,
+            quoteEditCommand: listSelectionCmd,
+          },
+        ],
+        updatedConstraints: {
+          ...memory.activeConstraints,
+          quantity: listSelectionCmd.newQuantity ?? memory.activeConstraints?.quantity ?? null,
+        },
+      };
+    }
+
+    const quoteEditCommand =
+      !isFreshSelfContainedCreate && attachmentIds.length === 0 && !isEmail ? extractQuoteEditCommand(trimmed) : null;
     const isAllowedQuoteEdit =
       Boolean(quoteEditCommand) &&
       (quoteEditCommand!.kind === 'update_buyer_details'
         ? Boolean(memory.activeReviewId)
-        : quoteEditCommand!.focusedLine
-          ? Boolean(memory.activeReviewId)
-          : hasQuoteOrSelectionContext ||
-            quoteEditCommand!.kind === 'replace_item' ||
-            quoteEditCommand!.kind === 'update_quantity');
+        : quoteEditCommand!.kind === 'remove_item'
+          ? Boolean(memory.activeReviewId || (memory.explicitSelectedItems?.length ?? 0) > 0)
+          : quoteEditCommand!.focusedLine
+            ? Boolean(memory.activeReviewId)
+            : hasQuoteOrSelectionContext ||
+              quoteEditCommand!.kind === 'replace_item' ||
+              quoteEditCommand!.kind === 'update_quantity');
     if (isAllowedQuoteEdit && quoteEditCommand) {
       return {
         task: 'start_or_resume_quote',
@@ -1696,23 +2374,40 @@ export class RequestParserService {
     }
 
     // 1c) Single shared commercial parse (span-aware recipient isolation + scoped quantities + combined-total detection)
-    const parsedCommercial = !isEmail ? parseCommercialMessage(trimmed) : null;
+    //     Allow mixed "Quote these three, add ₹500 shipping and write a short cover email" to stay in quote workflow
+    //     (while keeping "do not create a quote, just write an email" and "write an email about the quote" strictly email-only!).
+    const isMixedQuoteAndCoverEmail =
+      isEmail &&
+      !hasNegatedQuoteIntent(trimmed) &&
+      (/\b(?:quote\s+(?:these|those|all|my\s+selected|the\s+(?:selected|\d+|two|three|four|five))|(?:create|make|prepare|generate|build)\s+(?:a\s+|an\s+|the\s+)?quot(?:e|ation))\b/i.test(
+        trimmed,
+      ) ||
+        (extractSkuRefs(trimmed).length > 0 && /\bquot(?:e|ation)\b/i.test(trimmed)));
+    const isPureEmailOnly = isEmail && !isMixedQuoteAndCoverEmail;
+    const parsedCommercial = !isPureEmailOnly ? parseCommercialMessage(trimmed) : null;
     const wholeFacts = parsedCommercial?.facts ?? null;
-    const structuredPairs = attachmentIds.length === 0 && !isEmail ? (parsedCommercial?.lines ?? []) : [];
-    const combinedTotals = attachmentIds.length === 0 && !isEmail ? (parsedCommercial?.combinedTotalAllocations ?? []) : [];
+    const structuredPairs = attachmentIds.length === 0 && !isPureEmailOnly ? (parsedCommercial?.lines ?? []) : [];
+    const combinedTotals = attachmentIds.length === 0 && !isPureEmailOnly ? (parsedCommercial?.combinedTotalAllocations ?? []) : [];
     const shippingCharges = wholeFacts?.freightMode === 'chargeable' ? (wholeFacts.freightAmount ?? null) : null;
+    const looksLikeNonQuoteQuestion =
+      /^(?:what|how|why|when|where|which|who|explain|list|show|compare|tell\s+me|do\s+you|is\s+there|are\s+there)\b/i.test(
+        trimmed,
+      ) ||
+      /\b(?:policy|warranty|return\s+policy|refund|sla|company\s+info|about\s+your\s+company)\b/i.test(trimmed);
+    const eligiblePlainLen = (parsedCommercial?.eligibleItemText ?? trimmed).trim().length;
     const looksLikePendingQuoteReply =
       attachmentIds.length === 0 &&
-      !isEmail &&
+      !isPureEmailOnly &&
       Boolean(memory.pendingQuoteStart) &&
       !hasNegatedQuoteIntent(trimmed) &&
       !isCompareRequest(trimmed) &&
-      !/^(?:what|how|why|when|where|which|who|explain|list|show|compare|tell\s+me)\b/i.test(trimmed) &&
+      !looksLikeNonQuoteQuestion &&
       (structuredPairs.length > 0 ||
         Boolean(extractQuantity(parsedCommercial?.eligibleItemText ?? trimmed)) ||
-        Boolean(wholeFacts?.buyerName || wholeFacts?.buyerPhone));
+        Boolean(wholeFacts?.buyerName || wholeFacts?.buyerPhone) ||
+        (eligiblePlainLen >= 3 && eligiblePlainLen <= 300));
     const quoteIntent =
-      attachmentIds.length === 0 && !isEmail && (isQuoteWorkflowRequest(trimmed) || looksLikePendingQuoteReply);
+      attachmentIds.length === 0 && !isPureEmailOnly && (isQuoteWorkflowRequest(trimmed) || looksLikePendingQuoteReply);
     const hasMultipleSkus = structuredPairs.length >= 2;
     const isExplicitMultiLineList =
       hasMultipleSkus &&
@@ -1832,6 +2527,63 @@ export class RequestParserService {
         requirements: pickedReqs,
         updatedConstraints: memory.activeConstraints,
       };
+    }
+
+    // 1c-iii) "Quote these three, add ₹500 shipping..." referencing recently displayed items
+    const quoteTheseCountMatch =
+      attachmentIds.length === 0 && !isPureEmailOnly && !hasNegatedQuoteIntent(trimmed) && latestList.length > 0
+        ? /\b(?:quote|add)\s+(?:all\s+of\s+|all\s+)?(?:these|those)\s+(two|three|four|five|six|seven|eight|nine|ten|\d{1,2})\b/i.exec(
+            trimmed,
+          )
+        : null;
+    if (quoteTheseCountMatch) {
+      const wordMap: Record<string, number> = {
+        two: 2,
+        three: 3,
+        four: 4,
+        five: 5,
+        six: 6,
+        seven: 7,
+        eight: 8,
+        nine: 9,
+        ten: 10,
+      };
+      const rawTok = quoteTheseCountMatch[1].toLowerCase();
+      const count = wordMap[rawTok] ?? Number(rawTok);
+      if (Number.isFinite(count) && count >= 1 && count <= latestList.length) {
+        const pickedSlice = latestList.slice(0, count);
+        return {
+          task: 'start_or_resume_quote',
+          language,
+          responseFormat,
+          requirements: pickedSlice.map((picked, idx) => ({
+            id: `req-these-${idx + 1}`,
+            originalSpans: [{ start: 0, end: trimmed.length, text: trimmed }],
+            rawText: `${picked.code} ${picked.title}`.trim(),
+            intent: 'quote_workflow',
+            queryMode: 'exact',
+            requestedFields: ['price', 'availability'],
+            entityRefs: [{ raw: picked.code, kind: 'ordinal_ref', resolvedEntityId: picked.entityId }],
+            hardPredicates: [],
+            preferences: [],
+            alternatives: [],
+            exclusions: [],
+            dependencies: [],
+            categoryHint: 'products-services',
+            quantity: extractQuantity(parsedCommercial?.eligibleItemText ?? '') ?? memory.activeConstraints?.quantity ?? null,
+            shippingCharges: idx === 0 ? shippingCharges : null,
+            buyerName: idx === 0 ? (wholeFacts?.buyerName ?? null) : null,
+            buyerContactName: idx === 0 ? (wholeFacts?.buyerContactName ?? null) : null,
+            buyerPhone: idx === 0 ? (wholeFacts?.buyerPhone ?? null) : null,
+            buyerEmail: idx === 0 ? (wholeFacts?.buyerEmail ?? null) : null,
+            buyerAddress: idx === 0 ? (wholeFacts?.buyerAddress ?? null) : null,
+            buyerTaxId: idx === 0 ? (wholeFacts?.buyerTaxId ?? null) : null,
+            commercialFacts: idx === 0 ? wholeFacts : null,
+            structuredSelection: true,
+          })),
+          updatedConstraints: memory.activeConstraints,
+        };
+      }
     }
 
     // 1d) Ordinal edit on active quote/selection ("change the first to four")
@@ -1965,7 +2717,7 @@ export class RequestParserService {
     if (attachmentIds.length === 0 && quoteIntent && structuredPairs.length === 0) {
       const isResumeExistingQuote =
         Boolean(memory.activeReviewId) &&
-        /^(?:please\s+|pls\s+)?(?:continue|resume|open|go\s+back\s+to|back\s+to)\s+(?:my\s+|the\s+|this\s+)?(?:quot(?:e|ation)|draft|review)[.!?\s]*$/i.test(
+        /^(?:please\s+|pls\s+)?(?:continue|resume|open|go\s+back\s+to|back\s+to)\s+(?:my\s+|the\s+|this\s+)?(?:quot(?:e|ation)|qout(?:e|ation)|draft|review)[.!?\s]*$/i.test(
           trimmed,
         );
       // Use ONLY eligible item text (recipient, phone, email, address spans already stripped!)
@@ -1973,77 +2725,40 @@ export class RequestParserService {
       const quotePriceRange = isResumeExistingQuote ? null : extractPriceRange(eligibleForDiscovery);
       const quotePriceCeiling = isResumeExistingQuote || quotePriceRange ? null : extractPriceCeiling(eligibleForDiscovery);
 
-      // Extract leading order quantity + unit ("200 feet of cable", "2.5 hours of installation", "10 air curtains")
-      let quoteQty: string | null = null;
-      let quoteUnit: string | null = null;
-      let strippedProductDesc = isResumeExistingQuote
+      // Strip conversational openers ("I need to make a quote", "i need to make qoute", "Can you create a quotation for me?",
+      // "We want to prepare a quotation of ...", "Mujhe quotation banana hai") cleanly before checking for offerings!
+      const strippedProductDesc = isResumeExistingQuote
         ? ''
         : eligibleForDiscovery
             .replace(
-              /^(?:please\s+|pls\s+)?(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:create|make|prepare|generate|draft|start|build|open|resume|continue|proceed)\s+(?:a\s+|an\s+|the\s+|my\s+)?(?:quot(?:e|ation)|qout(?:e|ation)|estimate|proforma)(?:\s+(?:for|of|with))?\s*/i,
+              /^(?:please\s+|pls\s+)?(?:(?:i|we)\s+(?:need|want|would\s+like|'d\s+like|have)\s+to\s+|(?:i|we)\s+(?:need|want)\s+|let'?s\s+|(?:can|could|would|will)\s+you\s+|mujhe\s+|hamein\s+)?(?:please\s+|pls\s+)?(?:(?:create|make|prepare|generate|draft|start|build|open|resume|continue|proceed|do|get)\s+)?(?:a\s+|an\s+|the\s+|my\s+|ek\s+)?(?:quot(?:e|ation|ations)|qout(?:e|ation|ations)|quat(?:e|ation)|qut(?:e|ation)|estimate|proforma)(?:\s+(?:for|of|with|on))?\s*/i,
               '',
             )
-            .replace(/^(?:please\s+|pls\s+)?(?:quot(?:e|ation)|qout(?:e|ation)|estimate|proforma)(?:\s+(?:for|of|with))?\s*/i, '')
-            .replace(/\b(?:quot(?:e|ation)|qout(?:e|ation)|estimate|proforma)\s*(?:banao|bana\s+do|banado|please|pls)?\s*$/i, '')
+            .replace(
+              /\b(?:a\s+|an\s+|the\s+|my\s+|ek\s+)?(?:quot(?:e|ation)|qout(?:e|ation)|quat(?:e|ation)|qut(?:e|ation)|estimate|proforma)\s*(?:banana\s+hai|banwana\s+hai|banao|bana\s+do|banado|chahiye|please|pls)?\s*$/i,
+              '',
+            )
+            .replace(/^(?:for|of|with|about)\s+/i, '')
             .replace(/[?!.,;\s]+$/g, '')
             .trim();
 
-      let measureSourceText = strippedProductDesc;
-      if (!isResumeExistingQuote && strippedProductDesc) {
-        // Check explicit "200 feet of cable" / "2.5 hours of consulting" before measure predicates so order qty isn't misread as a width filter
-        const qtyUnitOfMatch =
-          /^(\d[\d,]*(?:\.\d+)?)\s*(units?|pcs?|pieces?|nos?|sets?|boxes?|packs?|nag|rft|sqft|sq\.?\s*ft|mtrs?|meters?|metres?|ft|feet|hours?|hrs?|hr|days?|months?|visits?|kg|kgs|liters?|litres?)\s+(?:of\s+)?(.+)$/i.exec(
-            strippedProductDesc,
-          );
-        if (qtyUnitOfMatch?.[1] && qtyUnitOfMatch[3]) {
-          const parsedQty = parseIndianNumberExpression(qtyUnitOfMatch[1]);
-          const remainder = qtyUnitOfMatch[3].trim();
-          // Ensure "2 metre models" isn't mistaken for qty=2 if remainder starts with "models/wide"
-          if (
-            parsedQty &&
-            !/^(?:models?|variants?|wide|width|high|height|opening|door)\b/i.test(remainder)
-          ) {
-            quoteQty = parsedQty;
-            quoteUnit = qtyUnitOfMatch[2].toLowerCase();
-            strippedProductDesc = remainder;
-            measureSourceText = remainder;
-          }
-        }
-        if (quoteQty === null) {
-          const leadCountMatch = /^(\d[\d,]*(?:\.\d+)?)\s+(?!(?:mm|cm|m|mtrs?|meters?|metres?|ft|feet|inch|inches|w|kw|db)\b)(.+)$/i.exec(
-            strippedProductDesc,
-          );
-          if (leadCountMatch?.[1] && leadCountMatch[2]) {
-            const parsedQty = parseIndianNumberExpression(leadCountMatch[1]);
-            if (parsedQty) {
-              quoteQty = parsedQty;
-              strippedProductDesc = leadCountMatch[2].trim();
-              measureSourceText = strippedProductDesc;
-            }
-          }
-        }
-        if (quoteQty === null) {
-          quoteQty = extractQuantity(eligibleForDiscovery);
-        }
-      }
+      const NON_OFFERING_STUB_RE =
+        /^(?:me|us|it|this|that|these|them|one|please|pls|now|for\s+me|for\s+us|for\s+this|for\s+these|for\s+them|with\s+(?:these|them|same)|same\s+(?:items|list|selection)|further|today|asap|(?:i|we)\s+(?:need|want)(?:\s+to)?(?:\s+(?:make|create|prepare|get|start|build))?(?:\s+(?:a|an|the))?)$/i;
 
-      const quoteMeasures = isResumeExistingQuote ? [] : extractMeasurePredicates(measureSourceText);
-      const cleanDesc = strippedProductDesc.replace(/^[,\s:;.\-]+|[?!.,;\s]+$/g, '').trim();
-      const isNonOfferingStub =
-        !cleanDesc ||
-        cleanDesc.length < 3 ||
-        /^(?:me|us|it|this|that|these|them|one|please|pls|now|for\s+me|for\s+us|for\s+this|for\s+these|for\s+them|with\s+(?:these|them|same)|same\s+(?:items|list|selection)|further|today|asap)$/i.test(
-          cleanDesc,
-        ) ||
-        Boolean(wholeFacts?.buyerName && cleanDesc.toLowerCase() === wholeFacts.buyerName.toLowerCase());
+      const isOpenerOnly =
+        isResumeExistingQuote ||
+        !strippedProductDesc ||
+        strippedProductDesc.length < 3 ||
+        NON_OFFERING_STUB_RE.test(strippedProductDesc) ||
+        Boolean(wholeFacts?.buyerName && strippedProductDesc.toLowerCase() === wholeFacts.buyerName.toLowerCase());
 
-      const hasDescriptiveOffering =
-        !isResumeExistingQuote &&
-        !isNonOfferingStub &&
-        (quoteMeasures.length > 0 ||
-          Boolean(quotePriceCeiling) ||
-          Boolean(quotePriceRange) ||
-          cleanDesc.length >= 3);
+      const plainOfferings = isOpenerOnly ? [] : splitPlainOfferingRequirements(strippedProductDesc);
+      const validOfferings = plainOfferings.filter(
+        (o) =>
+          o.query.length >= 2 &&
+          !NON_OFFERING_STUB_RE.test(o.query) &&
+          !(wholeFacts?.buyerName && o.query.toLowerCase() === wholeFacts.buyerName.toLowerCase()),
+      );
 
       const quantityDistribution: 'single_model' | 'each_selected' = /\b(?:each|per\s+item|sabki|har\s+ek)\b/i.test(
         eligibleForDiscovery,
@@ -2051,66 +2766,71 @@ export class RequestParserService {
         ? 'each_selected'
         : 'single_model';
 
-      if (hasDescriptiveOffering) {
-        const hardPredicates: HardPredicate[] = [...quoteMeasures];
-        if (quotePriceRange) {
-          hardPredicates.push({
-            kind: 'price_range',
-            field: 'price',
-            operator: 'between',
-            value: quotePriceRange.min,
-            maxValue: quotePriceRange.max,
-            currency: quotePriceRange.currency,
-            explicit: true,
-          });
-        } else if (quotePriceCeiling) {
-          hardPredicates.push({
-            kind: 'price_ceiling',
-            field: 'price',
-            operator: '<=',
-            value: quotePriceCeiling.amount,
-            currency: quotePriceCeiling.currency,
-            explicit: quotePriceCeiling.explicit,
-          });
-        }
+      if (validOfferings.length > 0) {
+        const discoveryReqs: Requirement[] = validOfferings.map((off, idx) => {
+          const itemMeasures = extractMeasurePredicates(off.query);
+          const hardPredicates: HardPredicate[] = [...itemMeasures];
+          if (idx === 0 && quotePriceRange) {
+            hardPredicates.push({
+              kind: 'price_range',
+              field: 'price',
+              operator: 'between',
+              value: quotePriceRange.min,
+              maxValue: quotePriceRange.max,
+              currency: quotePriceRange.currency,
+              explicit: true,
+            });
+          } else if (idx === 0 && quotePriceCeiling) {
+            hardPredicates.push({
+              kind: 'price_ceiling',
+              field: 'price',
+              operator: '<=',
+              value: quotePriceCeiling.amount,
+              currency: quotePriceCeiling.currency,
+              explicit: quotePriceCeiling.explicit,
+            });
+          }
+          const resolvedQty = off.quantity ?? (validOfferings.length === 1 ? extractQuantity(eligibleForDiscovery) : null);
+          return {
+            id: `req-quote-discover-${idx + 1}`,
+            originalSpans: [{ start: 0, end: trimmed.length, text: off.rawSegment }],
+            rawText: off.query,
+            intent: 'quote_workflow',
+            queryMode: 'discovery',
+            requestedFields: ['price', 'availability', 'specifications'],
+            entityRefs: [],
+            hardPredicates,
+            preferences: [],
+            alternatives: [],
+            exclusions: [],
+            dependencies: [],
+            categoryHint: 'products-services',
+            normalizedQuery: off.query,
+            quantity: resolvedQty,
+            unit: off.unit,
+            shippingCharges: idx === 0 ? shippingCharges : null,
+            buyerName: idx === 0 ? (wholeFacts?.buyerName ?? null) : null,
+            buyerContactName: idx === 0 ? (wholeFacts?.buyerContactName ?? null) : null,
+            buyerPhone: idx === 0 ? (wholeFacts?.buyerPhone ?? null) : null,
+            buyerEmail: idx === 0 ? (wholeFacts?.buyerEmail ?? null) : null,
+            buyerAddress: idx === 0 ? (wholeFacts?.buyerAddress ?? null) : null,
+            buyerTaxId: idx === 0 ? (wholeFacts?.buyerTaxId ?? null) : null,
+            buyerTaxIdPlaceholder: idx === 0 ? (wholeFacts?.buyerTaxIdPlaceholder ?? null) : null,
+            commercialFacts: idx === 0 ? wholeFacts : null,
+            quantityDistribution,
+          };
+        });
         return {
           task: 'start_or_resume_quote',
           language,
           responseFormat,
-          requirements: [
-            {
-              id: 'req-quote-discover-1',
-              originalSpans: [{ start: 0, end: trimmed.length, text: trimmed }],
-              rawText: cleanDesc,
-              intent: 'quote_workflow',
-              queryMode: 'discovery',
-              requestedFields: ['price', 'availability', 'specifications'],
-              entityRefs: [],
-              hardPredicates,
-              preferences: [],
-              alternatives: [],
-              exclusions: [],
-              dependencies: [],
-              categoryHint: 'products-services',
-              normalizedQuery: cleanDesc,
-              quantity: quoteQty,
-              unit: quoteUnit,
-              shippingCharges,
-              buyerName: wholeFacts?.buyerName ?? null,
-              buyerContactName: wholeFacts?.buyerContactName ?? null,
-              buyerPhone: wholeFacts?.buyerPhone ?? null,
-              buyerEmail: wholeFacts?.buyerEmail ?? null,
-              buyerAddress: wholeFacts?.buyerAddress ?? null,
-              buyerTaxId: wholeFacts?.buyerTaxId ?? null,
-              buyerTaxIdPlaceholder: wholeFacts?.buyerTaxIdPlaceholder ?? null,
-              commercialFacts: wholeFacts,
-              quantityDistribution,
-            },
-          ],
+          requirements: discoveryReqs,
           updatedConstraints: {
             ...memory.activeConstraints,
-            quantity: quoteQty ?? memory.activeConstraints?.quantity ?? null,
-            predicates: hardPredicates.length ? hardPredicates : memory.activeConstraints?.predicates,
+            quantity: discoveryReqs[0]?.quantity ?? memory.activeConstraints?.quantity ?? null,
+            predicates: discoveryReqs[0]?.hardPredicates.length
+              ? discoveryReqs[0].hardPredicates
+              : memory.activeConstraints?.predicates,
           },
         };
       }
@@ -2133,8 +2853,8 @@ export class RequestParserService {
             alternatives: [],
             exclusions: [],
             dependencies: [],
-            quantity: quoteQty,
-            unit: quoteUnit,
+            quantity: null,
+            unit: null,
             shippingCharges,
             buyerName: wholeFacts?.buyerName ?? null,
             buyerContactName: wholeFacts?.buyerContactName ?? null,
@@ -2668,6 +3388,15 @@ export class RequestParserService {
       entityRefs.push({ raw: dr, kind: 'document_ref' });
     }
 
+    // Parse explicit display/choice count (1..100, up to 3 digits) independently of order quantity
+    const displayCountMatch =
+      /\b(?:top|show(?:\s+me)?|list|give(?:\s+me)?|find|see)\s+(\d{1,3})\s+(?:distinct\s+|verified\s+|matching\s+)?(?:types?\s+of\s+|models?\s+of\s+|options?\s+for\s+)?(?!₹|rs\.?\b|inr\b|usd\b|mm\b|cm\b|m\b|ml\b|l\b|kg\b|hrs?\b|hours?\b)[a-z]/i.exec(
+        text,
+      );
+    const requestedCount = displayCountMatch?.[1]
+      ? Math.min(100, Math.max(1, Number(displayCountMatch[1])))
+      : responseFormat?.targetItemCount ?? null;
+
     return {
       id,
       originalSpans: [{ start: clause.start, end: clause.end, text: clause.text }],
@@ -2683,6 +3412,7 @@ export class RequestParserService {
       dependencies: [],
       categoryHint,
       quantity,
+      requestedCount,
       extremeDirection: extremeDir,
       ambiguousReference,
     };

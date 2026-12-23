@@ -5,6 +5,7 @@ import { Download, RefreshCw, ChevronLeft, ChevronRight, FileSpreadsheet, Clipbo
 import {
   type Audience,
   getRfqExportUrl,
+  patchRfqLine,
   retryRfqJob,
 } from "@/lib/conversations/api";
 import { createQuoteReview } from "@/lib/commercial/api";
@@ -42,6 +43,7 @@ export function RfqLedgerCard({
   const [page, setPage] = React.useState(1);
   const [retrying, setRetrying] = React.useState(false);
   const [creatingReview, setCreatingReview] = React.useState(false);
+  const [togglingLineId, setTogglingLineId] = React.useState<string | null>(null);
 
   const jobQuery = useRfqJob(userId, workspaceId, rfqJobId, audience);
   const linesQuery = useRfqLines(userId, workspaceId, rfqJobId, audience, statusFilter, page);
@@ -79,11 +81,33 @@ export function RfqLedgerCard({
     }
   };
 
+  const handleToggleInclude = async (lineId: string, currentlyExcluded: boolean) => {
+    setTogglingLineId(lineId);
+    try {
+      await patchRfqLine(workspaceId, rfqJobId, lineId, {
+        audience,
+        exclude: !currentlyExcluded,
+      });
+      onToast(currentlyExcluded ? "Line re-included for quotation" : "Line excluded from quotation");
+      void jobQuery.refetch();
+      void linesQuery.refetch();
+    } catch (err) {
+      onToast(describeApiError(err, "Could not update line selection"));
+    } finally {
+      setTogglingLineId(null);
+    }
+  };
+
   const handleRetry = async () => {
     setRetrying(true);
     try {
-      const res = await retryRfqJob(workspaceId, rfqJobId);
-      onToast(res.retriedLines > 0 ? `Re-queued ${res.retriedLines} line(s)` : "No failed lines to retry");
+      const onlyFailed = Boolean(job && job.failedCount > 0);
+      const res = await retryRfqJob(workspaceId, rfqJobId, { includeUnmatched: !onlyFailed });
+      onToast(
+        res.retriedLines > 0
+          ? `Re-queued ${res.retriedLines} ${onlyFailed ? "failed " : ""}line(s)`
+          : "No failed lines to retry",
+      );
       void jobQuery.refetch();
       void linesQuery.refetch();
     } catch (err) {
@@ -94,6 +118,8 @@ export function RfqLedgerCard({
   };
 
   const totalPages = lines ? Math.max(1, Math.ceil(lines.total / lines.pageSize)) : 1;
+  const rangeStart = lines && lines.total > 0 ? (page - 1) * lines.pageSize + 1 : 0;
+  const rangeEnd = lines ? Math.min(lines.total, page * lines.pageSize) : 0;
 
   return (
     <div
@@ -159,7 +185,7 @@ export function RfqLedgerCard({
               }}
             >
               <ClipboardCheck size={12} aria-hidden="true" />
-              <span>{creatingReview ? "Opening Review…" : "Open Quote Review"}</span>
+              <span>{creatingReview ? "Opening Review…" : "Quote all included lines"}</span>
             </button>
           ) : null}
           {job && (job.failedCount > 0 || job.unmatchedCount > 0) ? (
@@ -180,7 +206,13 @@ export function RfqLedgerCard({
               }}
             >
               <RefreshCw size={12} aria-hidden="true" />
-              <span>{retrying ? "Retrying…" : "Retry Unresolved"}</span>
+              <span>
+                {retrying
+                  ? "Retrying…"
+                  : job.failedCount > 0
+                    ? `Retry Failed (${job.failedCount})`
+                    : "Retry Unmatched"}
+              </span>
             </button>
           ) : null}
           <a
@@ -243,6 +275,7 @@ export function RfqLedgerCard({
         <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.76rem" }}>
           <thead>
             <tr style={{ textAlign: "left", borderBottom: "1px solid var(--border-subtle, #e2e8f0)", color: "var(--text-tertiary)" }}>
+              <th style={{ padding: "6px 4px", width: "32px" }}>Inc</th>
               <th style={{ padding: "6px 4px" }}>#</th>
               <th style={{ padding: "6px 4px" }}>Requested</th>
               <th style={{ padding: "6px 4px" }}>Qty</th>
@@ -255,9 +288,25 @@ export function RfqLedgerCard({
             {(lines?.items ?? []).map((item) => {
               const price = item.commercialSummary?.unitPrice;
               const cur = item.commercialSummary?.currency;
+              const isExcluded = Boolean(item.commercialSummary?.excluded);
               const evId = item.evidenceRefs?.[0]?.evidenceId ?? null;
               return (
-                <tr key={item.lineId} style={{ borderBottom: "1px solid var(--border-subtle, #f1f5f9)" }}>
+                <tr
+                  key={item.lineId}
+                  style={{
+                    borderBottom: "1px solid var(--border-subtle, #f1f5f9)",
+                    opacity: isExcluded ? 0.55 : 1,
+                  }}
+                >
+                  <td style={{ padding: "6px 4px" }}>
+                    <input
+                      type="checkbox"
+                      checked={!isExcluded}
+                      disabled={togglingLineId === item.lineId}
+                      aria-label={`${isExcluded ? "Include" : "Exclude"} line ${item.lineOrdinal}`}
+                      onChange={() => void handleToggleInclude(item.lineId, isExcluded)}
+                    />
+                  </td>
                   <td style={{ padding: "6px 4px", color: "var(--text-tertiary)" }}>{item.lineOrdinal}</td>
                   <td style={{ padding: "6px 4px" }}>
                     <div style={{ fontWeight: 600 }}>{item.extractedCode || item.extractedDescription.slice(0, 60)}</div>
@@ -309,7 +358,7 @@ export function RfqLedgerCard({
       {lines && lines.total > lines.pageSize ? (
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "0.74rem" }}>
           <span>
-            Page {page} of {totalPages} ({lines.total} lines)
+            Showing {rangeStart}–{rangeEnd} of {lines.total} lines · Page {page} of {totalPages}
           </span>
           <div style={{ display: "flex", gap: "6px" }}>
             <button

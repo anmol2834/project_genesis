@@ -58,8 +58,8 @@ export class DatabaseService implements OnApplicationBootstrap, OnModuleDestroy 
     }
 
     installDnsFallback();
-    const poolMax = this.configService.get<number>('database.poolMax', 10);
-    const poolMin = Math.min(this.configService.get<number>('database.poolMin', 1), poolMax);
+    const poolMax = this.configService.get<number>('database.poolMax', 16);
+    const poolMin = Math.min(this.configService.get<number>('database.poolMin', 2), poolMax);
     const configuredIdleMs = this.configService.get<number>('database.poolIdleTimeoutMs', 60_000);
     this.pool = new Pool({
       connectionString,
@@ -71,7 +71,7 @@ export class DatabaseService implements OnApplicationBootstrap, OnModuleDestroy 
       keepAlive: true,
       keepAliveInitialDelayMillis: 10_000,
       // Allow enough budget for Neon serverless cold wake-up and parallel TLS handshakes on refresh.
-      connectionTimeoutMillis: 15_000,
+      connectionTimeoutMillis: 20_000,
     });
 
     this.pool.on('error', (error) => {

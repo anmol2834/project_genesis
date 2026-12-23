@@ -503,11 +503,15 @@ function createIsolatedHarness(customCatalog?: CatalogFixture[]) {
         const aid = params.find((p): p is string => typeof p === 'string' && workflowActionsById.has(p));
         if (aid) {
           const cur = workflowActionsById.get(aid)!;
+          if (qLow.includes("and state = 'proposed'") && cur.state !== 'proposed') {
+            return { rows: [] };
+          }
           const nextState = params.find(
             (p): p is string => p === 'committed' || p === 'skipped' || p === 'superseded',
           );
           cur.state = nextState ?? 'committed';
           cur.settled_at = new Date().toISOString();
+          return { rows: [{ id: aid }] };
         }
         return { rows: [] };
       }

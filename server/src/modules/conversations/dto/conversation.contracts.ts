@@ -22,6 +22,8 @@ export type RequirementIntent =
   | 'acknowledgment'
   | 'platform_help'
   | 'workflow_clarify'
+  | 'workflow_defer'
+  | 'workflow_objection'
   | 'compose_email'
   | 'edit_draft'
   | 'compare_options'
@@ -277,6 +279,8 @@ export interface WorkflowNextAction {
 
 export interface WorkflowInteractionContract {
   workflowId: string;
+  caseId?: string | null;
+  ownerTurnId?: string | null;
   reviewId: string | null;
   draftId?: string | null;
   revision: number;
@@ -284,6 +288,52 @@ export interface WorkflowInteractionContract {
   actionState: 'proposed' | 'committed' | 'skipped' | 'superseded';
   nextAction: WorkflowNextAction | null;
   receipt?: Record<string, unknown> | null;
+}
+
+export interface TurnOwnedArtifactView {
+  id: string;
+  ownerTurnId: string;
+  caseId: string | null;
+  reviewId: string;
+  draftVersionId: string;
+  draftCode: string;
+  versionNumber: number;
+  fileName: string;
+  buyerName: string | null;
+  approvalStatus: string;
+  pdfStatus: 'queued' | 'rendering' | 'ready' | 'failed';
+  pdfPageCount: number | null;
+  pdfSizeBytes: number | null;
+  pdfError: string | null;
+  generationSource: 'manual_confirm' | 'chat_requested_draft' | 'rfq_requested_draft' | 'legacy_backfill';
+  totals?: {
+    currency?: string | null;
+    subtotal?: string | null;
+    grandTotal?: string | null;
+    taxConfirmed?: boolean;
+  } | null;
+  createdAt: string;
+}
+
+export interface QuoteGapRow {
+  lineId: string;
+  ordinal: number;
+  displayName: string;
+  itemCode: string | null;
+  unit: string | null;
+  reason: string;
+}
+
+export interface QuoteGapModel {
+  missingBuyerFields: Array<'buyerName' | 'phone'>;
+  missingQuantityRows: QuoteGapRow[];
+  unitConflicts: QuoteGapRow[];
+  unresolvedMatches: QuoteGapRow[];
+  commercialBlockers: Array<{ lineId?: string | null; ordinal?: number | null; code: string; message: string }>;
+  warnings: Array<{ lineId?: string | null; ordinal?: number | null; code: string; message: string }>;
+  requiredDecisions: Array<{ lineId?: string | null; ordinal?: number | null; code: string; severity: 'blocking' | 'warning'; message: string }>;
+  canGenerate: boolean;
+  revision: number;
 }
 
 export interface AggregateProofReceipt {
@@ -370,21 +420,45 @@ export interface QuoteDocumentActionRef {
   versionNumber?: number | null;
 }
 
+export interface ListSelectionCommand {
+  scope: 'all_listed' | 'selected_only' | 'first_n';
+  assertedCount?: number | null;
+  excludedOrdinals?: number[];
+  defaultQuantity?: string | null;
+  unit?: string | null;
+  isSharedTotal?: boolean;
+  ordinalOverrides?: Array<{ ordinal: number; quantity: string; unit?: string | null }>;
+  /** True when user explicitly asked to apply against an earlier review rather than a pending list */
+  targetEarlierReview?: boolean;
+}
+
 export interface QuoteEditCommandIntent {
   kind:
     | 'update_quantity'
+    | 'apply_list_selection'
+    | 'reconcile_quantity_complaint'
     | 'apply_discount'
     | 'replace_item'
+    | 'remove_item'
     | 'update_payment_terms'
     | 'update_freight'
     | 'update_buyer_details';
   focusedLine?: boolean;
   allPendingQty?: boolean;
+  /** Distinguishes "Set the rest to 10" (`missing_only`) vs "change every line to 10" (`all_included`). */
+  bulkQtyScope?: 'missing_only' | 'all_included';
+  targetReviewScope?: 'active' | 'earlier';
+  listSelection?: ListSelectionCommand | null;
   targetOrdinal?: number | null;
   targetCode?: string | null;
   replacementCode?: string | null;
   newQuantity?: string | null;
   unit?: string | null;
+  ordinalUpdates?: Array<{ ordinal: number; quantity: string; unit?: string | null }> | null;
+  missingRelativeUpdates?: {
+    firstN?: { count: number; quantity: string; unit?: string | null } | null;
+    lastN?: { count: number; quantity: string; unit?: string | null } | null;
+  } | null;
   discountPct?: number | null;
   paymentTerms?: string | null;
   freightMode?: 'included' | 'chargeable' | 'waived' | 'inapplicable' | 'unresolved' | null;
@@ -431,6 +505,7 @@ export interface Requirement {
   commercialFacts?: WholeMessageCommercialFacts | null;
   combinedTotalAllocation?: { total: string; unit: string | null; skus: string[] } | null;
   quantityDistribution?: 'single_model' | 'each_selected' | null;
+  requestedCount?: number | null;
   quoteDocumentRef?: QuoteDocumentActionRef | null;
   quoteEditCommand?: QuoteEditCommandIntent | null;
   extremeDirection?: 'min' | 'max' | null;
@@ -551,6 +626,7 @@ export interface TurnResult {
     revision: number;
   } | null;
   workflow?: WorkflowInteractionContract | null;
+  artifacts?: TurnOwnedArtifactView[];
   browseItems?: BrowseCatalogItemView[];
   aggregateProofs?: AggregateProofReceipt[];
   policyVersion?: string;
@@ -567,12 +643,14 @@ export interface DisplayedItemMemory {
   basis?: string | null;
   sourceVersionId?: string | null;
   turnId: string;
+  sourceAt?: string;
 }
 
 export interface ThreadArtifactMemory {
   kind: 'email_draft' | 'comparison' | 'summary' | 'explanation';
   revision: number;
   turnId: string;
+  sourceAt?: string;
   title?: string | null;
   subject?: string | null;
   recipient?: string | null;
@@ -601,13 +679,38 @@ export interface ThreadArtifactMemory {
   }>;
 }
 
+export interface ActiveSelectionPointer {
+  workflowId: string;
+  caseId?: string | null;
+  actionId: string;
+  actionRevision: number;
+  sourceTurnId: string;
+  sourceAt?: string;
+  expiresAt?: string;
+  categoryLabel?: string | null;
+  queryLabel?: string | null;
+  resultSessionId?: string | null;
+  pageNumber?: number;
+  items: DisplayedItemMemory[];
+  commercialFacts?: WholeMessageCommercialFacts | null;
+  requestedQuantity?: string | null;
+  requestedUnit?: string | null;
+}
+
 export interface ThreadMemoryState {
   displayedLists?: Array<{
     turnId: string;
     label: string;
     categoryLabel?: string | null;
+    sourceAt?: string;
     items: DisplayedItemMemory[];
   }>;
+  /** Authoritative pointer to the currently pending option selection (takes precedence over older reviews for list-directed commands). */
+  activeSelection?: ActiveSelectionPointer | null;
+  /** Short validated lineage of recent option sets for recovery when a user refers back to an earlier listed set. */
+  selectionHistory?: ActiveSelectionPointer[];
+  /** Earlier review IDs created in this thread so Quote A remains accessible when Quote B begins. */
+  priorReviewIds?: string[];
   /** Explicitly selected items (NEVER auto-populated merely from displaying a single browse result). */
   explicitSelectedItems?: Array<{
     entityId: string;
@@ -616,16 +719,31 @@ export interface ThreadMemoryState {
     title: string;
     quantity?: string | null;
     unit?: string | null;
+    sourceAt?: string;
   }>;
   selectedEntityId?: string | null;
   selectedCode?: string | null;
   selectedTitle?: string | null;
+  selectedEntitySourceAt?: string | null;
   activeCategoryLabel?: string | null;
   activeResultSessionId?: string | null;
+  activeCaseId?: string | null;
   activeWorkflowId?: string | null;
   activeReviewId?: string | null;
+  activeReviewSourceAt?: string | null;
   activeFocusLineId?: string | null;
   pendingQuoteStart?: boolean;
+  pendingQuoteStartSourceAt?: string | null;
+  pendingQuoteContext?: {
+    rawMessage: string;
+    normalizedQuery: string;
+    quantity: string | null;
+    unit: string | null;
+    commercialFacts: WholeMessageCommercialFacts | null;
+    hardPredicates: HardPredicate[];
+    turnId?: string | null;
+    sourceAt?: string;
+  } | null;
   lastPendingActionId?: string | null;
   lastPendingActionKind?: WorkflowActionKind | null;
   lastTask?: TurnTask | null;
@@ -638,6 +756,7 @@ export interface ThreadMemoryState {
     messageText: string;
     answerSummary: string;
     language: AnswerLanguage;
+    sourceAt?: string;
   }>;
   activeConstraints?: {
     quantity?: string | null;
@@ -648,6 +767,7 @@ export interface ThreadMemoryState {
     language?: AnswerLanguage;
     format?: PresentationFormatPreference;
     forbidTables?: boolean;
+    sourceAt?: string;
   };
 }
 
@@ -658,6 +778,7 @@ export const turnInputSchema = z.object({
   message: z.string().trim().min(1).max(8000),
   attachmentIds: z.array(z.string().uuid()).max(10).default([]),
   requestedAudience: z.enum(['buyer', 'internal']).default('buyer'),
+  async: z.boolean().optional(),
 });
 
 export type TurnInput = z.infer<typeof turnInputSchema>;

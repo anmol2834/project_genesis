@@ -14,6 +14,7 @@ import { ConversationWorkflowService } from './services/conversation-workflow.se
 import { ConversationService } from './services/conversation.service.js';
 import { RequestParserService } from './services/request-parser.service.js';
 import { ResultSessionService } from './services/result-session.service.js';
+import { WorkingContextService } from './services/working-context.service.js';
 
 @Module({
   imports: [AiModule, StorageModule, KnowledgeCoreModule, PricingModule, QuotationsModule, RfqModule, SchedulesModule],
@@ -23,10 +24,17 @@ import { ResultSessionService } from './services/result-session.service.js';
     ClaimVerifierService,
     AnswerRendererService,
     ResultSessionService,
+    WorkingContextService,
     ConversationWorkflowService,
     ConversationService,
     ChannelAdapterService,
   ],
-  exports: [ConversationService, ResultSessionService, ConversationWorkflowService, ChannelAdapterService],
+  exports: [
+    ConversationService,
+    ResultSessionService,
+    WorkingContextService,
+    ConversationWorkflowService,
+    ChannelAdapterService,
+  ],
 })
 export class ConversationsModule {}

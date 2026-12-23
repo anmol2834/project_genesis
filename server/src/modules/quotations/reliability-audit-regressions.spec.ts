@@ -153,6 +153,18 @@ describe('Phase 0–6 Reliability Audit Regressions', () => {
           return { rows: [{ id: reviewId }] };
         }
         if (low.includes('insert into quote_review_lines')) {
+          if (low.includes('jsonb_to_recordset')) {
+            const jsonStr = params.find((p): p is string => typeof p === 'string' && p.startsWith('['));
+            const batch = jsonStr ? (JSON.parse(jsonStr) as Array<Record<string, unknown>>) : [];
+            for (const row of batch) {
+              savedLines.push({
+                id: `77777777-7777-4777-8777-${String(savedLines.length + 1).padStart(12, '0')}`,
+                ...row,
+                metadata_json: row.metadata_json ?? {},
+              });
+            }
+            return { rows: [] };
+          }
           savedLines.push({
             id: `77777777-7777-4777-8777-${String(savedLines.length + 1).padStart(12, '0')}`,
             ordinal: params[2],
@@ -374,6 +386,18 @@ describe('Phase 0–6 Reliability Audit Regressions', () => {
           return { rows: [{ id: reviewId }] };
         }
         if (low.includes('insert into quote_review_lines')) {
+          if (low.includes('jsonb_to_recordset')) {
+            const jsonStr = params.find((p): p is string => typeof p === 'string' && p.startsWith('['));
+            const batch = jsonStr ? (JSON.parse(jsonStr) as Array<Record<string, unknown>>) : [];
+            for (const row of batch) {
+              savedLines.push({
+                id: `77777777-7777-4777-8777-${String(savedLines.length + 1).padStart(12, '0')}`,
+                ...row,
+                metadata_json: row.metadata_json ?? {},
+              });
+            }
+            return { rows: [] };
+          }
           savedLines.push({
             id: '77777777-7777-4777-8777-000000000001',
             ordinal: params[2],

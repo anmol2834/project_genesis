@@ -5,12 +5,8 @@ import {
   AlertTriangle,
   ArrowRight,
   Check,
-  CheckCircle2,
-  Download,
-  FileCheck2,
   Loader2,
   PackageCheck,
-  RefreshCw,
   RotateCcw,
   SkipForward,
 } from "lucide-react";
@@ -23,8 +19,6 @@ import type {
 import {
   commitWorkflowAction,
   getDraftPdfStatus,
-  getQuoteDraftPdfUrl,
-  retryDraftPdf,
   startQuoteFromSelection,
   type DraftPdfStatusView,
   type QuoteReviewDetail,
@@ -32,6 +26,7 @@ import {
 import { describeApiError } from "@/lib/api/errors";
 import { useCan } from "./WorkspaceAccessContext";
 import { WorkspaceQuoteCard } from "./WorkspaceQuoteCard";
+import { TurnArtifactCard } from "./TurnArtifactCard";
 
 interface WorkflowActionPanelProps {
   userId: string;
@@ -68,7 +63,7 @@ export function WorkflowActionPanel({
   audience,
   readOnly = false,
   workflow,
-  settledReceipts,
+  settledReceipts: _settledReceipts,
   legacyRecoveryPreview,
   onWorkflowUpdated,
   onDismissLegacyRecovery,
@@ -251,7 +246,7 @@ export function WorkflowActionPanel({
     }
   };
 
-  if (!action && settledReceipts.length === 0 && !legacyRecoveryPreview) return null;
+  if (!action && !legacyRecoveryPreview) return null;
 
   return (
     <div ref={panelRootRef} className="mt-3 flex w-full min-w-0 max-w-full flex-col gap-2.5" data-testid="workflow-action-panel">
@@ -263,20 +258,6 @@ export function WorkflowActionPanel({
           <span>
             Read-only audit view — you can inspect this teammate&apos;s workflow and download existing PDFs, but only the thread creator can submit steps or modify this quote.
           </span>
-        </div>
-      ) : null}
-      {/* Compact Read-Only Receipts for Settled Steps (never reopens old forms!) */}
-      {settledReceipts.length > 0 ? (
-        <div className="flex flex-wrap gap-1.5">
-          {settledReceipts.slice(0, 4).map((rec) => (
-            <span
-              key={rec.actionId}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-card-subtle)] px-2.5 py-1 text-[10.5px] text-[var(--text-secondary)]"
-            >
-              <CheckCircle2 size={11} className="text-emerald-600" aria-hidden="true" />
-              <span>{rec.summary}</span>
-            </span>
-          ))}
         </div>
       ) : null}
 
@@ -363,8 +344,8 @@ export function WorkflowActionPanel({
                         const prevRow = next[it.entityId] ?? { selected: false, qty: "" };
                         const fallbackQty =
                           distMode === "each_selected" || items.length === 1
-                            ? (it.defaultQuantity ?? reqQty) || "1"
-                            : "1";
+                            ? (it.defaultQuantity ?? reqQty) || ""
+                            : "";
                         next[it.entityId] = allChecked
                           ? { selected: false, qty: prevRow.qty }
                           : { selected: true, qty: prevRow.qty || fallbackQty };
@@ -378,7 +359,7 @@ export function WorkflowActionPanel({
                     (i) => selectedMap[i.entityId]?.selected,
                   )
                     ? "Deselect all"
-                    : "Select all"}
+                    : "Select visible options"}
                 </button>
               ) : null}
               {action.canSkip ? (
@@ -411,9 +392,9 @@ export function WorkflowActionPanel({
                     if (nextSelected && !defaultForRow) {
                       const selectedCount = Object.values(prev).filter((v) => v.selected).length;
                       if (distMode === "each_selected" || selectedCount === 0) {
-                        defaultForRow = item.defaultQuantity?.trim() || reqQty || "1";
+                        defaultForRow = item.defaultQuantity?.trim() || reqQty || "";
                       } else {
-                        defaultForRow = "1";
+                        defaultForRow = "";
                       }
                     }
                     return {
@@ -448,7 +429,19 @@ export function WorkflowActionPanel({
                         <div className="truncate text-xs font-medium text-[var(--text-primary)]">{item.title}</div>
                         <div className="font-mono text-[10px] text-[var(--text-tertiary)]">
                           {item.code}
-                          {item.priceAmount ? ` · ${item.currency === "INR" ? "₹" : `${item.currency ?? ""} `}${item.priceAmount}` : ""}
+                          {item.priceAmount
+                            ? (() => {
+                                const n = Number(String(item.priceAmount).replace(/,/g, ""));
+                                const cur = (item.currency ?? "").toUpperCase();
+                                const formatted = Number.isFinite(n)
+                                  ? new Intl.NumberFormat(cur === "INR" ? "en-IN" : "en-US", {
+                                      minimumFractionDigits: Math.abs(n - Math.round(n)) < 1e-6 ? 0 : 2,
+                                      maximumFractionDigits: 2,
+                                    }).format(n)
+                                  : String(item.priceAmount).replace(/\.0{2,4}$/, "");
+                                return ` · ${cur === "INR" ? "₹" : cur ? `${cur} ` : ""}${formatted}`;
+                              })()
+                            : ""}
                         </div>
                       </div>
                     </div>
@@ -1098,86 +1091,30 @@ export function WorkflowActionPanel({
         />
       ) : null}
 
-      {/* 6) AUTOMATIC IN-CHAT DRAFT PDF READY / RENDERING / FAILED CARD */}
+      {/* 6) ISOLATED SINGLE-COLUMN DRAFT PDF FILE CARD (Direct attachment download, zero internal template slug) */}
       {action?.kind === "download_draft_pdf" && pdfStatus ? (
-        <section
-          data-testid="workflow-draft-pdf-card"
-          className="rounded-2xl border border-emerald-300/80 bg-[var(--surface-card)] p-4 shadow-[var(--shadow-xs)] dark:border-emerald-800/60"
-        >
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="flex items-start gap-2.5">
-              <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/12 text-emerald-700 dark:text-emerald-300">
-                {pdfStatus.pdfStatus === "rendering" || pdfStatus.pdfStatus === "queued" ? (
-                  <Loader2 size={18} className="animate-spin" />
-                ) : (
-                  <FileCheck2 size={18} />
-                )}
-              </span>
-              <div>
-                <div className="text-xs font-bold text-[var(--text-primary)]">
-                  {pdfStatus.approvalStatus === "pending_approval" ? "Quotation PDF (Pending Approval)" : "Quotation PDF"} ·{" "}
-                  <span className="font-mono">{pdfStatus.draftCode}</span> (v{pdfStatus.versionNumber})
-                </div>
-                <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                  Template: <span className="font-mono">{pdfStatus.templateId}</span> · Approval:{" "}
-                  <strong>
-                    {pdfStatus.approvalStatus === "not_required"
-                      ? "Ready"
-                      : pdfStatus.approvalStatus.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())}
-                  </strong>
-                  {pdfStatus.pageCount ? ` · ${pdfStatus.pageCount} page${pdfStatus.pageCount === 1 ? "" : "s"}` : ""}
-                </div>
-                {pdfStatus.pdfStatus === "failed" ? (
-                  <div className="mt-1 text-[11px] text-red-600">
-                    Rendering failed (your confirmed quotation is safely saved): {pdfStatus.error || "Unknown error"}
-                  </div>
-                ) : null}
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {pdfStatus.pdfStatus === "ready" ? (
-                <a
-                  href={getQuoteDraftPdfUrl(workspaceId, pdfStatus.draftId, audience)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  download={pdfStatus.fileName}
-                  data-testid="in-chat-download-pdf-btn"
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800"
-                >
-                  <Download size={13} aria-hidden="true" />
-                  <span>Download Quotation PDF</span>
-                </a>
-              ) : pdfStatus.pdfStatus === "failed" ? (
-                <button
-                  type="button"
-                  disabled={isMutatingLocked}
-                  onClick={async () => {
-                    setBusy(true);
-                    try {
-                      const retried = await retryDraftPdf(workspaceId, pdfStatus.draftId, audience);
-                      setPdfStatus(retried);
-                      onToast(retried.pdfStatus === "ready" ? "PDF rendered successfully." : "PDF render retry failed.");
-                    } catch (err) {
-                      onToast(describeApiError(err, "Could not retry PDF rendering."));
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-amber-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
-                >
-                  <RefreshCw size={13} className={busy ? "animate-spin" : ""} />
-                  <span>Retry rendering</span>
-                </button>
-              ) : (
-                <span className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] px-3 py-1.5 text-xs text-[var(--text-secondary)]">
-                  <Loader2 size={12} className="animate-spin" />
-                  <span>Creating PDF…</span>
-                </span>
-              )}
-            </div>
-          </div>
-        </section>
+        <TurnArtifactCard
+          workspaceId={workspaceId}
+          audience={audience}
+          readOnly={readOnly}
+          onToast={onToast}
+          artifact={{
+            id: pdfStatus.draftId,
+            ownerTurnId: workflow?.ownerTurnId ?? "",
+            caseId: workflow?.caseId ?? null,
+            reviewId: workflow?.reviewId ?? "",
+            draftVersionId: pdfStatus.draftId,
+            draftCode: pdfStatus.draftCode,
+            versionNumber: pdfStatus.versionNumber,
+            fileName: pdfStatus.fileName || `${pdfStatus.draftCode}.pdf`,
+            approvalStatus: pdfStatus.approvalStatus,
+            pdfStatus: pdfStatus.pdfStatus,
+            pdfPageCount: pdfStatus.pageCount ?? null,
+            pdfSizeBytes: pdfStatus.sizeBytes ?? null,
+            pdfError: pdfStatus.error ?? null,
+            createdAt: new Date().toISOString(),
+          }}
+        />
       ) : null}
     </div>
   );

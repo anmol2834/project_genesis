@@ -67,6 +67,9 @@ export class KnowledgeJobsService implements OnApplicationShutdown {
   private readonly handlers = new Map<KnowledgeJobKind, JobHandler>();
   private readonly startHooks: Array<() => void> = [];
   private timer: NodeJS.Timeout | null = null;
+  private baseIntervalMs = 1_000;
+  private currentPollMs = 1_000;
+  private readonly maxIdlePollMs = 15_000;
   private running = 0;
   private stopping = false;
   private lastTickAtMs: number | null = null;
@@ -106,13 +109,14 @@ export class KnowledgeJobsService implements OnApplicationShutdown {
   }
 
   start(intervalMs = 1_000): void {
-    if (this.timer) return;
+    if (this.activeWorkersInProcess && !this.stopping) return;
     this.stopping = false;
     this.activeWorkersInProcess = true;
+    this.baseIntervalMs = Math.max(250, intervalMs);
+    this.currentPollMs = this.baseIntervalMs;
     this.lastTickAtMs = Date.now();
-    this.timer = setInterval(() => void this.tick(), intervalMs);
-    this.timer.unref?.();
-    this.logger.log(`Knowledge worker started (${this.owner}, concurrency ${this.concurrency})`);
+    this.scheduleNextPoll(this.baseIntervalMs);
+    this.logger.log(`Knowledge worker started (${this.owner}, concurrency ${this.concurrency}, adaptive poll ${this.baseIntervalMs}..${this.maxIdlePollMs}ms)`);
     for (const cb of this.startHooks) {
       try {
         cb();
@@ -122,20 +126,44 @@ export class KnowledgeJobsService implements OnApplicationShutdown {
     }
   }
 
+  private scheduleNextPoll(delayMs: number): void {
+    if (this.stopping || !this.activeWorkersInProcess) return;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      void this.tick()
+        .then((claimed) => {
+          if (claimed > 0) {
+            this.currentPollMs = this.baseIntervalMs;
+          } else {
+            this.currentPollMs = Math.min(this.maxIdlePollMs, Math.round(this.currentPollMs * 1.8));
+          }
+        })
+        .catch(() => {
+          this.currentPollMs = Math.min(this.maxIdlePollMs, Math.round(this.currentPollMs * 2));
+        })
+        .finally(() => {
+          this.scheduleNextPoll(this.currentPollMs);
+        });
+    }, delayMs);
+    this.timer.unref?.();
+  }
+
   /**
    * Immediately nudges the in-process worker after a job commits so newly
    * enqueued parse / index jobs start right away instead of waiting up to
    * one full polling interval. No-op when this process does not run a worker.
    */
   wake(): void {
-    if (!this.timer || this.stopping) return;
+    if (!this.activeWorkersInProcess || this.stopping) return;
+    this.currentPollMs = this.baseIntervalMs;
     setImmediate(() => void this.tick());
   }
 
   stop(): void {
     this.stopping = true;
     this.activeWorkersInProcess = false;
-    if (this.timer) clearInterval(this.timer);
+    if (this.timer) clearTimeout(this.timer);
     this.timer = null;
   }
 

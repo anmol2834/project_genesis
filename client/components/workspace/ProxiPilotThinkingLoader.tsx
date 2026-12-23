@@ -1,120 +1,99 @@
 "use client";
 
 import * as React from "react";
-import Image from "next/image";
-
-const DEFAULT_PHASES = [
-  "Searching published company knowledge…",
-  "Verifying prices, specs & terms…",
-  "Formatting your response…",
-];
+import { ChevronDown, ChevronRight, Square } from "lucide-react";
 
 export interface ProxiPilotThinkingLoaderProps {
-  /** Primary contextual status label (e.g. "Applying Precision Ledger template…") */
+  /** Truthful current stage label (e.g. "Analyzing", "Reading RFQ", "Checking prices", "Preparing PDF") */
   label?: string;
-  /** Optional secondary sub-caption */
+  /** Optional concise completed public steps shown when expanded */
+  completedSteps?: readonly string[];
+  /** Optional secondary sub-caption (used only for explicit compact step transitions) */
   sublabel?: string;
-  /** "full" renders an assistant-style arrival card; "compact" renders a sleek inline bar */
+  /** Optional Stop callback while turn cancellation is possible */
+  onCancel?: () => void;
+  /** "full" renders minimal inline assistant progress; "compact" renders a tighter inline row */
   variant?: "full" | "compact";
-  /** Rotate through default progress hints when no fixed sublabel is provided */
+  /** Retained for backwards-compatible callers; intentionally ignored (never fabricates fake stages) */
   rotateHints?: boolean;
 }
 
 /**
- * Modern, GPU-composited AI thinking & step-transition loader.
- * Uses pure CSS transform/opacity keyframes so it stays silky smooth even on 20 FPS devices.
+ * Minimal, restrained live progress indicator (Section 8):
+ *  - Small 7px pulsing accent dot (~1s soft pulse)
+ *  - Muted shimmer stage label (1.6s highlight sweep) driven ONLY by real stage names
+ *  - Working Stop control when cancellation is available
+ *  - Optional expandable chevron for concise completed public steps
+ *  - Respects prefers-reduced-motion & W3C ARIA polite status region
  */
 export function ProxiPilotThinkingLoader({
   label,
+  completedSteps,
   sublabel,
+  onCancel,
   variant = "full",
-  rotateHints = false,
 }: ProxiPilotThinkingLoaderProps) {
-  const [phaseIndex, setPhaseIndex] = React.useState(0);
-
-  React.useEffect(() => {
-    if (!rotateHints) return;
-    const timer = window.setInterval(() => {
-      setPhaseIndex((prev) => (prev + 1) % DEFAULT_PHASES.length);
-    }, 2200);
-    return () => window.clearInterval(timer);
-  }, [rotateHints]);
-
-  const activeLabel = label || DEFAULT_PHASES[phaseIndex];
-
-  if (variant === "compact") {
-    return (
-      <div
-        role="status"
-        aria-live="polite"
-        className="pp-loader-enter flex items-center gap-3 rounded-xl border border-indigo-200/80 bg-indigo-50/60 px-3.5 py-2.5 text-xs dark:border-indigo-500/30 dark:bg-indigo-950/30"
-      >
-        <div className="pp-wave-bars" aria-hidden="true">
-          <span />
-          <span />
-          <span />
-          <span />
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="truncate font-semibold text-indigo-950 dark:text-indigo-100">
-            {activeLabel}
-          </div>
-          {sublabel ? (
-            <div className="truncate text-[11px] text-indigo-700/80 dark:text-indigo-300/80">
-              {sublabel}
-            </div>
-          ) : null}
-        </div>
-      </div>
-    );
-  }
+  const [expanded, setExpanded] = React.useState(false);
+  const activeLabel = (label || "Analyzing").replace(/…$/, "");
+  const hasSteps = Boolean(completedSteps && completedSteps.length > 0);
 
   return (
     <div
       role="status"
       aria-live="polite"
+      aria-atomic="true"
       data-testid="proxipilot-thinking-loader"
-      className="pp-loader-enter w-full overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)]/95 p-4 shadow-[0_2px_12px_rgba(79,70,229,0.06)] backdrop-blur-sm"
+      className={
+        variant === "compact"
+          ? "flex items-center gap-2.5 py-1 text-xs transition-opacity duration-150"
+          : "flex flex-col gap-1.5 py-1.5 transition-opacity duration-150"
+      }
     >
-      <div className="flex items-center gap-3">
-        {/* Glowing kinetic AI emblem */}
-        <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500/15 via-violet-500/15 to-fuchsia-500/15 ring-1 ring-indigo-500/25">
-          <span className="pp-orb-pulse absolute inset-0 rounded-xl bg-gradient-to-tr from-indigo-500/25 via-violet-500/20 to-sky-400/25" aria-hidden="true" />
-          <Image
-            src="/android-chrome-192x192.png"
-            alt=""
-            width={18}
-            height={18}
-            className="relative z-10 rounded-sm"
-          />
-        </div>
+      <div className="flex items-center gap-2.5">
+        <span className="pp-dot-pulse shrink-0" aria-hidden="true" />
+        <span className="pp-shimmer-text text-[13px] font-medium tracking-tight">
+          {activeLabel}
+        </span>
 
-        {/* Status copy & kinetic wave */}
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <span className="text-[12.5px] font-semibold tracking-tight text-[var(--text-primary)]">
-              {activeLabel}
-            </span>
-          </div>
-          <div className="mt-0.5 text-[11px] text-[var(--text-tertiary)]">
-            {sublabel || "ProxiPilot is preparing your verified response"}
-          </div>
-        </div>
+        {hasSteps ? (
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            aria-expanded={expanded}
+            className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-tertiary)] hover:bg-[var(--surface-sheet-muted)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60"
+          >
+            {expanded ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+            <span>{completedSteps!.length} step{completedSteps!.length === 1 ? "" : "s"}</span>
+          </button>
+        ) : null}
 
-        <div className="pp-wave-bars shrink-0" aria-hidden="true">
-          <span />
-          <span />
-          <span />
-          <span />
-        </div>
+        {onCancel ? (
+          <button
+            type="button"
+            onClick={onCancel}
+            data-testid="stop-turn-btn"
+            className="ml-auto inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-red-300 hover:text-red-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60 dark:hover:border-red-800 dark:hover:text-red-400"
+          >
+            <Square size={10} className="fill-current" aria-hidden="true" />
+            <span>Stop</span>
+          </button>
+        ) : null}
       </div>
 
-      {/* Subtle staggered shimmer skeleton lines */}
-      <div className="mt-3.5 space-y-2" aria-hidden="true">
-        <div className="pp-skeleton-bar h-2.5 w-[86%] rounded-full" />
-        <div className="pp-skeleton-bar h-2.5 w-[68%] rounded-full" style={{ animationDelay: "160ms" }} />
-        <div className="pp-skeleton-bar h-2.5 w-[44%] rounded-full" style={{ animationDelay: "320ms" }} />
-      </div>
+      {sublabel ? (
+        <div className="pl-4 text-[11px] text-[var(--text-tertiary)]">{sublabel}</div>
+      ) : null}
+
+      {expanded && hasSteps ? (
+        <ul className="m-0 list-none space-y-1 pl-4 text-[11.5px] text-[var(--text-tertiary)]">
+          {completedSteps!.map((step, idx) => (
+            <li key={`${idx}-${step}`} className="flex items-center gap-1.5">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500/70" aria-hidden="true" />
+              <span>{step}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
     </div>
   );
 }

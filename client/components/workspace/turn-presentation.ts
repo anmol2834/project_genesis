@@ -306,6 +306,11 @@ export function persistedTurnToMessages(turn: PersistedTurn): WorkspaceMessage[]
   );
   const cleanDisplayText = stripEvidenceTags(rawAnswer);
 
+  const rawArtifacts = turn.artifacts ?? res?.artifacts ?? [];
+  const dedupedArtifacts = rawArtifacts.filter(
+    (art, idx, arr) => arr.findIndex((x) => x.draftVersionId === art.draftVersionId) === idx
+  );
+
   return [
     {
       id: `user-${turn.id}`,
@@ -313,6 +318,7 @@ export function persistedTurnToMessages(turn: PersistedTurn): WorkspaceMessage[]
       timestamp: timeStr,
       text: turn.messageText,
       turnId: turn.id,
+      clientRequestId: turn.requestId,
       threadId: turn.threadId,
       effectiveAudience: turn.effectiveAudience,
     },
@@ -323,11 +329,12 @@ export function persistedTurnToMessages(turn: PersistedTurn): WorkspaceMessage[]
       text:
         cleanDisplayText ||
         (turn.status === "running"
-          ? "Verifying workspace knowledge…"
+          ? "Analyzing…"
           : "No verified answer returned."),
       streamPhase:
         turn.status === "running" || turn.status === "queued" ? "thinking" : "done",
       turnId: turn.id,
+      clientRequestId: turn.requestId,
       threadId: turn.threadId,
       turnStatus: turn.status,
       effectiveAudience: turn.effectiveAudience,
@@ -338,6 +345,7 @@ export function persistedTurnToMessages(turn: PersistedTurn): WorkspaceMessage[]
       scheduleBlocks: scheduleBlocks.length > 0 ? scheduleBlocks : undefined,
       presentation: pres,
       workflow: res?.workflow ?? null,
+      artifacts: dedupedArtifacts.length > 0 ? dedupedArtifacts : undefined,
       errorMessage: turn.errorMessage,
       retryable:
         turn.status === "failed" || Boolean(res?.gaps?.some((g) => g.retryable)),

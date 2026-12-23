@@ -107,7 +107,7 @@ export class ResultSessionService {
       frontier?: Record<string, unknown>;
     },
   ): Promise<ResultPageResponse> {
-    const pageSize = Math.min(25, Math.max(1, input.pageSize ?? 6));
+    const pageSize = Math.min(100, Math.max(1, input.pageSize ?? 10));
     // Deduplicate strictly by entityId while preserving ranking order
     const seenIds = new Set<string>();
     const deduped: StoredResultCandidate[] = [];

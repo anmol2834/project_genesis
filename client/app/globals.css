@@ -891,7 +891,58 @@ body {
   will-change: transform;
 }
 
+@keyframes ppDotPulse {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.12);
+  }
+}
+
+@keyframes ppLabelShimmer {
+  0% {
+    background-position: 120% 0;
+  }
+  100% {
+    background-position: -120% 0;
+  }
+}
+
+.pp-dot-pulse {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background: var(--selected-violet-accent, #6366f1);
+  animation: ppDotPulse 1.05s ease-in-out infinite;
+  will-change: opacity, transform;
+}
+
+.pp-shimmer-text {
+  background: linear-gradient(
+    90deg,
+    var(--text-tertiary, #64748b) 0%,
+    var(--text-tertiary, #64748b) 35%,
+    var(--text-primary, #0f172a) 50%,
+    var(--text-tertiary, #64748b) 65%,
+    var(--text-tertiary, #64748b) 100%
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: ppLabelShimmer 1.6s linear infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .pp-shimmer-text {
+    background: none;
+    color: var(--text-secondary, #475569);
+    animation: none !important;
+  }
   *,
   *::before,
   *::after {

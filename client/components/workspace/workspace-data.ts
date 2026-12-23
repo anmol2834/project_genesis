@@ -5,6 +5,7 @@ import type {
   BrowseCatalogItemView,
   PresentationBlock,
   PresentationTableData,
+  TurnOwnedArtifactView,
   TurnPresentation,
   WorkflowInteractionContract,
 } from "@/lib/conversations/api";
@@ -142,6 +143,9 @@ export interface WorkspaceMessage {
   };
   browseItems?: readonly BrowseCatalogItemView[];
   workflow?: WorkflowInteractionContract | null;
+  artifacts?: readonly TurnOwnedArtifactView[];
+  clientRequestId?: string;
+  completedStages?: readonly string[];
   threadId?: string | null;
   fileTree?: {
     folderName: string;

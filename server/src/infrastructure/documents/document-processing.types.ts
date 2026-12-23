@@ -16,7 +16,19 @@ export interface PreprocessedImageResult {
   format: string;
 }
 
+export interface OcrLineGeometry {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
 export interface OcrResult {
   provider: 'mock' | 'textract';
-  lines: Array<{ text: string; confidence: number }>;
+  lines: Array<{
+    text: string;
+    confidence: number;
+    page?: number;
+    geometry?: OcrLineGeometry | null;
+  }>;
 }

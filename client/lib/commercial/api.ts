@@ -551,6 +551,8 @@ export function confirmQuoteDraft(
     snapshotDigest: string;
     idempotencyKey?: string;
     audience: Audience;
+    ownerTurnId?: string | null;
+    caseId?: string | null;
   },
 ): Promise<ConfirmDraftResponse> {
   return apiRequest<ConfirmDraftResponse>(
@@ -564,6 +566,8 @@ export function confirmQuoteDraft(
         idempotencyKey: input.idempotencyKey ?? randomKey("qdraft"),
         explicitConfirmation: true,
         audience: input.audience,
+        ...(input.ownerTurnId ? { ownerTurnId: input.ownerTurnId } : {}),
+        ...(input.caseId ? { caseId: input.caseId } : {}),
       }),
     },
   );

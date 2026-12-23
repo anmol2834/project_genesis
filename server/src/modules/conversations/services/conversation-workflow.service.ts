@@ -20,7 +20,7 @@ import { sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { apiError } from '../../../common/utils/api-error.js';
 import { DatabaseService } from '../../../infrastructure/database/database.service.js';
-import { audit, jsonb, one, q } from '../../knowledge/knowledge.db.js';
+import { audit, jsonb, one, q, uuidArray } from '../../knowledge/knowledge.db.js';
 import { KnowledgeRetrievalService } from '../../knowledge/services/knowledge-retrieval.service.js';
 import { CommercialPricingService } from '../../pricing/services/commercial-pricing.service.js';
 import { BrandAssetsService } from '../../quotations/services/brand-assets.service.js';
@@ -28,11 +28,14 @@ import { QuotationsService } from '../../quotations/services/quotations.service.
 import type {
   Audience,
   ConversationActorScope,
+  QuoteGapModel,
+  QuoteGapRow,
   ThreadMemoryState,
   WorkflowActionKind,
   WorkflowInteractionContract,
   WorkflowNextAction,
 } from '../dto/conversation.contracts.js';
+import { isWithinRolling24Hours } from './working-context.service.js';
 import { assertConversationThreadAccess } from '../thread-access.js';
 import { extractStructuredLineItems } from './request-parser.service.js';
 
@@ -137,6 +140,120 @@ export interface LegacyRecoveryPreview {
   laterSelectionNote: string | null;
 }
 
+/**
+ * Single authoritative gap evaluator (Section 5.3).
+ * Used identically by chat prose, compact inline forms, RFQ continuation,
+ * and direct-draft authorization so no interface can contradict another.
+ */
+export function deriveQuoteGapModel(review: {
+  revision: number;
+  buyerName?: string | null;
+  buyerDetails?: Record<string, unknown> | null;
+  lines: Array<{
+    id: string;
+    ordinal: number;
+    entityId?: string | null;
+    itemCode?: string | null;
+    itemTitle?: string | null;
+    requirementText?: string | null;
+    quotedQuantity?: string | null;
+    unit?: string | null;
+    unitConflictReason?: string | null;
+    excluded?: boolean;
+  }>;
+  unresolvedDecisions?: Array<{
+    lineId?: string | null;
+    ordinal?: number | null;
+    code: string;
+    severity: 'blocking' | 'warning';
+    message: string;
+  }>;
+}): QuoteGapModel {
+  const activeLines = review.lines.filter((l) => !l.excluded);
+  const unresolved = review.unresolvedDecisions ?? [];
+  const allBlocking = unresolved.filter((d) => d.severity === 'blocking');
+  const warnings = unresolved
+    .filter((d) => d.severity === 'warning')
+    .map((d) => ({ lineId: d.lineId ?? null, ordinal: d.ordinal ?? null, code: d.code, message: d.message }));
+
+  const missingQuantityRows: QuoteGapRow[] = [];
+  const unitConflicts: QuoteGapRow[] = [];
+  const unresolvedMatches: QuoteGapRow[] = [];
+
+  for (const l of activeLines) {
+    const displayName = l.itemTitle?.trim() || l.itemCode?.trim() || l.requirementText?.trim() || `Item #${l.ordinal}`;
+    if (!l.entityId) {
+      unresolvedMatches.push({
+        lineId: l.id,
+        ordinal: l.ordinal,
+        displayName,
+        itemCode: l.itemCode ?? null,
+        unit: l.unit ?? null,
+        reason: 'offering_unmatched',
+      });
+    }
+    if (l.unitConflictReason) {
+      unitConflicts.push({
+        lineId: l.id,
+        ordinal: l.ordinal,
+        displayName,
+        itemCode: l.itemCode ?? null,
+        unit: l.unit ?? null,
+        reason: l.unitConflictReason,
+      });
+    } else if (!l.quotedQuantity || Number(l.quotedQuantity) <= 0) {
+      missingQuantityRows.push({
+        lineId: l.id,
+        ordinal: l.ordinal,
+        displayName,
+        itemCode: l.itemCode ?? null,
+        unit: l.unit ?? null,
+        reason: 'quantity_missing',
+      });
+    }
+  }
+
+  const commercialBlockers = allBlocking
+    .filter((d) => d.code !== 'quantity_missing' && d.code !== 'unit_conflict')
+    .map((d) => ({ lineId: d.lineId ?? null, ordinal: d.ordinal ?? null, code: d.code, message: d.message }));
+
+  const bd = (review.buyerDetails ?? {}) as Record<string, unknown>;
+  const isAnonymous = bd.anonymousMode === true || bd.anonymousMode === 'true';
+  const buyerName = review.buyerName?.trim() || null;
+  const buyerPhone = typeof bd.phone === 'string' && bd.phone.trim() ? bd.phone.trim() : null;
+  const missingBuyerFields: Array<'buyerName' | 'phone'> = [];
+  if (!isAnonymous) {
+    if (!buyerName) missingBuyerFields.push('buyerName');
+    if (!buyerPhone) missingBuyerFields.push('phone');
+  }
+
+  const canGenerate =
+    activeLines.length > 0 &&
+    missingBuyerFields.length === 0 &&
+    missingQuantityRows.length === 0 &&
+    unitConflicts.length === 0 &&
+    unresolvedMatches.length === 0 &&
+    commercialBlockers.length === 0;
+
+  return {
+    missingBuyerFields,
+    missingQuantityRows,
+    unitConflicts,
+    unresolvedMatches,
+    commercialBlockers,
+    warnings,
+    requiredDecisions: unresolved.map((d) => ({
+      lineId: d.lineId ?? null,
+      ordinal: d.ordinal ?? null,
+      code: d.code,
+      severity: d.severity,
+      message: d.message,
+    })),
+    canGenerate,
+    revision: review.revision,
+  };
+}
+
 @Injectable()
 export class ConversationWorkflowService {
   constructor(
@@ -155,49 +272,56 @@ export class ConversationWorkflowService {
     capabilities: string[],
     opts?: {
       workflowId?: string;
+      caseId?: string | null;
       turnId?: string | null;
       skippedKindsForDep?: Set<string>;
       readOnly?: boolean;
       existingActionId?: string | null;
+      prefetchedReview?: Awaited<ReturnType<QuotationsService['getReview']>>;
     },
   ): Promise<WorkflowInteractionContract> {
+    const review = opts?.prefetchedReview ?? (await this.quotations.getReview(ws, reviewId, effectiveAudience));
+    const workflowId = opts?.workflowId ?? `wf_${review.id}`;
+    const caseId = opts?.caseId ?? null;
+    const ownerTurnId = opts?.turnId ?? null;
+    const depVersion = `r${review.revision}`;
+    const canVerifyStock = capabilities.includes('stock.verify');
+    const canUpdateLogo = capabilities.includes('workspace.update');
+    const skipped = opts?.skippedKindsForDep ?? new Set<string>();
+    const gapModel = deriveQuoteGapModel(review);
+
     const emitAction = (
       kind: WorkflowActionKind,
       revision: number,
       dependencyVersion: string,
       payload: Record<string, unknown>,
     ): Promise<WorkflowNextAction> => {
+      const enrichedPayload: Record<string, unknown> = { ...payload, gapModel };
       if (opts?.readOnly) {
         return Promise.resolve({
           id: opts.existingActionId ?? 'readonly',
           kind,
-          reason: String(payload.reason ?? kind),
-          lineIds: Array.isArray(payload.lineIds) ? (payload.lineIds as string[]) : [],
-          allowedChoices: Array.isArray(payload.allowedChoices) ? (payload.allowedChoices as string[]) : [],
-          canSkip: Boolean(payload.canSkip),
+          reason: String(enrichedPayload.reason ?? kind),
+          lineIds: Array.isArray(enrichedPayload.lineIds) ? (enrichedPayload.lineIds as string[]) : [],
+          allowedChoices: Array.isArray(enrichedPayload.allowedChoices) ? (enrichedPayload.allowedChoices as string[]) : [],
+          canSkip: Boolean(enrichedPayload.canSkip),
           dependencyVersion,
-          payload,
+          payload: enrichedPayload,
         });
       }
       return this.proposeAction(ws, {
         threadId,
-        turnId: opts?.turnId ?? null,
+        turnId: ownerTurnId,
+        caseId,
         reviewId,
         workflowId,
         kind,
         effectiveAudience,
         revision,
         dependencyVersion,
-        payload,
+        payload: enrichedPayload,
       });
     };
-
-    const review = await this.quotations.getReview(ws, reviewId, effectiveAudience);
-    const workflowId = opts?.workflowId ?? `wf_${review.id.slice(0, 8)}`;
-    const depVersion = `r${review.revision}`;
-    const canVerifyStock = capabilities.includes('stock.verify');
-    const canUpdateLogo = capabilities.includes('workspace.update');
-    const skipped = opts?.skippedKindsForDep ?? new Set<string>();
 
     // 1) If a committed draft already exists for this review, surface download_draft_pdf in chat!
     if (review.status === 'DRAFT_CREATED' && review.drafts.length > 0) {
@@ -220,6 +344,8 @@ export class ConversationWorkflowService {
       });
       return {
         workflowId,
+        caseId,
+        ownerTurnId,
         reviewId: review.id,
         draftId: latest.id,
         revision: review.revision,
@@ -257,6 +383,8 @@ export class ConversationWorkflowService {
       });
       return {
         workflowId,
+        caseId,
+        ownerTurnId,
         reviewId: review.id,
         revision: review.revision,
         state: 'needs_decision',
@@ -270,6 +398,7 @@ export class ConversationWorkflowService {
       (l) => !l.quotedQuantity || Number(l.quotedQuantity) <= 0 || Boolean(l.unitConflictReason),
     );
     if (qtyOrUnitMissing.length > 0) {
+      const savedLinesCount = activeLines.length - qtyOrUnitMissing.length;
       const action = await emitAction('enter_quantities', review.revision, `${depVersion}:qty`, {
           reason: qtyOrUnitMissing.some((l) => l.unitConflictReason)
             ? 'unit_conflict_or_quantity_missing'
@@ -277,6 +406,8 @@ export class ConversationWorkflowService {
           lineIds: qtyOrUnitMissing.map((l) => l.id),
           allowedChoices: ['submit_quantities', 'exclude_line'],
           canSkip: false,
+          totalActiveLines: activeLines.length,
+          savedLinesCount,
           lines: qtyOrUnitMissing.map((l) => ({
             lineId: l.id,
             ordinal: l.ordinal,
@@ -294,6 +425,8 @@ export class ConversationWorkflowService {
       });
       return {
         workflowId,
+        caseId,
+        ownerTurnId,
         reviewId: review.id,
         revision: review.revision,
         state: 'needs_quantities',
@@ -366,6 +499,8 @@ export class ConversationWorkflowService {
       });
       return {
         workflowId,
+        caseId,
+        ownerTurnId,
         reviewId: review.id,
         revision: review.revision,
         state: 'needs_decision',
@@ -404,6 +539,8 @@ export class ConversationWorkflowService {
 
     return {
       workflowId,
+      caseId,
+      ownerTurnId,
       reviewId: review.id,
       revision: review.revision,
       state: 'review_ready',
@@ -412,11 +549,25 @@ export class ConversationWorkflowService {
     };
   }
 
+  /** Retires irrelevant open selection panels (e.g. when user defers: "no, I'll tell you") without touching any confirmed review. */
+  async retireOpenSelectionActions(ws: string, threadId: string): Promise<void> {
+    await this.database.withTenant(ws, async (tx) => {
+      await tx.execute(sql`
+        UPDATE conversation_workflow_actions
+        SET state = 'superseded', settled_at = now(), updated_at = now()
+        WHERE workspace_id = ${ws}
+          AND thread_id = ${threadId}
+          AND action_kind = 'select_items'
+          AND state = 'proposed'`);
+    });
+  }
+
   async proposeAction(
     ws: string,
     input: {
       threadId: string;
       turnId?: string | null;
+      caseId?: string | null;
       reviewId?: string | null;
       workflowId: string;
       kind: WorkflowActionKind;
@@ -424,24 +575,31 @@ export class ConversationWorkflowService {
       revision: number;
       dependencyVersion: string;
       payload: Record<string, unknown>;
+      expiresAt?: Date | null;
     },
   ): Promise<WorkflowNextAction> {
+    const expiresAtIso = (input.expiresAt ?? new Date(Date.now() + 24 * 60 * 60 * 1000)).toISOString();
     return this.database.withTenant(ws, async (tx) => {
-      // Supersede prior open proposed actions on this thread so only ONE active action exists per thread
+      // Supersede prior open proposed actions in this thread & audience scope so at most ONE active control exists
       await tx.execute(sql`
         UPDATE conversation_workflow_actions
         SET state = 'superseded', settled_at = now(), updated_at = now()
-        WHERE workspace_id = ${ws} AND thread_id = ${input.threadId} AND state = 'proposed'`);
+        WHERE workspace_id = ${ws}
+          AND thread_id = ${input.threadId}
+          AND effective_audience = ${input.effectiveAudience}
+          AND state = 'proposed'`);
 
       const row = await one<{ id: string }>(
         tx,
         sql`INSERT INTO conversation_workflow_actions (
               workspace_id, thread_id, turn_id, review_id, workflow_id, action_kind,
-              state, effective_audience, revision, dependency_version, payload_json
+              state, effective_audience, revision, dependency_version, payload_json,
+              case_id, expires_at
             ) VALUES (
               ${ws}, ${input.threadId}, ${input.turnId ?? null}, ${input.reviewId ?? null},
               ${input.workflowId}, ${input.kind}, 'proposed', ${input.effectiveAudience},
-              ${input.revision}, ${input.dependencyVersion}, ${jsonb(input.payload)}
+              ${input.revision}, ${input.dependencyVersion}, ${jsonb(input.payload)},
+              ${input.caseId ?? null}, ${expiresAtIso}::timestamptz
             ) RETURNING id`,
       );
 
@@ -459,9 +617,9 @@ export class ConversationWorkflowService {
   }
 
   /**
-   * Read model for loading the active workflow state of a thread (Section 3 & 4).
-   * Restores persisted active actions and settled receipts without recreating forms
-   * from raw historical claims, and detects legacy multi-line turns read-only.
+   * PURE read model for loading the active workflow state of a thread (Sections 3, 4 & 7).
+   * Zero database writes on GET/load/poll! Enforces rolling 24-hour expiry on open proposed
+   * actions and never triggers automatic legacy restoration after expiry.
    */
   async getThreadWorkflow(
     ws: string,
@@ -477,10 +635,13 @@ export class ConversationWorkflowService {
   }> {
     const threadAccess = await assertConversationThreadAccess(this.database, ws, threadId, actor, 'read');
     const canWrite = !actor || threadAccess.createdBy === actor.userId;
+    const nowUtc = new Date();
 
     const rows = await this.database.withTenant(ws, (tx) =>
       q<{
         id: string;
+        turn_id: string | null;
+        case_id?: string | null;
         review_id: string | null;
         workflow_id: string;
         action_kind: WorkflowActionKind;
@@ -490,11 +651,13 @@ export class ConversationWorkflowService {
         dependency_version: string;
         payload_json: Record<string, unknown>;
         receipt_json: Record<string, unknown> | null;
+        created_at?: string | null;
+        expires_at?: string | null;
         settled_at: string | null;
       }>(
         tx,
-        sql`SELECT id, review_id, workflow_id, action_kind, state, effective_audience,
-                   revision, dependency_version, payload_json, receipt_json, settled_at
+        sql`SELECT id, turn_id, case_id, review_id, workflow_id, action_kind, state, effective_audience,
+                   revision, dependency_version, payload_json, receipt_json, created_at, expires_at, settled_at
             FROM conversation_workflow_actions
             WHERE workspace_id = ${ws} AND thread_id = ${threadId}
               ${effectiveAudience === 'buyer' ? sql`AND effective_audience = 'buyer'` : sql``}
@@ -503,38 +666,38 @@ export class ConversationWorkflowService {
       ),
     );
 
-    const activeRow = rows.find((r) => r.state === 'proposed') ?? null;
-    const settledReceipts: SettledActionReceiptView[] = rows
-      .filter((r) => r.state === 'committed' || r.state === 'skipped')
-      .slice(0, 10)
-      .map((r) => ({
-        actionId: r.id,
-        workflowId: r.workflow_id,
-        reviewId: r.review_id,
-        kind: r.action_kind,
-        state: r.state as 'committed' | 'skipped',
-        revision: r.revision,
-        summary: String(r.receipt_json?.summary ?? `${r.action_kind.replace(/_/g, ' ')} ${r.state}`),
-        settledAt: r.settled_at,
-      }));
+    const activeRow =
+      rows.find((r) => {
+        if (r.state !== 'proposed') return false;
+        // Rolling 24h read cutoff: expired proposed actions are NEVER surfaced as active editable controls
+        if (r.expires_at && Date.parse(r.expires_at) <= nowUtc.getTime()) return false;
+        if (r.created_at && !isWithinRolling24Hours(r.created_at, nowUtc, r.expires_at)) return false;
+        return true;
+      }) ?? null;
 
     let workflow: WorkflowInteractionContract | null = null;
     if (activeRow) {
-      // Always refresh live review/draft state for review_quote or download_draft_pdf so reload reflects committed DRAFT PDFs!
+      // PURE read projection (readOnly: true ALWAYS -> zero DB writes on GET/load/poll!)
       if (activeRow.review_id && (activeRow.action_kind === 'download_draft_pdf' || activeRow.action_kind === 'review_quote')) {
         const skippedSet = new Set(
-          rows.filter((r) => r.state === 'skipped').map((r) => `${r.action_kind}:${r.dependency_version.split(':')[0]}`),
+          rows
+            .filter((r) => r.state === 'skipped' && r.workflow_id === activeRow.workflow_id)
+            .map((r) => `${r.action_kind}:${r.dependency_version.split(':')[0]}`),
         );
         workflow = await this.computeContractForReview(ws, threadId, activeRow.review_id, effectiveAudience, capabilities, {
           workflowId: activeRow.workflow_id,
+          caseId: activeRow.case_id ?? null,
+          turnId: activeRow.turn_id ?? null,
           skippedKindsForDep: skippedSet,
-          readOnly: !canWrite,
+          readOnly: true,
           existingActionId: activeRow.id,
         });
       } else {
         const p = activeRow.payload_json ?? {};
         workflow = {
           workflowId: activeRow.workflow_id,
+          caseId: activeRow.case_id ?? null,
+          ownerTurnId: activeRow.turn_id ?? null,
           reviewId: activeRow.review_id,
           draftId: typeof p.draftId === 'string' ? p.draftId : null,
           revision: activeRow.revision,
@@ -563,69 +726,33 @@ export class ConversationWorkflowService {
       }
     }
 
-    // If all proposed actions were committed (e.g. review_quote -> draft created), still surface the latest committed draft PDF card in chat!
-    if (!workflow) {
-      const latestReviewRow = rows.find((r) => r.review_id);
-      if (latestReviewRow?.review_id) {
-        const computed = await this.computeContractForReview(
-          ws,
-          threadId,
-          latestReviewRow.review_id,
-          effectiveAudience,
-          capabilities,
-          { workflowId: latestReviewRow.workflow_id, readOnly: !canWrite },
-        );
-        if (computed.nextAction?.kind === 'download_draft_pdf') {
-          workflow = computed;
-        }
-      }
-    }
+    // Scope settled receipts strictly to the focused active workflow/review so receipts from an earlier quote
+    // NEVER bleed onto a fresh Quote B selection panel or unrelated lookup reply!
+    const focusedWorkflowId = activeRow?.workflow_id ?? workflow?.workflowId ?? null;
+    const focusedReviewId = activeRow?.review_id ?? workflow?.reviewId ?? null;
+    const settledReceipts: SettledActionReceiptView[] = focusedWorkflowId
+      ? rows
+          .filter((r) => {
+            if (r.state !== 'committed' && r.state !== 'skipped') return false;
+            if (r.workflow_id === focusedWorkflowId) return true;
+            if (focusedReviewId && r.review_id === focusedReviewId) return true;
+            return false;
+          })
+          .slice(0, 10)
+          .map((r) => ({
+            actionId: r.id,
+            workflowId: r.workflow_id,
+            reviewId: r.review_id,
+            kind: r.action_kind,
+            state: r.state as 'committed' | 'skipped',
+            revision: r.revision,
+            summary: String(r.receipt_json?.summary ?? `${r.action_kind.replace(/_/g, ' ')} ${r.state}`),
+            settledAt: r.settled_at,
+          }))
+      : [];
 
-    // Read-only legacy 6-line recovery preview (Section 4): NEVER auto-writes on load!
-    let legacyRecoveryPreview: LegacyRecoveryPreview | null = null;
-    if (!workflow) {
-      const hasReview = await this.database.withTenant(ws, (tx) =>
-        one<{ id: string }>(
-          tx,
-          sql`SELECT id FROM quote_reviews WHERE workspace_id = ${ws} AND thread_id = ${threadId} LIMIT 1`,
-        ),
-      );
-      if (!hasReview) {
-        const turns = await this.database.withTenant(ws, (tx) =>
-          q<{ id: string; message_text: string; created_at: string }>(
-            tx,
-            sql`SELECT id, message_text, created_at
-                FROM conversation_turns
-                WHERE workspace_id = ${ws} AND thread_id = ${threadId}
-                ORDER BY turn_ordinal ASC`,
-          ),
-        );
-        const multiLineTurn = [...turns]
-          .reverse()
-          .find((t) => extractStructuredLineItems(t.message_text).filter((p) => p.quantity !== null).length >= 2);
-        if (multiLineTurn) {
-          const parsedLines = extractStructuredLineItems(multiLineTurn.message_text).map((p) => ({
-            sku: p.sku,
-            quantity: p.quantity,
-            unit: p.unit,
-          }));
-          const laterTurns = turns.filter((t) => t.created_at > multiLineTurn.created_at);
-          const laterNote =
-            laterTurns.length > 0
-              ? `Found ${laterTurns.length} later message(s) in this thread; confirm whether you want to restore all ${parsedLines.length} lines.`
-              : null;
-          legacyRecoveryPreview = {
-            turnId: multiLineTurn.id,
-            createdAt: multiLineTurn.created_at,
-            rawMessage: multiLineTurn.message_text,
-            parsedLines,
-            laterSelectionNote: laterNote,
-          };
-        }
-      }
-    }
-
-    return { workflow, settledReceipts, legacyRecoveryPreview, canWrite };
+    // Section 7: Never offer automatic legacy restoration from raw turns (history is display-only!)
+    return { workflow, settledReceipts, legacyRecoveryPreview: null, canWrite };
   }
 
   /**
@@ -637,6 +764,7 @@ export class ConversationWorkflowService {
     actor: { userId: string; capabilities: string[] },
     threadId: string,
     input: z.infer<typeof startQuoteFromSelectionSchema>,
+    opts?: { skipMemoryWrite?: boolean; turnId?: string | null },
   ) {
     await assertConversationThreadAccess(
       this.database,
@@ -671,10 +799,12 @@ export class ConversationWorkflowService {
     let carriedFacts: Record<string, unknown> | null = null;
     let carriedUnit: string | null = null;
     let settledSelectActionId: string | null = null;
+    let inheritedWorkflowId: string | undefined = undefined;
     if (input.actionId) {
       const selectAction = await this.database.withTenant(ws, (tx) =>
         one<{
           id: string;
+          workflow_id: string;
           action_kind: WorkflowActionKind;
           state: string;
           effective_audience: Audience;
@@ -682,7 +812,7 @@ export class ConversationWorkflowService {
           payload_json: Record<string, unknown>;
         }>(
           tx,
-          sql`SELECT id, action_kind, state, effective_audience, revision, payload_json
+          sql`SELECT id, workflow_id, action_kind, state, effective_audience, revision, payload_json
               FROM conversation_workflow_actions
               WHERE workspace_id = ${ws} AND thread_id = ${threadId} AND id = ${input.actionId}`,
         ),
@@ -690,6 +820,7 @@ export class ConversationWorkflowService {
       if (!selectAction || selectAction.action_kind !== 'select_items') {
         throw apiError(HttpStatus.NOT_FOUND, 'workflow_action_not_found', 'Selection action not found for this thread.');
       }
+      inheritedWorkflowId = selectAction.workflow_id;
       if (selectAction.state !== 'proposed') {
         throw apiError(
           HttpStatus.CONFLICT,
@@ -712,6 +843,25 @@ export class ConversationWorkflowService {
         );
       }
       const p = selectAction.payload_json ?? {};
+      // Validate that every submitted entityId belongs to this specific selection action's proposed items
+      // (prevents injecting arbitrary live entities into a scoped selection action while keeping ad-hoc callers working).
+      const allowedActionItems = Array.isArray(p.items)
+        ? new Set(
+            (p.items as Array<{ entityId?: string }>)
+              .map((it) => (typeof it?.entityId === 'string' ? it.entityId : ''))
+              .filter(Boolean),
+          )
+        : null;
+      if (allowedActionItems && allowedActionItems.size > 0) {
+        const unexpected = input.items.find((it) => !allowedActionItems.has(it.entityId));
+        if (unexpected) {
+          throw apiError(
+            HttpStatus.UNPROCESSABLE_ENTITY,
+            'selection_item_out_of_scope',
+            `Selected item "${unexpected.title || unexpected.code || unexpected.entityId}" is not part of this selection action.`,
+          );
+        }
+      }
       if (p.commercialFacts && typeof p.commercialFacts === 'object') {
         carriedFacts = p.commercialFacts as Record<string, unknown>;
       }
@@ -729,7 +879,7 @@ export class ConversationWorkflowService {
             FROM knowledge_entities e
             JOIN knowledge_sources s ON s.workspace_id = e.workspace_id AND s.id = e.owner_source_id
             WHERE e.workspace_id = ${ws}
-              AND e.id = ANY(${requestedIds}::uuid[])
+              AND e.id = ANY(${uuidArray(requestedIds)})
               AND e.status = 'active'
               AND s.deleted_at IS NULL
               ${input.audience === 'buyer' ? sql`AND e.visibility <> 'internal_only' AND s.visibility <> 'internal_only'` : sql``}`,
@@ -791,6 +941,35 @@ export class ConversationWorkflowService {
         ? carriedFacts.discountPct
         : 0;
 
+    // Atomically claim the proposed select_items action BEFORE creating the review so competing tabs cannot create duplicate reviews
+    if (settledSelectActionId) {
+      const claimed = await this.database.withTenant(
+        ws,
+        (tx) =>
+          one<{ id: string }>(
+            tx,
+            sql`UPDATE conversation_workflow_actions
+                SET state = 'committed',
+                    idempotency_key = ${input.idempotencyKey},
+                    actor_user_id = ${actor.userId},
+                    settled_at = now(),
+                    updated_at = now()
+                WHERE workspace_id = ${ws}
+                  AND id = ${settledSelectActionId}
+                  AND state = 'proposed'
+                RETURNING id`,
+          ),
+        { userId: actor.userId },
+      );
+      if (!claimed) {
+        throw apiError(
+          HttpStatus.CONFLICT,
+          'workflow_action_already_settled',
+          'This selection action was already submitted by another request. Refresh to see the active quotation review.',
+        );
+      }
+    }
+
     const review = await this.quotations.createReview(ws, actor.userId, input.audience, {
       threadId,
       buyerName: input.buyerName ?? carriedBuyerName ?? null,
@@ -825,17 +1004,13 @@ export class ConversationWorkflowService {
         async (tx) => {
           await tx.execute(sql`
             UPDATE conversation_workflow_actions
-            SET state = 'committed',
-                review_id = ${review.id},
-                idempotency_key = ${input.idempotencyKey},
-                actor_user_id = ${actor.userId},
+            SET review_id = ${review.id},
                 receipt_json = ${jsonb({
                   summary: `Started quote review with ${review.lines.length} selected item(s).`,
                   decision: 'start_quote',
                   settledBy: actor.userId,
                   settledAt: new Date().toISOString(),
                 })},
-                settled_at = now(),
                 updated_at = now()
             WHERE workspace_id = ${ws} AND id = ${settledSelectActionId}`);
         },
@@ -843,38 +1018,59 @@ export class ConversationWorkflowService {
       );
     }
 
-    const workflow = await this.computeContractForReview(ws, threadId, review.id, input.audience, actor.capabilities);
+    const workflow = await this.computeContractForReview(ws, threadId, review.id, input.audience, actor.capabilities, {
+      ...(inheritedWorkflowId ? { workflowId: inheritedWorkflowId } : {}),
+      ...(opts?.turnId ? { turnId: opts.turnId } : {}),
+    });
 
-    await this.database.withTenant(
-      ws,
-      async (tx) => {
-        const th = await one<{ memory_state: ThreadMemoryState }>(
-          tx,
-          sql`SELECT memory_state FROM conversation_threads WHERE workspace_id = ${ws} AND id = ${threadId}`,
-        );
-        const nextMem: ThreadMemoryState = {
-          ...(th?.memory_state ?? {}),
-          pendingQuoteStart: false,
-          activeReviewId: review.id,
-          activeWorkflowId: workflow.workflowId,
-          lastPendingActionId: workflow.nextAction?.id ?? null,
-          lastPendingActionKind: workflow.nextAction?.kind ?? null,
-          explicitSelectedItems: review.lines.map((l) => ({
-            entityId: l.entityId ?? '',
-            entityKind: l.itemKind ?? 'product_variant',
-            code: l.itemCode ?? '',
-            title: l.itemTitle ?? l.requirementText,
-            quantity: l.quotedQuantity,
-            unit: l.unit,
-          })),
-        };
-        await tx.execute(sql`
-          UPDATE conversation_threads
-          SET memory_state = ${jsonb(nextMem)}, updated_at = now()
-          WHERE workspace_id = ${ws} AND id = ${threadId}`);
-      },
-      { userId: actor.userId },
-    );
+    if (!opts?.skipMemoryWrite) {
+      const nowIso = new Date().toISOString();
+      await this.database.withTenant(
+        ws,
+        async (tx) => {
+          const th = await one<{ memory_state: ThreadMemoryState; active_revision?: number }>(
+            tx,
+            sql`SELECT memory_state, active_revision FROM conversation_threads WHERE workspace_id = ${ws} AND id = ${threadId} FOR UPDATE`,
+          );
+          const prevMem = th?.memory_state ?? {};
+          const expectedRev = Number(th?.active_revision ?? 1);
+          const prevRev = prevMem.activeReviewId;
+          const nextPrior =
+            prevRev && prevRev !== review.id
+              ? [...new Set([...(prevMem.priorReviewIds ?? []), prevRev])].slice(-8)
+              : prevMem.priorReviewIds ?? [];
+          const nextMem: ThreadMemoryState = {
+            ...prevMem,
+            pendingQuoteStart: false,
+            pendingQuoteStartSourceAt: null,
+            activeSelection: null,
+            activeReviewId: review.id,
+            activeReviewSourceAt: nowIso,
+            priorReviewIds: nextPrior,
+            activeWorkflowId: workflow.workflowId,
+            lastPendingActionId: workflow.nextAction?.id ?? null,
+            lastPendingActionKind: workflow.nextAction?.kind ?? null,
+            explicitSelectedItems: review.lines.map((l) => ({
+              entityId: l.entityId ?? '',
+              entityKind: l.itemKind ?? 'product_variant',
+              code: l.itemCode ?? '',
+              title: l.itemTitle ?? l.requirementText,
+              quantity: l.quotedQuantity,
+              unit: l.unit,
+              sourceAt: nowIso,
+            })),
+          };
+          await tx.execute(sql`
+            UPDATE conversation_threads
+            SET memory_state = ${jsonb(nextMem)},
+                active_revision = active_revision + 1,
+                memory_expires_at = now() + interval '24 hours',
+                updated_at = now()
+            WHERE workspace_id = ${ws} AND id = ${threadId} AND active_revision = ${expectedRev}`);
+        },
+        { userId: actor.userId },
+      );
+    }
 
     return { review, workflow };
   }
@@ -985,10 +1181,12 @@ export class ConversationWorkflowService {
       };
     }
 
-    // 3) Load target proposed action
+    // 3) Load target proposed action (preserving originating turn_id and case_id!)
     const actionRow = await this.database.withTenant(ws, (tx) =>
       one<{
         id: string;
+        turn_id: string | null;
+        case_id?: string | null;
         review_id: string | null;
         workflow_id: string;
         action_kind: WorkflowActionKind;
@@ -996,9 +1194,11 @@ export class ConversationWorkflowService {
         revision: number;
         dependency_version: string;
         payload_json: Record<string, unknown>;
+        expires_at?: string | null;
+        created_at?: string | null;
       }>(
         tx,
-        sql`SELECT id, review_id, workflow_id, action_kind, state, revision, dependency_version, payload_json
+        sql`SELECT id, turn_id, case_id, review_id, workflow_id, action_kind, state, revision, dependency_version, payload_json, expires_at, created_at
             FROM conversation_workflow_actions
             WHERE workspace_id = ${ws} AND thread_id = ${threadId} AND id = ${actionId}`,
       ),
@@ -1011,6 +1211,17 @@ export class ConversationWorkflowService {
         HttpStatus.CONFLICT,
         'workflow_action_already_settled',
         `This workflow action has already been ${actionRow.state}. Refresh to see the current step.`,
+      );
+    }
+    const nowUtc = new Date();
+    if (
+      (actionRow.expires_at && Date.parse(actionRow.expires_at) <= nowUtc.getTime()) ||
+      (actionRow.created_at && !isWithinRolling24Hours(actionRow.created_at, nowUtc, actionRow.expires_at))
+    ) {
+      throw apiError(
+        HttpStatus.GONE,
+        'workflow_action_expired',
+        'This working prompt has expired after 24 hours. Start a fresh request to continue.',
       );
     }
     if (actionRow.revision !== input.expectedRevision) {
@@ -1033,6 +1244,19 @@ export class ConversationWorkflowService {
     } else if (input.decision === 'submit_quantities') {
       if (!reviewId || !input.lineQuantities?.length) {
         throw apiError(HttpStatus.BAD_REQUEST, 'missing_line_quantities', 'Provide at least one line quantity update.');
+      }
+      const allowedLineIds = Array.isArray(actionRow.payload_json?.lineIds)
+        ? new Set((actionRow.payload_json.lineIds as unknown[]).filter((x): x is string => typeof x === 'string'))
+        : null;
+      if (allowedLineIds && allowedLineIds.size > 0) {
+        const foreign = input.lineQuantities.find((l) => !allowedLineIds.has(l.lineId));
+        if (foreign) {
+          throw apiError(
+            HttpStatus.UNPROCESSABLE_ENTITY,
+            'workflow_line_out_of_scope',
+            'One or more submitted line IDs do not belong to the active quantity prompt.',
+          );
+        }
       }
       await this.quotations.patchReview(ws, actor.userId, input.audience, reviewId, {
         expectedRevision: actionRow.revision,
@@ -1166,6 +1390,8 @@ export class ConversationWorkflowService {
     const nextWorkflow = reviewId
       ? await this.computeContractForReview(ws, threadId, reviewId, input.audience, actor.capabilities, {
           workflowId: actionRow.workflow_id,
+          caseId: actionRow.case_id ?? null,
+          turnId: actionRow.turn_id ?? null,
           skippedKindsForDep,
         })
       : null;
@@ -1192,8 +1418,19 @@ export class ConversationWorkflowService {
       return "You don't need to enter stock to browse. For a quote, I need the model and how many you want.";
     }
 
+    if (activeAction.kind === 'select_items') {
+      const itemCount = Array.isArray(activeAction.payload?.items) ? activeAction.payload.items.length : 0;
+      return itemCount > 0
+        ? `I’m waiting for which of the ${itemCount} listed option(s) to include and the quantity for each — you can reply in chat (for example, "all ${itemCount}, 10 each") or select them below.`
+        : 'Select which model(s) and quantities you want to include in this quotation, or reply with them in chat.';
+    }
     if (activeAction.kind === 'enter_quantities') {
       return 'Please enter the customer order quantity (and unit if prompted) for each selected line so I can compute accurate totals and prepare your quote review.';
+    }
+    if (activeAction.kind === 'provide_quote_details') {
+      const missing = Array.isArray(activeAction.payload?.missingFields) ? (activeAction.payload.missingFields as string[]) : [];
+      const fieldsLabel = missing.length > 0 ? missing.map((f) => (f === 'buyerName' ? 'client name' : f)).join(' and ') : 'client details';
+      return `Your line quantities are already saved. I only need the missing ${fieldsLabel} before preparing the final quotation PDF.`;
     }
     if (activeAction.kind === 'verify_stock') {
       return 'We are confirming how many sellable units are currently available in inventory for the items in your quote review. You can enter the verified count or click "Skip for now" to proceed conditionally.';
@@ -1202,13 +1439,13 @@ export class ConversationWorkflowService {
       return 'One or more requested quantities exceed verified available stock. Choose whether to quote the available partial quantity, check another warehouse, pick an alternative, or defer.';
     }
     if (activeAction.kind === 'review_quote') {
-      return 'Your quote review is ready. Inspect the lines, totals, and selected PDF design, then click "Verify & Generate Quote PDF" when ready.';
+      return 'Your quote review and quantities are already saved. Inspect the lines and totals below, then select "Generate Quotation PDF" when ready.';
     }
-    return "You don't need to enter stock to browse. For a quote, I need the model and how many you want.";
+    return 'Tell me which product or service and how many units you want to quote, and I’ll prepare the quotation right away.';
   }
 
-  /** Builds a new workflow ID helper. */
+  /** Builds a full-UUID workflow ID helper (never keyed on 8-char prefixes). */
   newWorkflowId(): string {
-    return `wf_${randomUUID().slice(0, 8)}`;
+    return `wf_${randomUUID()}`;
   }
 }

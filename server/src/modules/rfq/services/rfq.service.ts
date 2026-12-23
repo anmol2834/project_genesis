@@ -47,6 +47,48 @@ import { type ParsedRfqLine, RfqParserService, type RfqSourceManifest } from './
 
 const FORMULA_TRIGGER_RE = /^[=+\-@\t\r]/;
 
+/**
+ * Inspects parser-recorded uncertainty / safety flags on an RFQ line so ambiguous
+ * quantities, missing formula values, shared row totals, or low-confidence OCR
+ * digits can NEVER be silently marked 'verified' without human confirmation.
+ */
+function collectParserConfirmationBlockers(conditions: Record<string, unknown> | null | undefined): {
+  missingCodes: string[];
+  actionNote: string | null;
+} {
+  if (!conditions || typeof conditions !== 'object') {
+    return { missingCodes: [], actionNote: null };
+  }
+  const missingCodes: string[] = [];
+  const notes: string[] = [];
+  if (conditions.staleOrMissingFormula) {
+    missingCodes.push('formula_value_unverified');
+    notes.push('Spreadsheet formula cell had no cached value — confirm exact quantity/rate');
+  }
+  if (conditions.ocrAmbiguous) {
+    missingCodes.push('ocr_digit_verification');
+    notes.push('Low-confidence OCR digits — verify item code and quantity against source image');
+  }
+  if (conditions.needsAllocation) {
+    missingCodes.push('shared_quantity_allocation');
+    const shared = typeof conditions.sharedRowQuantity === 'string' ? conditions.sharedRowQuantity : '';
+    notes.push(
+      shared
+        ? `Shared row quantity (${shared}) spans multiple items — allocate exact quantity per line`
+        : 'Shared row quantity spans multiple items — allocate exact quantity per line',
+    );
+  }
+  if (typeof conditions.unparsedQuantityRaw === 'string' && conditions.unparsedQuantityRaw.trim()) {
+    missingCodes.push('quantity_confirmation_required');
+    notes.push(`Confirm exact numeric quantity (source stated "${conditions.unparsedQuantityRaw.trim()}")`);
+  }
+  if (conditions.needsHumanReview && missingCodes.length === 0) {
+    missingCodes.push('human_verification_required');
+    notes.push('Verify extracted line details before quoting');
+  }
+  return { missingCodes, actionNote: notes.length > 0 ? notes.join('; ') : null };
+}
+
 /** Neutralizes Excel/Sheets CSV formula injection (=, +, -, @, TAB, CR) before RFC-4180 quoting. */
 export function sanitizeCsvCell(value: unknown): string {
   const str =
@@ -1028,7 +1070,8 @@ export class RfqService {
           cumulativeDemand.set(demandKey, stockEval.nextAllocatedQty);
           const effectiveStockStatus = line.quantity ? stockEval.status : hit.stockStatus;
 
-          const missingData: string[] = [];
+          const parserBlockers = collectParserConfirmationBlockers(line.conditions);
+          const missingData: string[] = [...parserBlockers.missingCodes];
           if (priceOutcome.status === 'ineligible') missingData.push(`price_${priceOutcome.reasonCode}`);
           else if (priceOutcome.status === 'stale') missingData.push('price_stale');
           else if (priceOutcome.status === 'conflicting') missingData.push('price_conflicting');
@@ -1050,10 +1093,11 @@ export class RfqService {
           // Preserve actual similarity score for fuzzy hits (never fabricate score: 1)
           const matchScore = hit.score;
 
-          // Keep verified price visible, NEVER mark insufficient/on-hand-only stock as 'verified'!
+          // Keep verified price visible, NEVER mark insufficient/on-hand-only stock or parser-flagged ambiguity as 'verified'!
           const hasStockDecisionRequired =
             Boolean(line.quantity) && (effectiveStockStatus === 'insufficient' || effectiveStockStatus === 'on_hand_only');
-          const isClarification = !chosenPrice || hasStockDecisionRequired;
+          const hasParserBlocker = parserBlockers.missingCodes.length > 0;
+          const isClarification = !chosenPrice || hasStockDecisionRequired || hasParserBlocker;
 
           const shortfallPrompt =
             effectiveStockStatus === 'insufficient' && line.quantity
@@ -1092,24 +1136,27 @@ export class RfqService {
             verdict:
               missingData.length === 0
                 ? 'verified_match'
-                : priceOutcome.status === 'ineligible'
-                  ? `price_ineligible_${priceOutcome.reasonCode}`
-                  : !chosenPrice
-                    ? 'identity_matched_price_missing'
-                    : effectiveStockStatus === 'on_hand_only'
-                      ? 'verified_price_on_hand_stock_only'
-                      : effectiveStockStatus === 'insufficient'
-                        ? 'verified_price_stock_short'
-                        : 'verified_price_stock_unknown',
+                : hasParserBlocker
+                  ? 'awaiting_clarification'
+                  : priceOutcome.status === 'ineligible'
+                    ? `price_ineligible_${priceOutcome.reasonCode}`
+                    : !chosenPrice
+                      ? 'identity_matched_price_missing'
+                      : effectiveStockStatus === 'on_hand_only'
+                        ? 'verified_price_on_hand_stock_only'
+                        : effectiveStockStatus === 'insufficient'
+                          ? 'verified_price_stock_short'
+                          : 'verified_price_stock_unknown',
             missing_data: missingData,
             next_action:
-              priceOutcome.status === 'ineligible'
+              parserBlockers.actionNote ??
+              (priceOutcome.status === 'ineligible'
                 ? priceOutcome.reason
                 : !chosenPrice
                   ? 'Confirm unit price before quoting'
                   : effectiveStockStatus === 'on_hand_only'
                     ? 'Verify sellable stock (physical on-hand only)'
-                    : shortfallPrompt,
+                    : shortfallPrompt),
             evidence_refs: evidenceRefs,
           });
         } else if (hit.status === 'ambiguous') {
@@ -1363,6 +1410,8 @@ export class RfqService {
                   cumulativeDemand.set(demandKey, stockEval.nextAllocatedQty);
                 }
 
+                const parserBlockers = collectParserConfirmationBlockers(line.conditions);
+                const hasParserBlocker = parserBlockers.missingCodes.length > 0;
                 const hasStockBlocker =
                   Boolean(line.quantity) && (stockEval.status === 'insufficient' || stockEval.status === 'on_hand_only');
                 const isExcludedUnsupported = top.capabilities.some((c) => c.polarity === 'excludes');
@@ -1370,10 +1419,11 @@ export class RfqService {
                   !g.isUnknownCodeFallback &&
                   !isAmbiguousTop &&
                   !hasStockBlocker &&
+                  !hasParserBlocker &&
                   top.capabilities.some((c) => c.polarity === 'supports') &&
                   Boolean(chosenPrice);
 
-                const missingData: string[] = [];
+                const missingData: string[] = [...parserBlockers.missingCodes];
                 if (g.isUnknownCodeFallback) missingData.push('unknown_explicit_code');
                 if (!chosenPrice) missingData.push(pOutcome.status === 'ineligible' ? `price_${pOutcome.reasonCode}` : 'price_missing');
                 if (line.quantity && stockEval.status === 'insufficient') missingData.push('stock_insufficient');
@@ -1383,34 +1433,38 @@ export class RfqService {
                   ? 'unknown_code_suggested_alternative'
                   : isExcludedUnsupported
                     ? 'unsupported'
-                    : isAmbiguousTop
-                      ? 'ambiguous'
-                      : hasStockBlocker && chosenPrice
-                        ? stockEval.status === 'insufficient'
-                          ? 'verified_price_stock_short'
-                          : 'verified_price_on_hand_stock_only'
-                        : isCapVerified
-                          ? 'verified'
-                          : chosenPrice
-                            ? 'conditional'
-                            : 'awaiting_clarification';
+                    : hasParserBlocker
+                      ? 'awaiting_clarification'
+                      : isAmbiguousTop
+                        ? 'ambiguous'
+                        : hasStockBlocker && chosenPrice
+                          ? stockEval.status === 'insufficient'
+                            ? 'verified_price_stock_short'
+                            : 'verified_price_on_hand_stock_only'
+                          : isCapVerified
+                            ? 'verified'
+                            : chosenPrice
+                              ? 'conditional'
+                              : 'awaiting_clarification';
 
                 const nextAction = g.isUnknownCodeFallback
                   ? `Code "${line.extracted_code}" not found; confirm suggested alternative ${top.code} (${top.title}) or source manually`
-                  : isCapVerified && !isExcludedUnsupported
-                    ? null
-                    : stockEval.status === 'insufficient' && line.quantity
-                      ? formatStockShortfallPrompt({
-                          unitPrice: chosenAmount,
-                          currency: chosenPrice?.currency ?? null,
-                          basis: chosenPrice?.basis ?? null,
-                          available: stockEval.availableForLine ?? stockObs?.quantity ?? '0',
-                          requested: line.quantity,
-                          unit: stockObs?.unit ?? line.unit,
-                        })
-                      : isAmbiguousTop
-                        ? 'Disambiguate between matching candidates'
-                        : 'Confirm suggested offering fit & pricing';
+                  : parserBlockers.actionNote
+                    ? parserBlockers.actionNote
+                    : isCapVerified && !isExcludedUnsupported
+                      ? null
+                      : stockEval.status === 'insufficient' && line.quantity
+                        ? formatStockShortfallPrompt({
+                            unitPrice: chosenAmount,
+                            currency: chosenPrice?.currency ?? null,
+                            basis: chosenPrice?.basis ?? null,
+                            available: stockEval.availableForLine ?? stockObs?.quantity ?? '0',
+                            requested: line.quantity,
+                            unit: stockObs?.unit ?? line.unit,
+                          })
+                        : isAmbiguousTop
+                          ? 'Disambiguate between matching candidates'
+                          : 'Confirm suggested offering fit & pricing';
 
                 waveUpdates.push({
                   rfq_line_id: line.line_id,
@@ -1509,18 +1563,58 @@ export class RfqService {
           ((counts?.failed ?? 0) > 0 ? `, ${counts!.failed} failed` : '') +
           (unreadableCount > 0 ? `. Warning: ${unreadableCount} unreadable page/region(s) require manual check.` : '.');
 
-        await tx.execute(sql`
-          UPDATE rfq_jobs
-          SET status = ${finalStatus},
-              processed_lines = ${counts?.processed ?? 0},
-              verified_count = ${counts?.verified ?? 0},
-              clarification_count = ${counts?.clarification ?? 0},
-              unmatched_count = ${counts?.unmatched ?? 0},
-              failed_count = ${counts?.failed ?? 0},
-              summary_text = ${summaryText},
-              completed_at = now(),
-              updated_at = now()
-          WHERE workspace_id = ${ws} AND id = ${rfqJobId} AND cancelled_at IS NULL`);
+        const finalized = await one<{
+          thread_id: string | null;
+          turn_id: string | null;
+          created_by: string | null;
+          effective_audience: Projection;
+        }>(
+          tx,
+          sql`UPDATE rfq_jobs
+              SET status = ${finalStatus},
+                  processed_lines = ${counts?.processed ?? 0},
+                  verified_count = ${counts?.verified ?? 0},
+                  clarification_count = ${counts?.clarification ?? 0},
+                  unmatched_count = ${counts?.unmatched ?? 0},
+                  failed_count = ${counts?.failed ?? 0},
+                  summary_text = ${summaryText},
+                  completed_at = now(),
+                  updated_at = now()
+              WHERE workspace_id = ${ws} AND id = ${rfqJobId} AND cancelled_at IS NULL
+              RETURNING thread_id, turn_id, created_by, effective_audience`,
+        );
+
+        // Durable post-commit RFQ continuation outbox entry (Section 6.1):
+        // Enqueued ONLY for thread-bound RFQs with > 0 processed lines and complete extraction (never standalone center jobs or 0-line batches).
+        if (
+          finalized?.thread_id &&
+          finalized.turn_id &&
+          (counts?.total ?? 0) > 0 &&
+          (counts?.processed ?? 0) === (counts?.total ?? 0)
+        ) {
+          const dedupeKey = `rfq_continuation:${rfqJobId}:rev${revision}:create_quotation`;
+          await tx.execute(sql`
+            INSERT INTO conversation_continuation_jobs (
+              workspace_id, thread_id, turn_id, rfq_job_id, actor_user_id,
+              effective_audience, job_kind, input_revision, requested_operation,
+              dedupe_key, payload_json, status
+            ) VALUES (
+              ${ws}, ${finalized.thread_id}, ${finalized.turn_id}, ${rfqJobId},
+              ${finalized.created_by}, ${finalized.effective_audience},
+              'rfq_continuation', ${revision}, 'create_quotation',
+              ${dedupeKey},
+              ${jsonb({
+                totalLines: counts?.total ?? 0,
+                verifiedCount: counts?.verified ?? 0,
+                clarificationCount: counts?.clarification ?? 0,
+                unmatchedCount: counts?.unmatched ?? 0,
+                failedCount: counts?.failed ?? 0,
+                unreadableCount,
+              })},
+              'queued'
+            )
+            ON CONFLICT (workspace_id, dedupe_key) DO NOTHING`);
+        }
 
         return { ...counts, status: finalStatus, summaryText };
       }),
@@ -2141,7 +2235,13 @@ export class RfqService {
     return { cancelled: true, rfqJobId };
   }
 
-  async retryFailed(ws: string, userId: string, rfqJobId: string, canViewAll = false) {
+  async retryFailed(
+    ws: string,
+    userId: string,
+    rfqJobId: string,
+    canViewAll = false,
+    options?: { includeUnmatched?: boolean; lineIds?: string[] },
+  ) {
     await this.assertRfqWriteAccess(ws, userId, rfqJobId, canViewAll);
     const nextRev = await this.database.withTenant(
       ws,
@@ -2151,19 +2251,68 @@ export class RfqService {
           sql`SELECT COALESCE(max(revision), 1)::int AS max_rev FROM rfq_line_results WHERE workspace_id = ${ws} AND rfq_job_id = ${rfqJobId}`,
         );
         const next = (revRow?.max_rev ?? 1) + 1;
-        const retried = await q<{ rfq_line_id: string }>(
-          tx,
-          sql`WITH latest AS (
-                SELECT DISTINCT ON (rfq_line_id) rfq_line_id, status
-                FROM rfq_line_results
-                WHERE workspace_id = ${ws} AND rfq_job_id = ${rfqJobId}
-                ORDER BY rfq_line_id, revision DESC
-              )
-              INSERT INTO rfq_line_results (workspace_id, rfq_job_id, rfq_line_id, requirement_key, revision, status, verdict)
-              SELECT ${ws}, ${rfqJobId}, rfq_line_id, 'primary', ${next}, 'pending', 'pending'
-              FROM latest WHERE status IN ('failed','no_verified_match')
-              RETURNING rfq_line_id`,
-        );
+        let retried: Array<{ rfq_line_id: string }> = [];
+        if (options?.lineIds?.length) {
+          retried = await q<{ rfq_line_id: string }>(
+            tx,
+            sql`WITH latest AS (
+                  SELECT DISTINCT ON (rfq_line_id) rfq_line_id, status
+                  FROM rfq_line_results
+                  WHERE workspace_id = ${ws} AND rfq_job_id = ${rfqJobId}
+                  ORDER BY rfq_line_id, revision DESC
+                )
+                INSERT INTO rfq_line_results (workspace_id, rfq_job_id, rfq_line_id, requirement_key, revision, status, verdict)
+                SELECT ${ws}, ${rfqJobId}, rfq_line_id, 'primary', ${next}, 'pending', 'pending'
+                FROM latest
+                WHERE rfq_line_id = ANY(${uuidArray(options.lineIds)})
+                  AND status IN ('failed','no_verified_match','clarification_needed')
+                RETURNING rfq_line_id`,
+          );
+        } else if (options?.includeUnmatched === true) {
+          retried = await q<{ rfq_line_id: string }>(
+            tx,
+            sql`WITH latest AS (
+                  SELECT DISTINCT ON (rfq_line_id) rfq_line_id, status
+                  FROM rfq_line_results
+                  WHERE workspace_id = ${ws} AND rfq_job_id = ${rfqJobId}
+                  ORDER BY rfq_line_id, revision DESC
+                )
+                INSERT INTO rfq_line_results (workspace_id, rfq_job_id, rfq_line_id, requirement_key, revision, status, verdict)
+                SELECT ${ws}, ${rfqJobId}, rfq_line_id, 'primary', ${next}, 'pending', 'pending'
+                FROM latest WHERE status IN ('failed','no_verified_match')
+                RETURNING rfq_line_id`,
+          );
+        } else {
+          // Retry ONLY failed lines first so verified, ambiguous, and unmatched lines stay untouched.
+          retried = await q<{ rfq_line_id: string }>(
+            tx,
+            sql`WITH latest AS (
+                  SELECT DISTINCT ON (rfq_line_id) rfq_line_id, status
+                  FROM rfq_line_results
+                  WHERE workspace_id = ${ws} AND rfq_job_id = ${rfqJobId}
+                  ORDER BY rfq_line_id, revision DESC
+                )
+                INSERT INTO rfq_line_results (workspace_id, rfq_job_id, rfq_line_id, requirement_key, revision, status, verdict)
+                SELECT ${ws}, ${rfqJobId}, rfq_line_id, 'primary', ${next}, 'pending', 'pending'
+                FROM latest WHERE status = 'failed'
+                RETURNING rfq_line_id`,
+          );
+          if (!retried.length && options?.includeUnmatched !== false) {
+            retried = await q<{ rfq_line_id: string }>(
+              tx,
+              sql`WITH latest AS (
+                    SELECT DISTINCT ON (rfq_line_id) rfq_line_id, status
+                    FROM rfq_line_results
+                    WHERE workspace_id = ${ws} AND rfq_job_id = ${rfqJobId}
+                    ORDER BY rfq_line_id, revision DESC
+                  )
+                  INSERT INTO rfq_line_results (workspace_id, rfq_job_id, rfq_line_id, requirement_key, revision, status, verdict)
+                  SELECT ${ws}, ${rfqJobId}, rfq_line_id, 'primary', ${next}, 'pending', 'pending'
+                  FROM latest WHERE status = 'no_verified_match'
+                  RETURNING rfq_line_id`,
+            );
+          }
+        }
         if (!retried.length) return 0;
         await tx.execute(sql`UPDATE rfq_jobs SET status = 'queued', cancelled_at = NULL, updated_at = now() WHERE workspace_id = ${ws} AND id = ${rfqJobId}`);
         await this.jobs.enqueue(tx, {
@@ -2382,7 +2531,7 @@ export class RfqService {
           verdict = 'excluded_by_user';
           commercialSummary = { ...commercialSummary, excluded: true, note: input.note ?? null };
           nextAction = 'Excluded from RFQ by reviewer';
-        } else if (input.selectedEntityId || (input.quantity !== undefined && entityId)) {
+        } else if (input.selectedEntityId || (input.quantity !== undefined && entityId) || (input.exclude === false && entityId)) {
           // Phase 1.4: Unified authoritative re-evaluation for BOTH human selection AND quantity edits!
           // Never simply multiply an old unit price on quantity change, and never upgrade to verified
           // solely because a price exists when stock/capacity or tier eligibility fails.
