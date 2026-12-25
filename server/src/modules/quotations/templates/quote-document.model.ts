@@ -117,6 +117,9 @@ export interface QuoteCanonicalTotals {
   mixedCurrencies: string[];
   grossSubtotal: string | null;
   discountTotal: string;
+  orderDiscountMode?: 'none' | 'percent' | 'fixed';
+  orderDiscountPct?: string | null;
+  orderDiscountAmount?: string | null;
   /** Net subtotal after discounts (= grossSubtotal - discountTotal). */
   subtotal: string | null;
   taxConfirmed: boolean;
@@ -135,6 +138,50 @@ export interface QuoteCanonicalTotals {
 }
 
 export type QuoteDocumentLifecycleState = 'preview' | 'draft' | 'pending_approval' | 'approved' | 'issued';
+
+export interface QuoteCustomField {
+  id: string;
+  label: string;
+  value: string;
+  placement: 'header' | 'buyer' | 'summary' | 'footer';
+}
+
+export interface QuoteHiddenSections {
+  sellerHeader?: boolean;
+  greeting?: boolean;
+  buyerBlock?: boolean;
+  skuCodes?: boolean;
+  stockColumn?: boolean;
+  discountColumn?: boolean;
+  shipTo?: boolean;
+  terms?: boolean;
+  notes?: boolean;
+  signatory?: boolean;
+  footer?: boolean;
+}
+
+export interface QuoteDocumentConfig {
+  documentTitle?: string | null;
+  greetingText?: string | null;
+  quoteDate?: string | null;
+  referenceCode?: string | null;
+  sellerOverrides?: {
+    legalName?: string | null;
+    address?: string | null;
+    email?: string | null;
+    phone?: string | null;
+    website?: string | null;
+    taxId?: string | null;
+  } | null;
+  taxOverride?: {
+    enabled?: boolean;
+    label?: string | null;
+    ratePct?: number | null;
+    inclusive?: boolean;
+  } | null;
+  customFields?: QuoteCustomField[];
+  hiddenSections?: QuoteHiddenSections;
+}
 
 export interface QuoteDocument {
   /** Official draft code (omitted / marked PREVIEW during unconfirmed internal preview). */
@@ -181,6 +228,7 @@ export interface QuoteDocument {
     title?: string | null;
     department?: string | null;
   } | null;
+  documentConfig?: QuoteDocumentConfig | null;
 }
 
 /**
@@ -232,6 +280,12 @@ export function normalizeCanonicalTotals(
     mixedCurrencies: Array.isArray(obj.mixedCurrencies) ? obj.mixedCurrencies.map(String) : [],
     grossSubtotal,
     discountTotal,
+    orderDiscountMode:
+      obj.orderDiscountMode === 'percent' || obj.orderDiscountMode === 'fixed' || obj.orderDiscountMode === 'none'
+        ? obj.orderDiscountMode
+        : undefined,
+    orderDiscountPct: typeof obj.orderDiscountPct === 'string' ? obj.orderDiscountPct : null,
+    orderDiscountAmount: typeof obj.orderDiscountAmount === 'string' ? obj.orderDiscountAmount : null,
     subtotal,
     taxConfirmed,
     taxInclusive: Boolean(obj.taxInclusive),

@@ -25,6 +25,10 @@ import { audit, jsonb, one, q, redact, slices, uuidArray } from '../../knowledge
 import { normalizeText } from '../../knowledge/domain/values.js';
 import { type KnowledgeJob, KnowledgeJobsService } from '../../knowledge/services/knowledge-jobs.service.js';
 import {
+  analyzeRequestedDemand,
+  verifyCandidateRelevance,
+} from '../../knowledge/domain/relevance-verifier.js';
+import {
   KnowledgeRetrievalService,
   normalizeIdentifierCode,
   type Projection,
@@ -1326,8 +1330,12 @@ export class RfqService {
           const waveUpdates: LineResultUpdate[] = [];
           for (const g of groupWave) {
             const discovered = discoveredMap.get(g.gkey) ?? null;
-            const top = discovered?.candidates[0] ?? null;
-            const runnerUp = discovered?.candidates[1] ?? null;
+            const analyzedDemand = analyzeRequestedDemand(g.qtext);
+            const verifiedCandidates = (discovered?.candidates ?? []).filter(
+              (c) => verifyCandidateRelevance(analyzedDemand, c).accepted,
+            );
+            const top = verifiedCandidates[0] ?? null;
+            const runnerUp = verifiedCandidates[1] ?? null;
             const isAmbiguousTop = Boolean(top && runnerUp && top.score > 0 && runnerUp.score >= top.score * 0.92);
 
             for (const line of g.groupLines) {

@@ -545,7 +545,9 @@ export class AnswerRendererService {
     for (const c of [...input.supportedClaims, ...input.conditionalClaims]) {
       for (const ev of c.evidenceRefs) {
         if (effectiveAudience === 'buyer' && ev.visibility === 'internal_only') continue;
-        allowedEvidenceIds.add(ev.evidenceId.toLowerCase());
+        if (typeof ev.evidenceId === 'string' && ev.evidenceId.length > 0) {
+          allowedEvidenceIds.add(ev.evidenceId.toLowerCase());
+        }
       }
     }
 
@@ -1373,7 +1375,7 @@ export class AnswerRendererService {
         : task === 'compare_options' || responseFormat.format === 'table'
           ? 'read_only'
           : !hasActiveWorkflow && selectableIds.length > 0 && task === 'catalog_browse'
-            ? 'select_for_quote'
+            ? 'read_only'
             : 'none';
 
     const blocks: PresentationBlock[] = [{ type: 'paragraph', markdown }];
@@ -1629,7 +1631,7 @@ export class AnswerRendererService {
         : input.task === 'compare_options'
           ? 'read_only'
           : !input.hasActiveWorkflow && selectableIds.length >= 1 && input.task === 'catalog_browse'
-            ? 'select_for_quote'
+            ? 'read_only'
             : 'none';
 
     if (input.task === 'compare_options' && allowTables && combinedRows.length >= 2) {
@@ -1668,17 +1670,17 @@ export class AnswerRendererService {
       if (input.clarification) {
         blocks.push({ type: 'clarification', question: input.clarification });
       }
-    } else if (catalogMode === 'select_for_quote' && selectableIds.length >= 1) {
-      // Avoid duplicating both a markdown table and BrowseCatalogCards in UI presentation blocks:
+    } else if (catalogMode === 'read_only' && selectableIds.length >= 1) {
+      // Never emit interactive quote pickers; render read-only evidence rows only!
       if (input.rfqSummary) blocks.push({ type: 'paragraph', markdown: input.rfqSummary });
       const intro =
         input.language === 'hi'
-          ? `मैंने ${selectableIds.length} सत्यापित विकल्प खोजे हैं। कोटेशन शुरू करने के लिए नीचे से विकल्प चुनें:`
+          ? `मैंने ${selectableIds.length} संभावित विकल्प खोजे हैं। कोटेशन में जोड़ने या बदलने के लिए सीधे चैट में बताएं:`
           : input.language === 'hinglish'
-            ? `Maine ${selectableIds.length} verified options find kiye hain. Quote start karne ke liye niche list se options select karein:`
-            : `Found ${selectableIds.length} matching verified option${selectableIds.length === 1 ? '' : 's'}. Select any row below if you'd like to start a quotation:`;
+            ? `Maine ${selectableIds.length} matching options find kiye hain. Quote mein change karne ke liye seedhe chat mein bata dijiye:`
+            : `Found ${selectableIds.length} matching catalogue item${selectableIds.length === 1 ? '' : 's'}. You can ask in chat to prepare or adjust your quotation:`;
       blocks.push({ type: 'paragraph', markdown: intro });
-      blocks.push({ type: 'catalog_reference', mode: 'select_for_quote', entityIds: selectableIds });
+      blocks.push({ type: 'catalog_reference', mode: 'read_only', entityIds: selectableIds });
       if (input.paginationNote) blocks.push({ type: 'paragraph', markdown: `> ${input.paginationNote}` });
       if (input.gaps.length > 0) {
         blocks.push({ type: 'bullet_list', title: 'Notes & Gaps', items: input.gaps.map((g) => g.message) });

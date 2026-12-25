@@ -146,10 +146,12 @@ export function formatVerifiedStockBadge(stockStatus: string | null | undefined)
 }
 
 export function hasAnyDiscount(doc: QuoteDocument): boolean {
+  if (doc.documentConfig?.hiddenSections?.discountColumn) return false;
   return doc.includedLines.some((l) => Number(l.discountPct || 0) > 0);
 }
 
 export function hasAnyVerifiedStock(doc: QuoteDocument): boolean {
+  if (doc.documentConfig?.hiddenSections?.stockColumn) return false;
   return doc.includedLines.some((l) => formatVerifiedStockBadge(l.stockStatus) !== null);
 }
 
@@ -254,8 +256,14 @@ export function renderTotalsRows(totals: QuoteCanonicalTotals, locale = 'en-IN')
   }
 
   if (hasDiscount && totals.grossSubtotal !== null) {
+    const orderDiscLabel =
+      totals.orderDiscountMode === 'percent' && totals.orderDiscountPct && Number(totals.orderDiscountPct) > 0
+        ? `Discount (${esc(totals.orderDiscountPct)}% on Total)`
+        : totals.orderDiscountMode === 'fixed'
+          ? 'Overall Discount'
+          : 'Total Discount';
     rows.push(`<div class="t-row"><span>Gross Amount</span><span class="mono">${fmtMoney(totals.grossSubtotal, cur, locale)}</span></div>`);
-    rows.push(`<div class="t-row t-disc"><span>Total Discount</span><span class="mono">-${fmtMoney(totals.discountTotal, cur, locale)}</span></div>`);
+    rows.push(`<div class="t-row t-disc"><span>${orderDiscLabel}</span><span class="mono">-${fmtMoney(totals.discountTotal, cur, locale)}</span></div>`);
     rows.push(`<div class="t-row"><span>Net Subtotal</span><span class="mono">${fmtMoney(totals.subtotal, cur, locale)}</span></div>`);
   } else if (totals.taxConfirmed || hasExplicitFreight) {
     rows.push(`<div class="t-row"><span>Subtotal</span><span class="mono">${fmtMoney(totals.subtotal, cur, locale)}</span></div>`);
@@ -315,34 +323,49 @@ export function renderTotalsRows(totals: QuoteCanonicalTotals, locale = 'en-IN')
   return rows.join('');
 }
 
-export function renderExcludedLinesBlock(doc: QuoteDocument): string {
-  if (doc.excludedLines.length === 0) return '';
-  return `<section class="ex-block keep-together">
-    <div class="ex-title">Excluded / Unresolved Items (${doc.excludedLines.length}) — Not Included in Totals</div>
-    <table class="ex-table">
-      <thead><tr><th class="num" style="width:36px">#</th><th>Original Request</th><th>Disposition / Reason</th></tr></thead>
-      <tbody>
-        ${doc.excludedLines
-          .map(
-            (l) => `<tr><td class="num">${l.ordinal}</td><td>${esc(l.requirementText)}</td><td>${esc(l.reason)}</td></tr>`,
-          )
-          .join('')}
-      </tbody>
-    </table>
-  </section>`;
+/**
+ * Client-facing quotation PDFs MUST NEVER display removed, skipped, or excluded items.
+ * Excluded line history remains auditable in the database/review snapshot only.
+ */
+export function renderExcludedLinesBlock(_doc: QuoteDocument): string {
+  return '';
+}
+
+export function renderCustomFieldsBlock(
+  doc: QuoteDocument,
+  placement: 'header' | 'buyer' | 'summary' | 'footer',
+): string {
+  const fields = (doc.documentConfig?.customFields ?? []).filter(
+    (f) => f.placement === placement && f.label.trim() && f.value.trim(),
+  );
+  if (fields.length === 0) return '';
+  if (placement === 'header' || placement === 'buyer') {
+    return fields
+      .map((f) => `<div class="p-line"><strong>${esc(f.label.trim())}:</strong> ${esc(f.value.trim())}</div>`)
+      .join('');
+  }
+  return `<div class="custom-fields-block keep-together" style="margin-top:8px;font-size:9px;color:#334155;line-height:1.5;">
+    ${fields
+      .map((f) => `<div><strong>${esc(f.label.trim())}:</strong> ${esc(f.value.trim())}</div>`)
+      .join('')}
+  </div>`;
 }
 
 export function renderTermsList(doc: QuoteDocument): string {
+  const hidden = doc.documentConfig?.hiddenSections ?? {};
   const parts: string[] = [];
-  if (doc.projectTitle?.trim()) parts.push(`<div><strong>Project:</strong> ${esc(doc.projectTitle.trim())}</div>`);
-  if (doc.referenceNumber?.trim()) parts.push(`<div><strong>Buyer Reference:</strong> ${esc(doc.referenceNumber.trim())}</div>`);
-  if (doc.terms.validityDays) {
-    parts.push(`<div><strong>Validity:</strong> ${doc.terms.validityDays} calendar days${doc.validUntil ? ` (until ${fmtDate(doc.validUntil, doc.locale, doc.timezone)})` : ''}</div>`);
+  if (!hidden.terms) {
+    if (doc.projectTitle?.trim()) parts.push(`<div><strong>Project:</strong> ${esc(doc.projectTitle.trim())}</div>`);
+    if (doc.referenceNumber?.trim()) parts.push(`<div><strong>Buyer Reference:</strong> ${esc(doc.referenceNumber.trim())}</div>`);
+    if (doc.terms.validityDays) {
+      parts.push(`<div><strong>Validity:</strong> ${doc.terms.validityDays} calendar days${doc.validUntil ? ` (until ${fmtDate(doc.validUntil, doc.locale, doc.timezone)})` : ''}</div>`);
+    }
+    if (doc.terms.paymentTerms) parts.push(`<div><strong>Payment Terms:</strong> ${esc(doc.terms.paymentTerms)}</div>`);
+    if (doc.terms.deliveryTerms) parts.push(`<div><strong>Delivery / Schedule:</strong> ${esc(doc.terms.deliveryTerms)}</div>`);
+    if (doc.terms.warrantyTerms) parts.push(`<div><strong>Warranty / SLA:</strong> ${esc(doc.terms.warrantyTerms)}</div>`);
   }
-  if (doc.terms.paymentTerms) parts.push(`<div><strong>Payment Terms:</strong> ${esc(doc.terms.paymentTerms)}</div>`);
-  if (doc.terms.deliveryTerms) parts.push(`<div><strong>Delivery / Schedule:</strong> ${esc(doc.terms.deliveryTerms)}</div>`);
-  if (doc.terms.warrantyTerms) parts.push(`<div><strong>Warranty / SLA:</strong> ${esc(doc.terms.warrantyTerms)}</div>`);
   if (
+    !hidden.shipTo &&
     doc.templateId !== '16-dispatch-plan' &&
     doc.templateId !== '18-international-offer' &&
     (doc.shipTo?.legalName?.trim() || doc.shipTo?.address?.trim())
@@ -350,11 +373,14 @@ export function renderTermsList(doc: QuoteDocument): string {
     const shipToText = [doc.shipTo?.legalName, doc.shipTo?.address].filter(Boolean).join(' — ');
     parts.push(`<div><strong>Ship To:</strong> ${esc(shipToText)}</div>`);
   }
-  if (doc.terms.notes) parts.push(`<div><strong>Notes:</strong> ${esc(doc.terms.notes)}</div>`);
+  if (!hidden.notes && doc.terms.notes) parts.push(`<div><strong>Notes:</strong> ${esc(doc.terms.notes)}</div>`);
+  const summaryCustom = renderCustomFieldsBlock(doc, 'summary');
+  if (summaryCustom) parts.push(summaryCustom);
   return parts.join('');
 }
 
 export function renderSignatoryBlock(doc: QuoteDocument): string {
+  if (doc.documentConfig?.hiddenSections?.signatory) return '';
   // Omit completely when user/RFQ did not specify a signatory name
   if (!doc.signatory?.name?.trim()) return '';
   return `<div class="sig-block keep-together">
@@ -397,6 +423,10 @@ export function buildBasePrintCss(opts: {
       print-color-adjust: exact;
     }
     .doc-shell { position: relative; z-index: 1; }
+    @media screen {
+      html, body { background: #ffffff; }
+      .doc-shell { padding: 34px 40px 44px; }
+    }
     .draft-watermark {
       position: fixed;
       top: 42%;
@@ -519,21 +549,23 @@ export function renderDraftBanner(doc: QuoteDocument): string {
 }
 
 export function renderDraftFooter(doc: QuoteDocument): string {
+  if (doc.documentConfig?.hiddenSections?.footer) return '';
+  const footerCustom = renderCustomFieldsBlock(doc, 'footer');
   if (doc.isPreview || doc.lifecycleState === 'preview') {
-    return `<footer class="draft-footer keep-together">
-      <span>PREVIEW ONLY — Review layout and details before confirming your quotation.</span>
-      <span class="mono" style="white-space:nowrap;">PREVIEW · ${esc(doc.templateId)}</span>
+    return `${footerCustom}<footer class="draft-footer keep-together">
+      <span>DRAFT PREVIEW — Review or edit any field before confirming your quotation PDF.</span>
+      <span class="mono" style="white-space:nowrap;">PREVIEW</span>
     </footer>`;
   }
   const sellerMeta = [doc.seller.legalName, doc.seller.website].filter(Boolean).join(' · ');
   if (doc.approvalStatus === 'pending_approval' || doc.lifecycleState === 'pending_approval') {
-    return `<footer class="draft-footer keep-together">
+    return `${footerCustom}<footer class="draft-footer keep-together">
       <span>Pending Approval · ${esc(sellerMeta)}</span>
       <span class="mono" style="white-space:nowrap;">${esc(doc.draftCode)} · v${doc.versionNumber}</span>
     </footer>`;
   }
   const issuedStamp = doc.issuedAt ? ` · Issued ${fmtDate(doc.issuedAt, doc.locale, doc.timezone)}` : '';
-  return `<footer class="draft-footer keep-together">
+  return `${footerCustom}<footer class="draft-footer keep-together">
     <span>Commercial Quotation · ${esc(sellerMeta)}${esc(issuedStamp)}</span>
     <span class="mono" style="white-space:nowrap;">${esc(doc.draftCode)} · v${doc.versionNumber}</span>
   </footer>`;

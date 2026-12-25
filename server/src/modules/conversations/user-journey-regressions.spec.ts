@@ -617,12 +617,10 @@ describe('User Journey Regressions (Full Path)', () => {
       expect(rev.totals.freightAmount).toBe('500');
       expect(rev.totals.grandTotal).toBe('28300');
 
-      // Stock is advisory — next action must NOT be enter_quantities or verify_stock!
-      // It should ask ONLY for the missing client phone number.
-      expect(t1.result?.workflow?.nextAction?.kind).toBe('provide_quote_details');
-      expect(t1.result?.workflow?.nextAction?.payload?.missingFields).toEqual(['phone']);
+      // Private draft policy: phone is optional and stock is advisory.
+      // Never emits enter_quantities, verify_stock, or provide_quote_details forms!
+      expect(t1.result?.workflow?.nextAction?.kind).toBe('review_quote');
       expect(t1.answerText).toMatch(/28,300/);
-      expect(t1.answerText).toMatch(/phone/i);
     }
   });
 

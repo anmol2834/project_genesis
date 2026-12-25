@@ -771,18 +771,49 @@ export function renderQuoteDocumentHtml(doc: QuoteDocument): {
   html: string;
   template: QuoteTemplateDefinition;
 } {
-  const template = getQuoteTemplate(doc.templateId);
-  let html = template.render(doc);
-  if (doc.isPreview || doc.lifecycleState === 'preview') {
-    html = html.replace(/<div class="draft-watermark">[\s\S]*?<\/div>/gi, '<div class="draft-watermark">PREVIEW</div>');
-  } else if (isIssuedCommercialDocument(doc)) {
+  const cfg = doc.documentConfig ?? null;
+  const sellerOvr = cfg?.sellerOverrides ?? null;
+  const mergedSeller: QuotePartyBlock = sellerOvr
+    ? {
+        ...doc.seller,
+        ...(sellerOvr.legalName !== undefined && sellerOvr.legalName !== null ? { legalName: sellerOvr.legalName } : {}),
+        ...(sellerOvr.address !== undefined ? { address: sellerOvr.address } : {}),
+        ...(sellerOvr.email !== undefined ? { email: sellerOvr.email } : {}),
+        ...(sellerOvr.phone !== undefined ? { phone: sellerOvr.phone } : {}),
+        ...(sellerOvr.website !== undefined ? { website: sellerOvr.website } : {}),
+        ...(sellerOvr.taxId !== undefined ? { taxId: sellerOvr.taxId } : {}),
+      }
+    : doc.seller;
+
+  // Always enforce clean sequential 1-based row numbering (1, 2, 3, ...) across ALL 20 templates
+  // so removing/skipping an item never creates gaps like 1, 2, 4, 6, 7...
+  const normalizedDoc: QuoteDocument = {
+    ...doc,
+    createdAt: cfg?.quoteDate?.trim() ? cfg.quoteDate.trim() : doc.createdAt,
+    documentTitle: cfg?.documentTitle?.trim() ? cfg.documentTitle.trim() : doc.documentTitle,
+    referenceNumber: cfg?.referenceCode !== undefined ? cfg.referenceCode : doc.referenceNumber,
+    seller: mergedSeller,
+    includedLines: doc.includedLines.map((l, idx) => ({
+      ...l,
+      ordinal: idx + 1,
+    })),
+    excludedLines: [],
+  };
+
+  const template = getQuoteTemplate(normalizedDoc.templateId);
+  let html = template.render(normalizedDoc);
+  if (normalizedDoc.isPreview || normalizedDoc.lifecycleState === 'preview') {
+    html = html
+      .replace(/<div class="draft-watermark">[\s\S]*?<\/div>/gi, '')
+      .replace(/\.draft-watermark\s*\{[^}]*\}/gi, '');
+  } else if (isIssuedCommercialDocument(normalizedDoc)) {
     // Confirmed commercial quotation (not pending approval / not rejected): remove diagonal watermark cleanly
     html = html
       .replace(/<div class="draft-watermark">[\s\S]*?<\/div>/gi, '')
       .replace(/\.draft-watermark\s*\{[^}]*\}/gi, '');
   } else {
     // Pending approval or rejected quotations carry an explicit status watermark
-    const watermarkText = doc.approvalStatus === 'rejected' ? 'REJECTED' : 'PENDING APPROVAL';
+    const watermarkText = normalizedDoc.approvalStatus === 'rejected' ? 'REJECTED' : 'PENDING APPROVAL';
     html = html.replace(
       /<div class="draft-watermark">[\s\S]*?<\/div>/gi,
       `<div class="draft-watermark">${watermarkText}</div>`,

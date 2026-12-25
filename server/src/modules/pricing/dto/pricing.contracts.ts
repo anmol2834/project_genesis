@@ -324,14 +324,23 @@ export interface TaxBreakdownComponent {
   amount: string;
 }
 
+export interface OrderDiscountInput {
+  mode: 'none' | 'percent' | 'fixed';
+  value: string | number;
+  label?: string | null;
+}
+
 export interface CommercialTotalsResult {
   currency: string | null;
   mixedCurrencies: string[];
   /** Gross amount before line discounts (sum of unit_price * qty). */
   grossSubtotal: string | null;
-  /** Net subtotal after line discounts (grossSubtotal - discountTotal). */
+  /** Net subtotal after line & order discounts (grossSubtotal - discountTotal). */
   subtotal: string | null;
   discountTotal: string;
+  orderDiscountMode?: 'none' | 'percent' | 'fixed';
+  orderDiscountPct?: string | null;
+  orderDiscountAmount?: string | null;
   freightMode?: FreightChargeInput['mode'];
   freightAmount?: string | null;
   freightTaxable?: boolean;
@@ -362,6 +371,7 @@ export function computeCommercialTotals(
     supplyType?: 'intrastate' | 'interstate' | 'ut' | 'export' | 'none' | null;
   },
   freight?: FreightChargeInput | null,
+  orderDiscount?: OrderDiscountInput | null,
 ): CommercialTotalsResult {
   const active = lines.filter((l) => !l.excluded);
   const currencies = [...new Set(active.map((l) => l.currency?.trim().toUpperCase()).filter((c): c is string => Boolean(c)))];
@@ -413,6 +423,31 @@ export function computeCommercialTotals(
     discountTotal = discountTotal.plus(disc);
   }
 
+  // Optional order-level (total-sum) discount applied once on subtotal after any line-level discounts
+  let orderDiscountMode: 'none' | 'percent' | 'fixed' = 'none';
+  let orderDiscountPct: string | null = null;
+  let orderDiscountAmountDec = new Decimal(0);
+  if (orderDiscount && orderDiscount.mode !== 'none' && subtotal.gt(0)) {
+    try {
+      const rawVal = new Decimal(String(orderDiscount.value ?? '0').replace(/,/g, ''));
+      if (orderDiscount.mode === 'percent' && rawVal.gt(0)) {
+        const clampedPct = Decimal.min(new Decimal(100), rawVal).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        orderDiscountMode = 'percent';
+        orderDiscountPct = clampedPct.toFixed(2).replace(/\.00$/, '');
+        orderDiscountAmountDec = subtotal.times(clampedPct).div(100).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      } else if (orderDiscount.mode === 'fixed' && rawVal.gt(0)) {
+        orderDiscountMode = 'fixed';
+        orderDiscountAmountDec = Decimal.min(subtotal, rawVal).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      }
+      if (orderDiscountAmountDec.gt(0)) {
+        subtotal = subtotal.minus(orderDiscountAmountDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        discountTotal = discountTotal.plus(orderDiscountAmountDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      }
+    } catch {
+      // Ignore malformed discount value
+    }
+  }
+
   if (hasMissingPriceOrQty) {
     unconfirmedReasons.push('One or more included lines are missing a verified unit price or quantity.');
   }
@@ -442,6 +477,9 @@ export function computeCommercialTotals(
       grossSubtotal: active.length > 0 ? grossSubtotal.toFixed(2) : null,
       subtotal: active.length > 0 ? subtotal.toFixed(2) : null,
       discountTotal: discountTotal.toFixed(2),
+      orderDiscountMode,
+      orderDiscountPct,
+      orderDiscountAmount: orderDiscountAmountDec.gt(0) ? orderDiscountAmountDec.toFixed(2) : null,
       freightMode,
       freightAmount:
         freightMode === 'chargeable' && !freightUnresolved
@@ -517,6 +555,9 @@ export function computeCommercialTotals(
     grossSubtotal: active.length > 0 ? grossSubtotal.toFixed(2) : null,
     subtotal: active.length > 0 ? subtotal.toFixed(2) : null,
     discountTotal: discountTotal.toFixed(2),
+    orderDiscountMode,
+    orderDiscountPct,
+    orderDiscountAmount: orderDiscountAmountDec.gt(0) ? orderDiscountAmountDec.toFixed(2) : null,
     freightMode,
     freightAmount:
       freightMode === 'chargeable' && !freightUnresolved

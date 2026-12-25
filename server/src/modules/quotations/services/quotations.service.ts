@@ -12,6 +12,7 @@ import { KnowledgeRetrievalService, type Projection } from '../../knowledge/serv
 import {
   computeCommercialTotals,
   type FreightChargeInput,
+  type OrderDiscountInput,
 } from '../../pricing/dto/pricing.contracts.js';
 import { CommercialPricingService, type WorkspaceTaxSettingsView } from '../../pricing/services/commercial-pricing.service.js';
 import type { ConversationActorScope } from '../../conversations/dto/conversation.contracts.js';
@@ -38,6 +39,7 @@ import {
   computeCanonicalLineAmounts,
   normalizeCanonicalTotals,
   type QuoteDocument,
+  type QuoteDocumentConfig,
   type QuotePartyBlock,
   type QuoteTemplateId,
 } from '../templates/quote-document.model.js';
@@ -440,6 +442,8 @@ export class QuotationsService {
       excluded: boolean;
       excludedAcknowledged: boolean;
       overrideReason: string | null;
+      unitPriceOverride?: string | null;
+      currencyOverride?: string | null;
       requestedCode?: string | null;
       proposedCandidates?: ProposedCandidateRef[];
       requiredSpecs?: RequiredSpecConstraint[];
@@ -452,6 +456,7 @@ export class QuotationsService {
       templateVersion?: string;
       logoAssetHash?: string | null;
       freightCharge?: FreightChargeInput | null;
+      orderDiscount?: OrderDiscountInput | null;
     },
   ) {
     const computed: ComputedLineRecord[] = [];
@@ -611,6 +616,70 @@ export class QuotationsService {
 
       if (!raw.entityId) {
         const existingMeta = raw.metadata ?? {};
+        // Quote-only custom line with explicit user-supplied price (never touches published catalog!)
+        const rawUnitOverride =
+          (raw as { unitPriceOverride?: string | null }).unitPriceOverride ??
+          (typeof existingMeta.manualUnitPrice === 'string' ? existingMeta.manualUnitPrice : null) ??
+          (typeof existingMeta.quoteOnlyUnitPrice === 'string' ? existingMeta.quoteOnlyUnitPrice : null);
+        const rawCurOverride =
+          (raw as { currencyOverride?: string | null }).currencyOverride ??
+          (typeof existingMeta.manualCurrency === 'string' ? existingMeta.manualCurrency : null) ??
+          (typeof existingMeta.quoteOnlyCurrency === 'string' ? existingMeta.quoteOnlyCurrency : null) ??
+          'INR';
+        const customStockStatus =
+          typeof existingMeta.manualStockStatus === 'string' && existingMeta.manualStockStatus.trim()
+            ? existingMeta.manualStockStatus.trim()
+            : 'unknown';
+        if (raw.itemKind === 'custom_item' && rawUnitOverride && qtyDec && qtyDec.gt(0)) {
+          const customPrice = new Decimal(rawUnitOverride);
+          const gross = customPrice.times(qtyDec);
+          const net = gross.times(new Decimal(100).minus(discountPct)).dividedBy(100);
+          currenciesSeen.add(rawCurOverride);
+          if (!detectedCurrency) detectedCurrency = rawCurOverride;
+          computed.push({
+            id: raw.id,
+            ordinal: raw.ordinal,
+            requirementText: raw.requirementText,
+            rfqLineId: raw.rfqLineId,
+            entityId: null,
+            itemCode: raw.itemCode ?? 'CUSTOM',
+            itemTitle: raw.itemTitle ?? raw.requirementText,
+            itemKind: 'custom_item',
+            requestedQuantity: raw.requestedQuantity,
+            quotedQuantity: qtyStr,
+            unit: raw.unit ?? 'pcs',
+            billingBasis: raw.billingBasis ?? 'per_unit',
+            unitPrice: customPrice.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2),
+            currency: rawCurOverride,
+            discountPct,
+            lineSubtotal: net.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2),
+            stockStatus: customStockStatus,
+            stockQuantity: null,
+            stockObservationId: null,
+            stockBasis: null,
+            stockIsStale: false,
+            stockVerifiedAt: null,
+            location: lineLoc,
+            siteName: raw.siteName ?? null,
+            shortfallResolution: null,
+            unitConflictReason: null,
+            priceEvidenceId: null,
+            sourceVersionId: null,
+            excluded: false,
+            excludedAcknowledged: false,
+            overrideReason: raw.overrideReason ?? 'Quote-only custom item supplied in conversation',
+            gapReason: null,
+            status: 'verified',
+            metadataJson: {
+              ...existingMeta,
+              quoteOnly: true,
+              quoteOnlyUnitPrice: customPrice.toFixed(2),
+              quoteOnlyCurrency: rawCurOverride,
+            },
+          });
+          continue;
+        }
+
         const proposedCandidates =
           raw.proposedCandidates ??
           (Array.isArray(existingMeta.proposedCandidates)
@@ -655,7 +724,7 @@ export class QuotationsService {
           rfqLineId: raw.rfqLineId,
           entityId: null,
           itemCode: requestedCode,
-          itemTitle: null,
+          itemTitle: raw.itemTitle ?? null,
           itemKind: raw.itemKind,
           requestedQuantity: raw.requestedQuantity,
           quotedQuantity: qtyStr,
@@ -759,6 +828,28 @@ export class QuotationsService {
       }
 
       const entity = priceRes.entity;
+      const lineMeta = (raw.metadata ?? {}) as Record<string, unknown>;
+      const manualUnitPrice =
+        (raw as { unitPriceOverride?: string | null }).unitPriceOverride ??
+        (typeof lineMeta.manualUnitPrice === 'string' && lineMeta.manualUnitPrice.trim()
+          ? lineMeta.manualUnitPrice.trim()
+          : null);
+      const manualCurrency =
+        (raw as { currencyOverride?: string | null }).currencyOverride ??
+        (typeof lineMeta.manualCurrency === 'string' && lineMeta.manualCurrency.trim()
+          ? lineMeta.manualCurrency.trim()
+          : null);
+      const manualItemTitle =
+        typeof lineMeta.manualItemTitle === 'string' && lineMeta.manualItemTitle.trim()
+          ? lineMeta.manualItemTitle.trim()
+          : null;
+      const manualItemCode =
+        lineMeta.manualItemCode !== undefined ? (lineMeta.manualItemCode as string | null) : undefined;
+      const manualStockStatus =
+        typeof lineMeta.manualStockStatus === 'string' && lineMeta.manualStockStatus.trim()
+          ? lineMeta.manualStockStatus.trim()
+          : null;
+
       let unitPrice: string | null = null;
       let currency: string | null = null;
       let billingBasis: string | null = raw.billingBasis ?? null;
@@ -766,7 +857,20 @@ export class QuotationsService {
       let gapReason: string | null = null;
       let status: QuoteLineStatus = 'verified';
 
-      if (priceRes.status === 'resolved') {
+      if (manualUnitPrice !== null) {
+        unitPrice = new Decimal(manualUnitPrice).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2);
+        currency =
+          manualCurrency ??
+          (priceRes.status === 'resolved' ? priceRes.chosen.currency : null) ??
+          currencyHint ??
+          'INR';
+        billingBasis = (priceRes.status === 'resolved' ? priceRes.chosen.basis : null) ?? billingBasis ?? 'per_unit';
+        priceEvidenceId = priceRes.status === 'resolved' ? priceRes.chosen.evidenceId : null;
+        if (currency) {
+          currenciesSeen.add(currency);
+          if (!detectedCurrency) detectedCurrency = currency;
+        }
+      } else if (priceRes.status === 'resolved') {
         unitPrice = priceRes.effectiveAmount;
         currency = priceRes.chosen.currency;
         billingBasis = priceRes.chosen.basis ?? billingBasis;
@@ -940,6 +1044,10 @@ export class QuotationsService {
         }
       }
 
+      if (manualStockStatus) {
+        stockStatus = manualStockStatus;
+      }
+
       const canonicalAmt = computeCanonicalLineAmounts({
         unitPrice,
         quotedQuantity: qtyStr,
@@ -947,11 +1055,13 @@ export class QuotationsService {
       });
       const lineSubtotal = canonicalAmt.lineSubtotal;
       const resolvedUnit = raw.unit ?? (stockSnap ? stockSnap.unit : null);
+      const resolvedCode = manualItemCode !== undefined ? manualItemCode : entity.code;
+      const resolvedTitle = manualItemTitle ?? entity.title;
 
       const depKey = `ordinal:${raw.ordinal}`;
       lineDeps[depKey] = {
         entityId: entity.entityId,
-        code: entity.code,
+        code: resolvedCode ?? entity.code,
         unitPrice,
         currency,
         unit: resolvedUnit,
@@ -972,8 +1082,8 @@ export class QuotationsService {
         requirementText: raw.requirementText,
         rfqLineId: raw.rfqLineId,
         entityId: entity.entityId,
-        itemCode: entity.code,
-        itemTitle: entity.title,
+        itemCode: resolvedCode,
+        itemTitle: resolvedTitle,
         itemKind: entity.kind,
         requestedQuantity: raw.requestedQuantity,
         quotedQuantity: qtyStr,
@@ -1053,6 +1163,7 @@ export class QuotationsService {
         taxMode: taxSettings.taxMode,
       },
       freightCharge,
+      extraDeps?.orderDiscount ?? null,
     );
 
     const hasBlocking = unresolved.some((u) => u.severity === 'blocking');
@@ -1186,6 +1297,8 @@ export class QuotationsService {
       excluded: boolean;
       excludedAcknowledged: boolean;
       overrideReason: string | null;
+      unitPriceOverride?: string | null;
+      currencyOverride?: string | null;
       requestedCode?: string | null;
       proposedCandidates?: ProposedCandidateRef[];
       requiredSpecs?: RequiredSpecConstraint[];
@@ -1382,7 +1495,10 @@ export class QuotationsService {
         input.currency ?? null,
         seedLines,
         taxSettings,
-        { freightCharge: input.freightCharge ?? rfqCarriedFacts?.freightCharge ?? null },
+        {
+          freightCharge: input.freightCharge ?? rfqCarriedFacts?.freightCharge ?? null,
+          orderDiscount: input.orderDiscount ?? null,
+        },
       ),
     ]);
     const activeLogoId = activeLogo.status === 'present' ? activeLogo.metadata.id : null;
@@ -1397,10 +1513,12 @@ export class QuotationsService {
       ...(input.buyerDetails ?? {}),
     };
     const initialFreight: FreightChargeInput | null = input.freightCharge ?? rfqCarriedFacts?.freightCharge ?? null;
+    const initialOrderDiscount: OrderDiscountInput | null = input.orderDiscount ?? null;
     const initialTerms = {
       ...(rfqCarriedFacts?.paymentTerms ? { paymentTerms: rfqCarriedFacts.paymentTerms } : {}),
       ...(input.terms ?? {}),
       ...(initialFreight ? { freightCharge: initialFreight } : {}),
+      ...(initialOrderDiscount && initialOrderDiscount.mode !== 'none' ? { orderDiscount: initialOrderDiscount } : {}),
     };
 
     // Autonomous enterprise template selection based on complete quotation data
@@ -1877,6 +1995,8 @@ export class QuotationsService {
       excluded: boolean;
       excludedAcknowledged: boolean;
       overrideReason: string | null;
+      unitPriceOverride?: string | null;
+      currencyOverride?: string | null;
       requestedCode?: string | null;
       proposedCandidates?: ProposedCandidateRef[];
       requiredSpecs?: RequiredSpecConstraint[];
@@ -1956,16 +2076,37 @@ export class QuotationsService {
       if (patch?.acknowledgeSpecVariance !== undefined) {
         nextMeta = { ...nextMeta, acknowledgeSpecVariance: patch.acknowledgeSpecVariance };
       }
+      if (patch?.itemTitle !== undefined) {
+        nextMeta = { ...nextMeta, manualItemTitle: patch.itemTitle };
+      }
+      if (patch?.itemCode !== undefined) {
+        nextMeta = { ...nextMeta, manualItemCode: patch.itemCode };
+      }
+      if (patch?.description !== undefined) {
+        nextMeta = { ...nextMeta, manualDescription: patch.description };
+      }
+      if (patch?.unitPriceOverride !== undefined) {
+        nextMeta = { ...nextMeta, manualUnitPrice: patch.unitPriceOverride };
+        if (!nextEntityId) {
+          nextMeta = { ...nextMeta, quoteOnlyUnitPrice: patch.unitPriceOverride };
+        }
+      }
+      if (patch?.currencyOverride !== undefined) {
+        nextMeta = { ...nextMeta, manualCurrency: patch.currencyOverride };
+      }
+      if (patch?.stockStatus !== undefined) {
+        nextMeta = { ...nextMeta, manualStockStatus: patch.stockStatus };
+      }
 
       return {
         id: l.id,
-        ordinal: l.ordinal,
+        ordinal: patch?.ordinal !== undefined ? patch.ordinal : l.ordinal,
         requirementText: l.requirementText,
         rfqLineId: l.rfqLineId,
         entityId: nextEntityId,
         requestedCode: typeof nextMeta.requestedCode === 'string' ? nextMeta.requestedCode : l.itemCode,
-        itemCode: l.itemCode,
-        itemTitle: l.itemTitle,
+        itemCode: patch?.itemCode !== undefined ? patch.itemCode : l.itemCode,
+        itemTitle: patch?.itemTitle !== undefined ? patch.itemTitle : l.itemTitle,
         itemKind: l.itemKind,
         requestedQuantity: l.requestedQuantity,
         quotedQuantity: patch && patch.quotedQuantity !== undefined ? patch.quotedQuantity : l.quotedQuantity,
@@ -1979,6 +2120,8 @@ export class QuotationsService {
         excludedAcknowledged:
           patch && patch.excludedAcknowledged !== undefined ? patch.excludedAcknowledged : l.excludedAcknowledged,
         overrideReason: patch && patch.overrideReason !== undefined ? patch.overrideReason : l.overrideReason,
+        unitPriceOverride: patch?.unitPriceOverride,
+        currencyOverride: patch?.currencyOverride,
         proposedCandidates: prevProposed,
         requiredSpecs: Array.isArray(nextMeta.requiredSpecs)
           ? (nextMeta.requiredSpecs as RequiredSpecConstraint[])
@@ -1987,11 +2130,21 @@ export class QuotationsService {
         metadata: nextMeta,
       };
     });
+    mergedRawLines.sort((a, b) => a.ordinal - b.ordinal);
 
     if (input.addLines?.length) {
       let maxOrd = mergedRawLines.reduce((m, l) => Math.max(m, l.ordinal), 0);
       for (const add of input.addLines) {
         maxOrd += 1;
+        const addMeta: Record<string, unknown> = {};
+        if (add.unitPriceOverride !== undefined && add.unitPriceOverride !== null && String(add.unitPriceOverride).trim() !== '') {
+          addMeta.manualUnitPrice = String(add.unitPriceOverride).trim();
+        }
+        if (add.currencyOverride !== undefined && add.currencyOverride !== null && String(add.currencyOverride).trim() !== '') {
+          addMeta.manualCurrency = String(add.currencyOverride).trim();
+        }
+        if (add.itemTitle?.trim()) addMeta.manualItemTitle = add.itemTitle.trim();
+        if (add.itemCode !== undefined) addMeta.manualItemCode = add.itemCode;
         mergedRawLines.push({
           id: undefined,
           ordinal: maxOrd,
@@ -2012,26 +2165,93 @@ export class QuotationsService {
           excluded: add.excluded ?? false,
           excludedAcknowledged: add.excludedAcknowledged ?? false,
           overrideReason: add.overrideReason ?? null,
+          unitPriceOverride: add.unitPriceOverride,
+          currencyOverride: add.currencyOverride,
+          metadata: Object.keys(addMeta).length > 0 ? addMeta : undefined,
         });
       }
     }
 
-    const taxSettings = await this.pricing.getTaxSettings(ws);
-    const sellerProfile = await this.resolveSellerProfile(ws);
     const nextBuyerScope = input.buyerScope !== undefined ? input.buyerScope : existing.buyerScope;
     const nextCurrency = input.currency !== undefined ? input.currency : existing.currency;
     const nextLogoSkipped =
       input.sellerLogoSkipped !== undefined ? input.sellerLogoSkipped : existing.sellerLogoSkipped;
     const nextLogoAssetId =
       input.sellerLogoAssetId !== undefined ? input.sellerLogoAssetId : existing.sellerLogoAssetId;
-    const resolvedLogo = !nextLogoSkipped
-      ? await this.brandAssets.resolveSellerLogo(ws, nextLogoAssetId)
-      : { status: 'absent' as const };
+    const [taxSettings, sellerProfile, resolvedLogo] = await Promise.all([
+      this.pricing.getTaxSettings(ws),
+      this.resolveSellerProfile(ws),
+      !nextLogoSkipped
+        ? this.brandAssets.resolveSellerLogo(ws, nextLogoAssetId)
+        : Promise.resolve({ status: 'absent' as const }),
+    ]);
     const effectiveLogoId = resolvedLogo.status === 'present' ? resolvedLogo.metadata.id : nextLogoAssetId;
     const effectiveLogoHash = resolvedLogo.status === 'present' ? resolvedLogo.metadata.sha256 : null;
 
     const existingFreight = (existing.terms as { freightCharge?: FreightChargeInput } | null)?.freightCharge ?? null;
     const nextFreight: FreightChargeInput | null = input.freightCharge !== undefined ? input.freightCharge : existingFreight;
+    const existingOrderDiscount =
+      (existing.terms as { orderDiscount?: OrderDiscountInput } | null)?.orderDiscount ?? null;
+    const nextOrderDiscount: OrderDiscountInput | null =
+      input.orderDiscount !== undefined ? input.orderDiscount : existingOrderDiscount;
+
+    const existingDocConfig =
+      ((existing.terms as { documentConfig?: QuoteDocumentConfig | null } | null)?.documentConfig ?? null);
+    const incomingDocConfig =
+      input.documentConfig !== undefined
+        ? input.documentConfig
+        : input.terms?.documentConfig !== undefined
+          ? input.terms.documentConfig
+          : undefined;
+    const nextDocConfig: QuoteDocumentConfig | null =
+      incomingDocConfig === undefined
+        ? existingDocConfig
+        : incomingDocConfig === null
+          ? null
+          : {
+              ...(existingDocConfig ?? {}),
+              ...incomingDocConfig,
+              sellerOverrides:
+                incomingDocConfig.sellerOverrides !== undefined
+                  ? incomingDocConfig.sellerOverrides === null
+                    ? null
+                    : { ...(existingDocConfig?.sellerOverrides ?? {}), ...incomingDocConfig.sellerOverrides }
+                  : existingDocConfig?.sellerOverrides,
+              hiddenSections:
+                incomingDocConfig.hiddenSections !== undefined
+                  ? { ...(existingDocConfig?.hiddenSections ?? {}), ...incomingDocConfig.hiddenSections }
+                  : existingDocConfig?.hiddenSections,
+              customFields:
+                incomingDocConfig.customFields !== undefined
+                  ? incomingDocConfig.customFields
+                  : existingDocConfig?.customFields,
+              taxOverride:
+                incomingDocConfig.taxOverride !== undefined
+                  ? incomingDocConfig.taxOverride
+                  : existingDocConfig?.taxOverride,
+            };
+
+    const effectiveTaxSettings =
+      nextDocConfig?.taxOverride?.enabled === true &&
+      typeof nextDocConfig.taxOverride.ratePct === 'number'
+        ? {
+            ...taxSettings,
+            configured: true,
+            defaultRate: String(nextDocConfig.taxOverride.ratePct),
+            taxLabel: nextDocConfig.taxOverride.label?.trim() || taxSettings.taxLabel || 'GST',
+            taxInclusive: Boolean(nextDocConfig.taxOverride.inclusive),
+            taxMode: 'flat',
+          }
+        : nextDocConfig?.taxOverride?.enabled === false
+          ? {
+              ...taxSettings,
+              configured: false,
+              defaultRate: null,
+              taxLabel: 'Tax excluded',
+              taxInclusive: false,
+              taxMode: 'none',
+            }
+          : taxSettings;
 
     const evaluatedInitial = await this.evaluateLines(
       ws,
@@ -2039,17 +2259,29 @@ export class QuotationsService {
       nextBuyerScope,
       nextCurrency,
       mergedRawLines,
-      taxSettings,
+      effectiveTaxSettings,
       {
         logoAssetHash: effectiveLogoHash,
         freightCharge: nextFreight,
+        orderDiscount: nextOrderDiscount,
       },
     );
 
-    const nextTerms = {
+    const nextTermsBase = {
       ...(input.terms ? { ...existing.terms, ...input.terms } : existing.terms),
       ...(nextFreight ? { freightCharge: nextFreight } : {}),
-    };
+    } as Record<string, unknown>;
+    if (nextDocConfig) {
+      nextTermsBase.documentConfig = nextDocConfig;
+    } else {
+      delete nextTermsBase.documentConfig;
+    }
+    if (nextOrderDiscount && nextOrderDiscount.mode !== 'none') {
+      nextTermsBase.orderDiscount = nextOrderDiscount;
+    } else {
+      delete nextTermsBase.orderDiscount;
+    }
+    const nextTerms = nextTermsBase;
     const nextBuyerName = input.buyerName !== undefined ? input.buyerName : existing.buyerName;
     const nextBuyerDetails = input.buyerDetails
       ? { ...(existing.buyerDetails as Record<string, unknown>), ...input.buyerDetails }
@@ -2123,7 +2355,8 @@ export class QuotationsService {
           if (l.id) {
             await tx.execute(sql`
               UPDATE quote_review_lines
-              SET entity_id = ${l.entityId},
+              SET ordinal = ${l.ordinal},
+                  entity_id = ${l.entityId},
                   item_code = ${l.itemCode},
                   item_title = ${l.itemTitle},
                   item_kind = ${l.itemKind},
@@ -2343,13 +2576,38 @@ export class QuotationsService {
         excluded: l.excluded,
         excludedAcknowledged: input.acknowledgeUnresolvedExclusions ? true : l.excludedAcknowledged,
         overrideReason: l.overrideReason,
+        metadata: l.metadata,
       })),
-      taxSettings,
+      (() => {
+        const docCfg = (review.terms as { documentConfig?: QuoteDocumentConfig | null } | null)?.documentConfig ?? null;
+        if (docCfg?.taxOverride?.enabled === true && typeof docCfg.taxOverride.ratePct === 'number') {
+          return {
+            ...taxSettings,
+            configured: true,
+            defaultRate: String(docCfg.taxOverride.ratePct),
+            taxLabel: docCfg.taxOverride.label?.trim() || taxSettings.taxLabel || 'GST',
+            taxInclusive: Boolean(docCfg.taxOverride.inclusive),
+            taxMode: 'flat',
+          };
+        }
+        if (docCfg?.taxOverride?.enabled === false) {
+          return {
+            ...taxSettings,
+            configured: false,
+            defaultRate: null,
+            taxLabel: 'Tax excluded',
+            taxInclusive: false,
+            taxMode: 'none',
+          };
+        }
+        return taxSettings;
+      })(),
       {
         templateId: review.templateId,
         templateVersion: review.templateVersion,
         logoAssetHash,
         freightCharge: (review.terms as { freightCharge?: FreightChargeInput } | null)?.freightCharge ?? null,
+        orderDiscount: (review.terms as { orderDiscount?: OrderDiscountInput } | null)?.orderDiscount ?? null,
       },
     );
 
@@ -2467,6 +2725,8 @@ export class QuotationsService {
         itemTitle: l.itemTitle,
         itemKind: l.itemKind,
         requirementText: l.requirementText,
+        description:
+          typeof l.metadataJson?.manualDescription === 'string' ? l.metadataJson.manualDescription : null,
         quotedQuantity: l.quotedQuantity,
         unit: l.unit,
         billingBasis: l.billingBasis,
@@ -2591,11 +2851,37 @@ export class QuotationsService {
       }
       throw apiError(HttpStatus.NOT_FOUND, 'quote_review_not_found', 'Quote review not found.');
     }
-    const liveTaxSettings = await this.pricing.getTaxSettings(ws);
-    const liveLogoRes = !reviewForCheck.sellerLogoSkipped
-      ? await this.brandAssets.resolveSellerLogo(ws, reviewForCheck.sellerLogoAssetId)
-      : { status: 'absent' as const };
+    const [liveTaxSettings, liveLogoRes] = await Promise.all([
+      this.pricing.getTaxSettings(ws),
+      !reviewForCheck.sellerLogoSkipped
+        ? this.brandAssets.resolveSellerLogo(ws, reviewForCheck.sellerLogoAssetId)
+        : Promise.resolve({ status: 'absent' as const }),
+    ]);
     const liveLogoAssetHash = liveLogoRes.status === 'present' ? liveLogoRes.metadata.sha256 : null;
+    const effectiveLiveTaxSettings = (() => {
+      const docCfg = (reviewForCheck.terms as { documentConfig?: QuoteDocumentConfig | null } | null)?.documentConfig ?? null;
+      if (docCfg?.taxOverride?.enabled === true && typeof docCfg.taxOverride.ratePct === 'number') {
+        return {
+          ...liveTaxSettings,
+          configured: true,
+          defaultRate: String(docCfg.taxOverride.ratePct),
+          taxLabel: docCfg.taxOverride.label?.trim() || liveTaxSettings.taxLabel || 'GST',
+          taxInclusive: Boolean(docCfg.taxOverride.inclusive),
+          taxMode: 'flat',
+        };
+      }
+      if (docCfg?.taxOverride?.enabled === false) {
+        return {
+          ...liveTaxSettings,
+          configured: false,
+          defaultRate: null,
+          taxLabel: 'Tax excluded',
+          taxInclusive: false,
+          taxMode: 'none',
+        };
+      }
+      return liveTaxSettings;
+    })();
     const liveEval = await this.evaluateLines(
       ws,
       reviewForCheck.effectiveAudience,
@@ -2621,13 +2907,15 @@ export class QuotationsService {
         excluded: l.excluded,
         excludedAcknowledged: true,
         overrideReason: l.overrideReason,
+        metadata: l.metadata,
       })),
-      liveTaxSettings,
+      effectiveLiveTaxSettings,
       {
         templateId: reviewForCheck.templateId,
         templateVersion: reviewForCheck.templateVersion,
         logoAssetHash: liveLogoAssetHash,
         freightCharge: (reviewForCheck.terms as { freightCharge?: FreightChargeInput } | null)?.freightCharge ?? null,
+        orderDiscount: (reviewForCheck.terms as { orderDiscount?: OrderDiscountInput } | null)?.orderDiscount ?? null,
       },
     );
 
@@ -4019,11 +4307,12 @@ export class QuotationsService {
       const discountPct = String(l.discountPct ?? '0');
       const calc = computeCanonicalLineAmounts({ unitPrice, quotedQuantity, discountPct });
       return {
-        ordinal: typeof l.ordinal === 'number' ? l.ordinal : idx + 1,
+        ordinal: idx + 1,
         itemCode: typeof l.itemCode === 'string' ? l.itemCode : null,
         itemTitle: typeof l.itemTitle === 'string' ? l.itemTitle : String(l.requirementText ?? 'Item'),
         itemKind: typeof l.itemKind === 'string' ? l.itemKind : 'product_variant',
         requirementText: String(l.requirementText ?? ''),
+        description: typeof l.description === 'string' ? l.description : null,
         requestedQuantity: quotedQuantity,
         quotedQuantity,
         unit: typeof l.unit === 'string' ? l.unit : null,
@@ -4105,6 +4394,8 @@ export class QuotationsService {
           name: buyerDetails.signatoryName?.trim() || null,
           title: buyerDetails.signatoryTitle?.trim() || null,
         },
+        documentConfig:
+          ((snap.terms as { documentConfig?: QuoteDocumentConfig | null } | null)?.documentConfig ?? null),
       };
   }
 
@@ -4461,18 +4752,20 @@ export class QuotationsService {
 
     const includedLines = review.lines
       .filter((l) => !l.excluded)
-      .map((l) => {
+      .map((l, idx) => {
         const calc = computeCanonicalLineAmounts({
           unitPrice: l.unitPrice,
           quotedQuantity: l.quotedQuantity,
           discountPct: l.discountPct,
         });
+        const lMeta = (l.metadata ?? {}) as Record<string, unknown>;
         return {
-          ordinal: l.ordinal,
+          ordinal: idx + 1,
           itemCode: l.itemCode,
           itemTitle: l.itemTitle || l.requirementText,
           itemKind: l.itemKind,
           requirementText: l.requirementText,
+          description: typeof lMeta.manualDescription === 'string' ? lMeta.manualDescription : null,
           requestedQuantity: l.requestedQuantity,
           quotedQuantity: l.quotedQuantity,
           unit: l.unit,
@@ -4491,13 +4784,15 @@ export class QuotationsService {
       });
 
     const previewTerms = (review.terms as QuoteDocument['terms']) ?? {};
+    const previewDocConfig =
+      ((review.terms as { documentConfig?: QuoteDocumentConfig | null } | null)?.documentConfig ?? null);
     const previewValidUntil =
       previewTerms.validityDays && Number.isFinite(previewTerms.validityDays)
         ? new Date(new Date(review.updatedAt).getTime() + previewTerms.validityDays * 86_400_000).toISOString()
         : null;
 
     const doc: QuoteDocument = {
-      draftCode: 'PREVIEW-UNISSUED',
+      draftCode: 'DRAFT-PREVIEW',
       versionNumber: review.revision,
       isPreview: true,
       createdAt: review.updatedAt,
@@ -4523,16 +4818,22 @@ export class QuotationsService {
         country: buyerDetails.country ?? null,
         taxId: buyerDetails.taxId ?? null,
       },
+      shipTo:
+        buyerDetails.shipToName || buyerDetails.shipToAddress
+          ? {
+              legalName: buyerDetails.shipToName || review.buyerName || 'Ship-To',
+              address: buyerDetails.shipToAddress ?? null,
+            }
+          : null,
       includedLines,
-      excludedLines: review.lines
-        .filter((l) => l.excluded)
-        .map((l) => ({ ordinal: l.ordinal, requirementText: l.requirementText, reason: l.gapReason || 'Excluded' })),
+      excludedLines: [],
       totals: review.totals,
       terms: previewTerms,
       signatory: {
         name: buyerDetails.signatoryName?.trim() || null,
         title: buyerDetails.signatoryTitle?.trim() || null,
       },
+      documentConfig: previewDocConfig,
     };
 
     const { html } = renderQuoteDocumentHtml(doc);

@@ -349,7 +349,14 @@ export class KnowledgeIndexService {
         if (firstError) throw firstError;
         if (chunkIdsToMark.length === 0) break;
         if (Date.now() - leaseExtendedAt > LEASE_REFRESH_MS) {
-          await extendLease();
+          const leaseOk = await extendLease();
+          if (leaseOk === false) {
+            this.logger.warn(
+              { workspace: redact(ws), source: redact(sourceId), generation },
+              'Aborting index generation early because job lease was lost',
+            );
+            return { ...metrics, skipped: 'lease_lost' };
+          }
           leaseExtendedAt = Date.now();
         }
       }
@@ -520,6 +527,74 @@ export class KnowledgeIndexService {
       },
       { userId },
     );
+  }
+
+  /**
+   * Immediately embeds and activates the pending index generation for a single
+   * small source (such as a conversationally added catalog product) so its
+   * pgvector embedding is searchable on the very next turn without waiting for
+   * the background poll interval. If embedding fails transiently, the queued
+   * job is released back to `queued` so the worker retries automatically.
+   */
+  async indexSourceNow(
+    workspaceId: string,
+    sourceId: string,
+  ): Promise<{ indexed: boolean; embedded: number; reused: number; activated: boolean }> {
+    const claimed = await this.database.withTenant(workspaceId, async (tx) => {
+      const job = await one<KnowledgeJob>(
+        tx,
+        sql`SELECT id, workspace_id, kind, ref_id, payload, attempt, max_attempts
+            FROM knowledge_jobs
+            WHERE workspace_id = ${workspaceId} AND ref_id = ${sourceId}
+              AND kind = 'index_generation' AND status = 'queued'
+            ORDER BY created_at DESC
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED`,
+      );
+      if (!job) return null;
+      await tx.execute(
+        sql`UPDATE knowledge_jobs
+            SET status = 'running', attempt = attempt + 1, locked_by = 'inline-chat-intake',
+                lease_expires_at = now() + interval '120 seconds', updated_at = now()
+            WHERE id = ${job.id}`,
+      );
+      return job;
+    });
+    if (!claimed) {
+      return { indexed: false, embedded: 0, reused: 0, activated: false };
+    }
+    try {
+      const metrics = await this.runIndexJob(claimed, async () => undefined);
+      await this.database.withTenant(workspaceId, (tx) =>
+        tx.execute(
+          sql`UPDATE knowledge_jobs SET status = 'succeeded', locked_by = NULL, lease_expires_at = NULL, updated_at = now()
+              WHERE id = ${claimed.id}`,
+        ),
+      );
+      return {
+        indexed: true,
+        embedded: Number(metrics.embedded ?? 0),
+        reused: Number(metrics.reused ?? 0),
+        activated: Boolean(metrics.activated),
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'inline_index_failed';
+      this.logger.warn(
+        { workspace: redact(workspaceId), sourceId: redact(sourceId), err: msg },
+        'Inline pgvector indexing failed; releasing job for background retry',
+      );
+      await this.database
+        .withTenant(workspaceId, (tx) =>
+          tx.execute(
+            sql`UPDATE knowledge_jobs
+                SET status = 'queued', locked_by = NULL, lease_expires_at = NULL,
+                    last_error = ${msg.slice(0, 500)}, run_after = now() + interval '5 seconds', updated_at = now()
+                WHERE id = ${claimed.id}`,
+          ),
+        )
+        .catch(() => undefined);
+      return { indexed: false, embedded: 0, reused: 0, activated: false };
+    }
   }
 
   /**

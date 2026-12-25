@@ -19,16 +19,7 @@ export function createWorkflowTestDouble(overrides?: Partial<WorkflowTestDoubleS
     revision: 1,
     state: 'needs_quantities',
     actionState: 'proposed',
-    nextAction: {
-      id: 'act-1',
-      kind: 'enter_quantities',
-      reason: 'quantity_missing',
-      lineIds: ['line-1'],
-      allowedChoices: ['submit_quantities'],
-      canSkip: false,
-      dependencyVersion: 'r1:qty',
-      payload: {},
-    },
+    nextAction: null,
   };
 
   const base: WorkflowTestDoubleSurface = {

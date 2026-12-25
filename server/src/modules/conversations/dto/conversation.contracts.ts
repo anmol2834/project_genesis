@@ -395,6 +395,8 @@ export interface WholeMessageCommercialFacts {
   buyerPhone?: string | null;
   buyerEmail?: string | null;
   buyerAddress?: string | null;
+  buyerShipToAddress?: string | null;
+  buyerShipToName?: string | null;
   buyerTaxId?: string | null;
   buyerTaxIdPlaceholder?: string | null;
   buyerAmbiguousNote?: string | null;
@@ -442,7 +444,9 @@ export interface QuoteEditCommandIntent {
     | 'remove_item'
     | 'update_payment_terms'
     | 'update_freight'
-    | 'update_buyer_details';
+    | 'update_buyer_details'
+    | 'finalize_active_quote'
+    | 'drop_unresolved_and_finalize';
   focusedLine?: boolean;
   allPendingQty?: boolean;
   /** Distinguishes "Set the rest to 10" (`missing_only`) vs "change every line to 10" (`all_included`). */
@@ -469,6 +473,8 @@ export interface QuoteEditCommandIntent {
   buyerPhone?: string | null;
   buyerEmail?: string | null;
   buyerAddress?: string | null;
+  buyerShipToAddress?: string | null;
+  buyerShipToName?: string | null;
   buyerTaxId?: string | null;
 }
 
@@ -491,6 +497,8 @@ export interface Requirement {
   dependencies: string[];
   categoryHint?: string | null;
   normalizedQuery?: string | null;
+  /** Optional workspace-grounded alternate search queries from the knowledge-aware planner. */
+  catalogSearchQueries?: string[];
   buyerScope?: string | null;
   quantity?: string | null;
   unit?: string | null;
@@ -500,6 +508,8 @@ export interface Requirement {
   buyerPhone?: string | null;
   buyerEmail?: string | null;
   buyerAddress?: string | null;
+  buyerShipToAddress?: string | null;
+  buyerShipToName?: string | null;
   buyerTaxId?: string | null;
   buyerTaxIdPlaceholder?: string | null;
   commercialFacts?: WholeMessageCommercialFacts | null;
@@ -574,6 +584,7 @@ export type GapKind =
   | 'missing_application_knowledge'
   | 'on_hand_stock_only'
   | 'ambiguous_reference'
+  | 'compatibility_unverified'
   | 'branch_error';
 
 export interface TurnGap {
@@ -697,7 +708,44 @@ export interface ActiveSelectionPointer {
   requestedUnit?: string | null;
 }
 
+export interface ThreadCasePointer {
+  caseId: string;
+  workflowId: string;
+  reviewId: string | null;
+  rfqJobId?: string | null;
+  draftCode?: string | null;
+  buyerName?: string | null;
+  buyerCity?: string | null;
+  billingAddress?: string | null;
+  deliveryAddress?: string | null;
+  label: string;
+  status: 'awaiting_input' | 'review_ready' | 'draft_created' | 'expired';
+  openedAt: string;
+  expiresAt: string;
+  lastEditedLineId?: string | null;
+  lastSummary?: string | null;
+}
+
+export interface ReviewUndoSnapshot {
+  capturedAt: string;
+  revision: number;
+  buyerName: string | null;
+  buyerDetails: Record<string, unknown> | null;
+  lines: Array<{
+    lineId: string;
+    quotedQuantity: string | null;
+    discountPct: number;
+    excluded: boolean;
+  }>;
+}
+
 export interface ThreadMemoryState {
+  /** Durable multi-case ledger for this thread — each case carries its own immutable 24h UTC window. */
+  cases?: ThreadCasePointer[];
+  /** Currently focused foreground case ID (separated from background RFQ completion & per-case lifecycle). */
+  focusedCaseId?: string | null;
+  /** Per-review undo stack (most recent edit snapshot at tail) for deterministic conversational undo. */
+  undoSnapshots?: Record<string, ReviewUndoSnapshot[]>;
   displayedLists?: Array<{
     turnId: string;
     label: string;
@@ -734,6 +782,14 @@ export interface ThreadMemoryState {
   activeFocusLineId?: string | null;
   pendingQuoteStart?: boolean;
   pendingQuoteStartSourceAt?: string | null;
+  pendingMissingCatalogItems?: Array<{
+    title: string;
+    quantity: string | null;
+    unit: string | null;
+    buyerName?: string | null;
+    discountPct?: number | null;
+    requestedAt: string;
+  }> | null;
   pendingQuoteContext?: {
     rawMessage: string;
     normalizedQuery: string;

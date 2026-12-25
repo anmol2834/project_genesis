@@ -3,7 +3,7 @@
 import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { motion } from "motion/react";
 import { AuthSplitShell } from "./AuthSplitShell";
 import {
@@ -20,12 +20,11 @@ import {
 import { LOGIN_SHOWCASE_MODES } from "./auth-data";
 import { LOGIN_ERROR_MESSAGES } from "./auth-messages";
 import {
-  fetchAuthConfig,
   passwordSignIn,
   requestPasswordReset,
   resetPassword,
 } from "@/lib/api/client";
-import { workspaceQueryKeys } from "@/lib/query/query-client";
+import { useAuthConfig } from "./useAuthConfig";
 import styles from "./AuthLayout.module.scss";
 
 /** Password reset: Cognito emails a code; the new password also ends every other session. */
@@ -43,14 +42,17 @@ export function ForgotPasswordClientView() {
     searchParams.get("required") ? { tone: "info", text: "Your password must be reset before you can sign in." } : null,
   );
 
-  const config = useQuery({
-    queryKey: workspaceQueryKeys.authConfig(),
-    queryFn: fetchAuthConfig,
-    staleTime: 5 * 60_000,
-  });
-  const minLength = config.data?.passwordMinLength ?? 8;
-  const unavailable = config.isError || (config.data && !config.data.passwordEnabled);
+  const config = useAuthConfig();
+  const minLength = config.passwordMinLength;
+  const unavailable = Boolean(config.data && !config.data.passwordEnabled);
   const trimmedEmail = email.trim().toLowerCase();
+  const effectiveNotice: Notice =
+    notice ??
+    (unavailable
+      ? { tone: "error", text: LOGIN_ERROR_MESSAGES.auth_unavailable }
+      : config.configUnreachable
+        ? { tone: "error", text: "Sign-in service is temporarily unreachable. Retrying…" }
+        : null);
 
   const sendCode = async (event?: React.FormEvent<HTMLFormElement>) => {
     event?.preventDefault();
@@ -170,8 +172,8 @@ export function ForgotPasswordClientView() {
               setNotice(null);
             }}
           />
-          <StatusNotice notice={notice} />
-          <button type="submit" className={styles.signInPrimaryBtn} disabled={busy || config.isPending} aria-busy={busy}>
+          <StatusNotice notice={effectiveNotice} />
+          <button type="submit" className={styles.signInPrimaryBtn} disabled={busy || unavailable} aria-busy={busy}>
             <span>{busy ? "Sending…" : "Send reset code"}</span>
           </button>
         </motion.form>

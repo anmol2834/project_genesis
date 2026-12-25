@@ -1,5 +1,6 @@
 import * as React from "react";
 import { redirect } from "next/navigation";
+import { connection } from "next/server";
 import { AuthStatusView } from "@/components/auth/AuthStatusView";
 import { WorkspaceAccessProvider } from "@/components/workspace/WorkspaceAccessContext";
 import { WorkspaceShellProvider } from "@/components/workspace/WorkspaceShellContext";
@@ -39,6 +40,7 @@ async function WorkspaceGate({
   params: Promise<{ slug: string }>;
   children: React.ReactNode;
 }) {
+  await connection();
   const { slug } = await params;
   const result = await serverApi<WorkspaceContext>(
     `/api/v1/workspaces/by-slug/${encodeURIComponent(slug)}`,

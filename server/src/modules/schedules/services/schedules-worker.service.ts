@@ -206,7 +206,7 @@ export class SchedulesWorkerService implements OnApplicationShutdown {
         // 1) Re-verify active workspace membership
         const member = await one<{ user_id: string }>(
           tx,
-          sql`SELECT user_id FROM workspace_memberships
+          sql`SELECT user_id FROM memberships
               WHERE workspace_id = ${job.workspace_id} AND user_id = ${job.recipient_user_id}`,
         );
         if (!member) {

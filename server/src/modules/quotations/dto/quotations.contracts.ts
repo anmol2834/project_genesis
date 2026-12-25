@@ -100,6 +100,8 @@ export const quoteReviewLineInputSchema = z.object({
   location: z.string().trim().max(120).default('default'),
   siteName: z.string().trim().max(200).nullable().optional(),
   discountPct: z.coerce.number().min(0).max(100).default(0),
+  unitPriceOverride: nonNegDecimal.nullable().optional(),
+  currencyOverride: z.string().trim().min(3).max(8).nullable().optional(),
   excluded: z.boolean().default(false),
   excludedAcknowledged: z.boolean().default(false),
   shortfallResolution: z.enum(['partial', 'alternative', 'other_location', 'lead_time', 'defer']).nullable().optional(),
@@ -109,6 +111,15 @@ export const quoteReviewLineInputSchema = z.object({
   requiredSpecs: z.array(requiredSpecConstraintSchema).max(10).optional(),
   acknowledgeSpecVariance: z.boolean().optional(),
 });
+
+export const orderDiscountSchema = z
+  .object({
+    mode: z.enum(['none', 'percent', 'fixed']),
+    value: z.union([z.coerce.number().min(0), z.string().trim()]),
+    label: z.string().trim().max(120).nullable().optional(),
+  })
+  .nullable()
+  .optional();
 
 export const createQuoteReviewSchema = z.object({
   threadId: uuid.nullable().optional(),
@@ -123,6 +134,7 @@ export const createQuoteReviewSchema = z.object({
   templateId: quoteTemplateIdSchema.optional(),
   locale: z.string().trim().max(20).optional(),
   freightCharge: freightChargeSchema,
+  orderDiscount: orderDiscountSchema,
   idempotencyKey: z.string().trim().min(4).max(128).optional(),
   terms: z
     .object({
@@ -135,6 +147,62 @@ export const createQuoteReviewSchema = z.object({
     .optional(),
   lines: z.array(quoteReviewLineInputSchema).max(2000).optional(),
 });
+
+export const quoteDocumentConfigSchema = z
+  .object({
+    documentTitle: z.string().trim().max(180).nullable().optional(),
+    greetingText: z.string().trim().max(1500).nullable().optional(),
+    quoteDate: z.string().trim().max(40).nullable().optional(),
+    referenceCode: z.string().trim().max(120).nullable().optional(),
+    sellerOverrides: z
+      .object({
+        legalName: z.string().trim().max(240).nullable().optional(),
+        address: z.string().trim().max(600).nullable().optional(),
+        email: z.string().trim().max(200).nullable().optional(),
+        phone: z.string().trim().max(80).nullable().optional(),
+        website: z.string().trim().max(240).nullable().optional(),
+        taxId: z.string().trim().max(80).nullable().optional(),
+      })
+      .nullable()
+      .optional(),
+    taxOverride: z
+      .object({
+        enabled: z.boolean().optional(),
+        label: z.string().trim().max(80).nullable().optional(),
+        ratePct: z.coerce.number().min(0).max(100).nullable().optional(),
+        inclusive: z.boolean().optional(),
+      })
+      .nullable()
+      .optional(),
+    customFields: z
+      .array(
+        z.object({
+          id: z.string().trim().min(1).max(64),
+          label: z.string().trim().min(1).max(120),
+          value: z.string().trim().max(600),
+          placement: z.enum(['header', 'buyer', 'summary', 'footer']),
+        }),
+      )
+      .max(40)
+      .optional(),
+    hiddenSections: z
+      .object({
+        sellerHeader: z.boolean().optional(),
+        greeting: z.boolean().optional(),
+        buyerBlock: z.boolean().optional(),
+        skuCodes: z.boolean().optional(),
+        stockColumn: z.boolean().optional(),
+        discountColumn: z.boolean().optional(),
+        shipTo: z.boolean().optional(),
+        terms: z.boolean().optional(),
+        notes: z.boolean().optional(),
+        signatory: z.boolean().optional(),
+        footer: z.boolean().optional(),
+      })
+      .optional(),
+  })
+  .nullable()
+  .optional();
 
 export const patchQuoteReviewSchema = z.object({
   expectedRevision: z.number().int().min(1),
@@ -150,6 +218,8 @@ export const patchQuoteReviewSchema = z.object({
   sellerLogoAssetId: uuid.nullable().optional(),
   locale: z.string().trim().max(20).optional(),
   freightCharge: freightChargeSchema,
+  orderDiscount: orderDiscountSchema,
+  documentConfig: quoteDocumentConfigSchema,
   cancel: z.boolean().optional(),
   terms: z
     .object({
@@ -158,6 +228,7 @@ export const patchQuoteReviewSchema = z.object({
       deliveryTerms: z.string().trim().max(400).optional(),
       warrantyTerms: z.string().trim().max(400).optional(),
       notes: z.string().trim().max(2000).optional(),
+      documentConfig: quoteDocumentConfigSchema,
     })
     .optional(),
   lineUpdates: z
@@ -165,8 +236,15 @@ export const patchQuoteReviewSchema = z.object({
       z.object({
         lineId: uuid,
         entityId: uuid.nullable().optional(),
+        ordinal: z.number().int().min(1).max(10000).optional(),
+        itemTitle: z.string().trim().min(1).max(300).optional(),
+        itemCode: z.string().trim().max(80).nullable().optional(),
+        description: z.string().trim().max(600).nullable().optional(),
         quotedQuantity: nonNegDecimal.nullable().optional(),
         unit: z.string().trim().max(40).nullable().optional(),
+        unitPriceOverride: nonNegDecimal.nullable().optional(),
+        currencyOverride: z.string().trim().min(3).max(8).nullable().optional(),
+        stockStatus: z.string().trim().max(40).optional(),
         location: z.string().trim().max(120).optional(),
         siteName: z.string().trim().max(200).nullable().optional(),
         discountPct: z.coerce.number().min(0).max(100).optional(),

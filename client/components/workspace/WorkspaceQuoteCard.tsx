@@ -8,7 +8,6 @@ import {
   ChevronDown,
   ChevronUp,
   Download,
-  Edit3,
   Eye,
   FileCheck2,
   ImagePlus,
@@ -80,7 +79,7 @@ export function WorkspaceQuoteCard({
   const reviewQuery = useQuoteReview(userId, workspaceId, reviewId, audience);
   const review = reviewQuery.data;
 
-  const [editing, setEditing] = React.useState(false);
+  const [editing] = React.useState(false);
   const [buyerNameDraft, setBuyerNameDraft] = React.useState("");
   const [buyerContactDraft, setBuyerContactDraft] = React.useState("");
   const [buyerEmailDraft, setBuyerEmailDraft] = React.useState("");
@@ -414,40 +413,6 @@ export function WorkspaceQuoteCard({
     void queryClient.invalidateQueries({ queryKey: keys.approvals() });
   }, [audience, queryClient, reviewId, userId, workspaceId]);
 
-  const handleSaveEdits = async () => {
-    if (!review) return;
-    setSaving(true);
-    setSavingAction("line_edits");
-    try {
-      const updates = review.lines.map((l) => {
-        const ed = lineEdits[l.id];
-        return {
-          lineId: l.id,
-          quotedQuantity: ed?.quotedQuantity?.trim() ? ed.quotedQuantity.trim() : null,
-          discountPct: ed?.discountPct ?? Number(l.discountPct),
-          excluded: ed?.excluded ?? l.excluded,
-          excludedAcknowledged: Boolean(ed?.excluded),
-        };
-      });
-      await patchQuoteReview(workspaceId, review.id, {
-        expectedRevision: review.revision,
-        audience,
-        buyerName: buyerNameDraft.trim() || null,
-        lineUpdates: updates,
-      });
-      setEditing(false);
-      invalidateCommercial();
-      await reviewQuery.refetch();
-      onToast("Saved quote review edits. Recomputed totals from authoritative prices.");
-    } catch (err) {
-      onToast(describeApiError(err, "Could not save quote review changes."));
-      void reviewQuery.refetch();
-    } finally {
-      setSaving(false);
-      setSavingAction(null);
-    }
-  };
-
   const handleCancelReview = async () => {
     if (!review) return;
     setSaving(true);
@@ -676,81 +641,9 @@ export function WorkspaceQuoteCard({
                 </div>
 
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: "8px", flexWrap: "wrap", flexShrink: 0, maxWidth: "100%" }}>
-                  {editing ? (
-                    <>
-                      <input
-                        type="text"
-                        inputMode="decimal"
-                        aria-label={`Quantity for line ${line.ordinal}`}
-                        value={ed.quotedQuantity}
-                        onChange={(e) =>
-                          setLineEdits((prev) => ({
-                            ...prev,
-                            [line.id]: { ...ed, quotedQuantity: e.target.value },
-                          }))
-                        }
-                        style={{
-                          width: "66px",
-                          padding: "3px 6px",
-                          borderRadius: "6px",
-                          border: "1px solid var(--border-default)",
-                          background: "var(--surface-input)",
-                          color: "var(--text-primary)",
-                          fontFamily: "var(--font-mono)",
-                          fontSize: "0.76rem",
-                        }}
-                      />
-                      <label style={{ display: "inline-flex", alignItems: "center", gap: "3px", fontSize: "0.72rem" }}>
-                        Disc%
-                        <input
-                          type="number"
-                          min={0}
-                          max={100}
-                          step={0.5}
-                          value={ed.discountPct}
-                          onChange={(e) =>
-                            setLineEdits((prev) => ({
-                              ...prev,
-                              [line.id]: { ...ed, discountPct: Number(e.target.value) || 0 },
-                            }))
-                          }
-                          style={{
-                            width: "52px",
-                            padding: "3px 5px",
-                            borderRadius: "6px",
-                            border: "1px solid var(--border-default)",
-                            background: "var(--surface-input)",
-                            color: "var(--text-primary)",
-                            fontSize: "0.74rem",
-                          }}
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setLineEdits((prev) => ({
-                            ...prev,
-                            [line.id]: { ...ed, excluded: !ed.excluded },
-                          }))
-                        }
-                        style={{
-                          padding: "3px 8px",
-                          borderRadius: "6px",
-                          border: "1px solid var(--border-default)",
-                          background: ed.excluded ? "var(--quote-conflict-bg)" : "transparent",
-                          color: ed.excluded ? "var(--quote-conflict-fg)" : "var(--text-primary)",
-                          fontSize: "0.71rem",
-                          cursor: "pointer",
-                        }}
-                      >
-                        {ed.excluded ? "Excluded" : "Exclude"}
-                      </button>
-                    </>
-                  ) : (
-                    <span className={styles.qtyValueMono}>
-                      {line.excluded ? "Excluded" : `×${line.quotedQuantity ?? "—"}`}
-                    </span>
-                  )}
+                  <span className={styles.qtyValueMono}>
+                    {line.excluded ? "Excluded" : `×${line.quotedQuantity ?? "—"}`}
+                  </span>
 
                   {line.entityId && !line.excluded && line.itemKind !== "service_offering" ? (
                     <button
@@ -1467,57 +1360,25 @@ export function WorkspaceQuoteCard({
               ) : (
               <>
               <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-                {editing ? (
-                  <>
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={() => void handleSaveEdits()}
-                      className={styles.sendActionBtn}
-                    >
-                      {savingAction === "line_edits" ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <Save size={13} aria-hidden="true" />}
-                      <span>{savingAction === "line_edits" ? "Saving…" : "Save Changes"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={() => setEditing(false)}
-                      className={styles.composerToolBtn}
-                    >
-                      <span>Discard</span>
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      disabled={loadingPreview}
-                      onClick={() => void handleOpenPreview()}
-                      data-testid="quote-template-preview-btn"
-                      className={styles.composerToolBtn}
-                    >
-                      {loadingPreview ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <Eye size={13} aria-hidden="true" />}
-                      <span>{loadingPreview ? "Loading Preview…" : "Preview PDF"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setEditing(true)}
-                      className={styles.composerToolBtn}
-                    >
-                      <Edit3 size={13} aria-hidden="true" />
-                      <span>Edit Review</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={() => void handleCancelReview()}
-                      className={styles.composerToolBtn}
-                    >
-                      {savingAction === "cancel" ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <X size={13} aria-hidden="true" />}
-                      <span>{savingAction === "cancel" ? "Cancelling…" : "Cancel Review"}</span>
-                    </button>
-                  </>
-                )}
+                <button
+                  type="button"
+                  disabled={loadingPreview}
+                  onClick={() => void handleOpenPreview()}
+                  data-testid="quote-template-preview-btn"
+                  className={styles.composerToolBtn}
+                >
+                  {loadingPreview ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <Eye size={13} aria-hidden="true" />}
+                  <span>{loadingPreview ? "Loading Preview…" : "Preview PDF"}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleCancelReview()}
+                  className={styles.composerToolBtn}
+                >
+                  {savingAction === "cancel" ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <X size={13} aria-hidden="true" />}
+                  <span>{savingAction === "cancel" ? "Cancelling…" : "Cancel Review"}</span>
+                </button>
               </div>
 
               {canGenerateDraft && !editing ? (

@@ -185,7 +185,7 @@ const JOB_TITLE_TOKEN_RE =
   /\b(?:asst\.?[\s-]?manager|assistant\s+manager|associate\s+manager|deputy\s+manager|general\s+manager|senior\s+manager|project\s+manager|procurement\s+manager|purchase\s+manager|operations\s+manager|sales\s+manager|account\s+manager|branch\s+manager|regional\s+manager|facility\s+manager|facilities\s+manager|manager|director|managing\s+director|vice\s+president|president|ceo|cfo|cto|coo|vp|avp|svp|gm|dgm|agm|md|head(?:\s+of\s+[a-z]+)?|team\s+lead|lead|executive|officer|coordinator|engineer|specialist|consultant|supervisor|proprietor|founder|co[\s-]?founder|partner|owner|admin(?:istrator)?|buyer|purchaser|procurement|representative|rep\.?)\b/gi;
 
 const CORP_SUFFIX_RE =
-  /\b(?:private\s+limited|pvt\.?\s*ltd\.?|limited|ltd\.?|llp|inc\.?|incorporation|incorporated|corporation|corp\.?|llc|plc|gmbh|co\.?|enterprises?|industries|solutions|technologies|systems|holdings|associates|traders|trading|exports|imports|contractors|engineering|infra(?:structure)?|services\s+(?:mumbai|delhi|chennai|bengaluru|bangalore|pune|hyderabad|india)?\s*(?:private\s+limited|pvt\.?\s*ltd\.?|limited|ltd\.?)?)\b/i;
+  /\b(?:private\s+limited|pvt\.?\s*ltd\.?|limited|ltd\.?|llp|inc\.?|incorporation|incorporated|corporation|corp\.?|llc|plc|gmbh|co\.?|enterprises?|industries|solutions|technologies|systems|holdings|associates|traders|trading|exports|imports|contractors|engineering|infra(?:structure)?|interiors?|hospitality|hotels?|resorts?|builders?|construction|developers?|logistics|healthcare|pharma(?:ceuticals)?|hospitals?|clinics?|ventures|capital|group|services\s+(?:mumbai|delhi|chennai|bengaluru|bangalore|pune|hyderabad|india)?\s*(?:private\s+limited|pvt\.?\s*ltd\.?|limited|ltd\.?)?)\b/i;
 
 const ADDRESS_START_RE =
   /\b(?:international\s+tech\s+park|tech\s+park|it\s+park|business\s+park|industrial\s+(?:area|estate|park)|no\.?\s*\d+[a-z]?(?=\s*[,/-])|plot\s*(?:no\.?)?\s*\d|survey\s*(?:no\.?)?\s*\d|door\s*(?:no\.?)?\s*\d|flat\s*(?:no\.?)?\s*\d|office\s*(?:no\.?)?\s*\d|shop\s*(?:no\.?)?\s*\d|suite\s*(?:no\.?)?\s*\d|unit\s*(?:no\.?)?\s*\d|sector\s*-?\s*\d|\d+(?:st|nd|rd|th)\s+floor|ground\s+floor|floor\s+\d|tower[\s-]*[a-z0-9]|block[\s-]*[a-z0-9]|wing[\s-]*[a-z0-9]|bldg\.?|building\b|complex\b|plaza\b|chambers\b|house\b\s*,|\d+\s+(?:feet|ft\.?)\s+(?:radial\s+)?road)\b/i;
@@ -393,14 +393,17 @@ export function parseRecipientBlock(rawBlock: string): ParsedRecipientFields {
     }
   }
 
-  // Final guard: clean punctuation & prevent pronouns/titles or pure SKU strings from becoming buyerName
+  // Final guard: clean punctuation while preserving corporate abbreviation periods (Pvt. Ltd., Ltd., Inc., Corp., Co.)
   if (buyerName) {
     buyerName = buyerName
       .replace(PRONOUN_RE, ' ')
       .replace(/\s+/g, ' ')
-      .replace(/^[,;:\s\-]+|[,;:\s.]+$/g, '')
+      .replace(/^[,;:\s\-]+|[,;:\s]+$/g, '')
       .replace(/\s+(?:and|with|for)$/i, '')
       .trim();
+    if (buyerName.endsWith('.') && !/\b(?:ltd|pvt|inc|corp|co|llp|llc|plc)\.$/i.test(buyerName)) {
+      buyerName = buyerName.replace(/\.+$/, '').trim();
+    }
     if (buyerName.length < 2 || /^\d+$/.test(buyerName)) buyerName = null;
   }
   if (buyerContactName) {
@@ -434,8 +437,20 @@ export function parseRecipientBlock(rawBlock: string): ParsedRecipientFields {
  * address tokens (`Tower-1`, `200 Feet`, `5th Floor`, `600117`, phone numbers)
  * NEVER enter item extraction, quantities, or catalog discovery queries.
  */
-function findRecipientSpans(norm: string): Array<{ start: number; end: number; content: string; isAddressOnly: boolean }> {
-  const results: Array<{ start: number; end: number; content: string; isAddressOnly: boolean }> = [];
+function findRecipientSpans(norm: string): Array<{
+  start: number;
+  end: number;
+  content: string;
+  isAddressOnly: boolean;
+  addressKind?: 'billing' | 'delivery';
+}> {
+  const results: Array<{
+    start: number;
+    end: number;
+    content: string;
+    isAddressOnly: boolean;
+    addressKind?: 'billing' | 'delivery';
+  }> = [];
 
   // 1) Quoted recipient block: on/in the name of "...", for "...", client: "...", bill to "..."
   const quotedRe =
@@ -446,17 +461,117 @@ function findRecipientSpans(norm: string): Array<{ start: number; end: number; c
     results.push({ start, end, content: m[1], isAddressOnly: false });
   }
 
-  // 2) Explicit delivery/shipping/billing address clause: "for delivery to Tower-1, 200 Feet Road", "deliver to ...", "address: ..."
+  // 2) Explicit billing AND delivery/shipping address clauses (captures BOTH independently in one message!):
+  //    e.g. "Billing address is 302, Business Square... Delivery address is Warehouse 7..."
+  //    e.g. "Their billing address is 24 MG Road, Bengaluru 560001 and delivery will be at Plot 18, Whitefield Main Road, Bengaluru 560066."
+  const billingAddrRe =
+    /\b(?:their\s+|our\s+|the\s+)?billing\s+address\s*(?:is\s+|[:=-]\s*|\s+)(?!\s*(?:is|same|unchanged)\b)([^\n]+?)(?=(?:\s*(?:[.;\n]|\b(?:and\s+)?(?:delivery|shipping|dispatch)\b|\b(?:they|we|he|she|also|please|give|apply|payment|discount|add|quote|create|need|note|items?|include)\b)|$))/gi;
+  for (const m of norm.matchAll(billingAddrRe)) {
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    if (results.some((r) => start < r.end && end > r.start)) continue;
+    const content = m[1].trim().replace(/[,;\s]+$/, '');
+    if (content.length >= 4) {
+      results.push({ start, end, content, isAddressOnly: true, addressKind: 'billing' });
+    }
+  }
+
   const deliveryAddrRe =
-    /\b(?:(?:for\s+)?(?:delivery|shipping|dispatch)\s+to|deliver\s+to|ship\s+to|(?:billing|shipping|delivery)\s+address\s*[:=-]?|address\s*[:=-])\s*([^\n]+?)(?=(?:\s*(?:\.\s+(?:They|We|He|She|Also|Please|Add|Quote|Create|Need|Note|Items?|Include|Delivery|Shipping|Freight|Give|Apply|Payment)\b|;\s*(?:add|quote|also)\b|\b(?:and\s+(?:add|include|apply|charge)\s+(?:₹|rs\.?|inr|usd|\$)?\s*\d[\d,]*(?:\.\d+)?\s*(?:shipping|freight|delivery)|(?:shipping|freight|delivery)\s+charges?\s*[:=]?\s*(?:₹|rs\.?|inr|usd|\$)?\s*\d)|$)))/gi;
+    /\b(?:(?:and\s+)?(?:for\s+)?(?:delivery|shipping|dispatch)\s+(?:to|address\s*(?:is\s+|[:=-]\s*)|will\s+be\s+(?:at|to)\s+)|deliver(?:y)?\s+(?:to|at)\s+|ship\s+to\s*[:=-]?\s*|address\s*[:=-]\s*)([^\n]+?)(?=(?:\s*(?:\.\s+(?:They|We|He|She|Also|Please|Add|Quote|Create|Need|Note|Items?|Include|Delivery|Shipping|Freight|Give|Apply|Payment)\b|;\s*(?:add|quote|also)\b|\b(?:and\s+(?:add|include|apply|charge)\s+(?:₹|rs\.?|inr|usd|\$)?\s*\d[\d,]*(?:\.\d+)?\s*(?:shipping|freight|delivery)|(?:shipping|freight|delivery)\s+charges?\s*[:=]?\s*(?:₹|rs\.?|inr|usd|\$)?\s*\d)|$)))/gi;
   for (const m of norm.matchAll(deliveryAddrRe)) {
     const start = m.index ?? 0;
     const end = start + m[0].length;
     if (results.some((r) => start < r.end && end > r.start)) continue;
-    const content = m[1].trim();
+    const content = m[1].trim().replace(/[,;\s]+$/, '');
     if (content.length >= 4) {
-      results.push({ start, end, content, isAddressOnly: true });
+      results.push({ start, end, content, isAddressOnly: true, addressKind: 'delivery' });
     }
+  }
+
+  // 2a) Double-preposition quotation recipient (case-insensitive buyer name!):
+  //     - "Make a quotation for sunrise Traders for 10 Rose Gold Infrared Sensor Faucets and 5 Stainless Steel Manual Soap Dispensers."
+  //     - "Prepare a quote for Acme Corp of 5 hand dryers"
+  //     - "Create quotation to Mehta Builders for 10 sensor taps"
+  //     - "Quotation for Sunrise Traders: 10 hand dryers and 5 soap dispensers"
+  //     Masks ONLY the recipient span ("for sunrise Traders") so the item list ("for 10 Rose Gold ...") remains intact!
+  const quoteDoublePrepBuyerRe =
+    /\b(?:quot(?:e|ation)|qout(?:e|ation)|quation|qutation|qutaion|estimate|proforma)\s+(?:for|to)\s+([A-Za-z][A-Za-z0-9&.'\- ]{1,80}?)(?=\s+(?:for|of)\s+(?:\d+(?:,\d+)*(?:\.\d+)?\s+[A-Za-z]|[A-Z]{2,8}\d{2,}|(?:a|an|the|some)?\s*[A-Za-z]{3,})|\s*[:—–-]\s*(?:\d+(?:,\d+)*(?:\.\d+)?\s+[A-Za-z]|[A-Z]{2,8}\d{2,}))/gi;
+  for (const m of norm.matchAll(quoteDoublePrepBuyerRe)) {
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    if (results.some((r) => start < r.end && end > r.start)) continue;
+    const candidateName = m[1].trim().replace(/[,;\s]+$/, '');
+    if (
+      !candidateName ||
+      candidateName.length < 2 ||
+      /^\d/.test(candidateName) ||
+      /^[A-Z]{2,8}\d{2,}/.test(candidateName) ||
+      /^(?:me|us|this|that|these|them|my|our|the|a|an|only|just|all|delivery|shipping|quote|quotation|products?|services?|items?)$/i.test(
+        candidateName,
+      ) ||
+      /\b(?:hand\s+dryers?|soap\s+dispensers?|faucets?|taps?|basins?|waste\s+bins?|dustbins?|air\s+curtains?|grab\s+bars?|paper\s+dispensers?|qty|quantity|pcs|pieces?|units?)\b/i.test(
+        candidateName,
+      )
+    ) {
+      continue;
+    }
+    const prepIdx = /\s+(?:for|to)\s+/i.exec(m[0])?.index ?? -1;
+    const spanStart = prepIdx >= 0 ? start + prepIdx + 1 : start;
+    results.push({ start: spanStart, end, content: candidateName, isAddressOnly: false });
+  }
+
+  // 2b) Natural quotation-opener buyer clause:
+  //     - "Please prepare a quotation for Royal Infrastructure & Interiors Pvt. Ltd. They are based in Pune."
+  //     - "Hi, I need a quotation for Sunrise Hospitality in Bengaluru. They need ..."
+  //     - "Make a quotation for sunrise Traders. They need 10 sensor taps."
+  const quoteOpenerBuyerRe =
+    /\b(?:quot(?:e|ation)|qout(?:e|ation)|quation|qutation|qutaion|estimate|proforma)\s+for\s+([A-Za-z][A-Za-z0-9&.'\- ]{1,110}?)(?:\s+(?:based\s+in|in|at|from)\s+[A-Za-z][A-Za-z\- ]{2,40})?(?=(?:\s*(?:\.\s*(?:They|We|He|She|It|Their|Our|Billing|Delivery|Shipping|Address|Please|Items?|Products?|Services?|Here|Below|$)|;\s*|\n|$)))/gi;
+  for (const m of norm.matchAll(quoteOpenerBuyerRe)) {
+    const start = m.index ?? 0;
+    let end = start + m[0].length;
+    if (norm[end] === '.') end += 1;
+    if (results.some((r) => start < r.end && end > r.start)) continue;
+    const candidateName = m[1].trim().replace(/[,;\s]+$/, '');
+    if (
+      !candidateName ||
+      candidateName.length < 3 ||
+      /^\d/.test(candidateName) ||
+      /^[A-Z]{2,8}\d{2,}/.test(candidateName) ||
+      /^(?:me|us|this|that|these|them|my|our|the|a|an|delivery|shipping|quote|quotation|products?|services?|items?)$/i.test(
+        candidateName,
+      ) ||
+      /\b(?:hand\s+dryers?|soap\s+dispensers?|faucets?|taps?|basins?|waste\s+bins?|dustbins?|air\s+curtains?|qty|quantity|pcs|pieces?|units?)\b/i.test(
+        candidateName,
+      )
+    ) {
+      continue;
+    }
+    const afterFull = norm.slice(end);
+    const hasNarrativeFollowup =
+      /^\s*(?:They|We|Their|Our|Billing|Delivery|Shipping)\b/i.test(afterFull) ||
+      /\s+(?:based\s+in|in|at|from)\s+[A-Za-z]/i.test(m[0]) ||
+      CORP_SUFFIX_RE.test(candidateName);
+    if (hasNarrativeFollowup) {
+      // Mask only from "for <Buyer>..." onward so the "quotation" keyword stays visible for intent detection
+      const forIdx = m[0].toLowerCase().indexOf('for ');
+      const spanStart = forIdx >= 0 ? start + forIdx : start;
+      const finalName =
+        norm[end - 1] === '.' && /\b(?:ltd|pvt|inc|corp|co|llp|llc|plc)$/i.test(candidateName)
+          ? `${candidateName}.`
+          : candidateName;
+      results.push({ start: spanStart, end, content: finalName, isAddressOnly: false });
+    }
+  }
+
+  // 2c) Standalone buyer-location prose sentence ("They are based in Pune." / "Located in Bengaluru.")
+  const locationBioRe =
+    /(?:^|[.\n;]\s*)(?:they\s+are\s+based\s+in|we\s+are\s+based\s+in|based\s+in|located\s+in)\s+[A-Z][A-Za-z0-9,\- ]{2,50}\.?/gi;
+  for (const m of norm.matchAll(locationBioRe)) {
+    const leadSep = /^[.\n;]\s*/.exec(m[0])?.[0].length ?? 0;
+    const start = (m.index ?? 0) + leadSep;
+    const end = (m.index ?? 0) + m[0].length;
+    if (results.some((r) => start < r.end && end > r.start)) continue;
+    results.push({ start, end, content: '', isAddressOnly: true, addressKind: 'billing' });
   }
 
   // 3) Unquoted "on/in the name of ...", labeled "Client: ... / Buyer: ...",
@@ -991,8 +1106,15 @@ export function parseCommercialMessage(rawText: string): ParsedCommercialMessage
   for (const blk of recipientBlocks) {
     spans.push({ start: blk.start, end: blk.end, role: blk.isAddressOnly ? 'address' : 'recipient_block' });
     if (blk.isAddressOnly) {
+      if (!blk.content.trim()) continue;
       const parsedAddr = parseRecipientBlock(`Address: ${blk.content}`);
-      if (parsedAddr.buyerAddress && !facts.buyerAddress) facts.buyerAddress = parsedAddr.buyerAddress;
+      if (blk.addressKind === 'delivery') {
+        if (parsedAddr.buyerAddress && !facts.buyerShipToAddress) {
+          facts.buyerShipToAddress = parsedAddr.buyerAddress;
+        }
+      } else if (parsedAddr.buyerAddress && !facts.buyerAddress) {
+        facts.buyerAddress = parsedAddr.buyerAddress;
+      }
       if (parsedAddr.buyerPhone && !facts.buyerPhone) facts.buyerPhone = parsedAddr.buyerPhone;
       if (parsedAddr.buyerEmail && !facts.buyerEmail) facts.buyerEmail = parsedAddr.buyerEmail;
     } else {
@@ -1012,23 +1134,13 @@ export function parseCommercialMessage(rawText: string): ParsedCommercialMessage
     }
   }
 
-  // 2) Compute eligible item spans (complement of recipient/address spans!)
-  const sortedRecip = [...spans].sort((a, b) => a.start - b.start);
-  const eligibleItemSpans: Array<{ start: number; end: number; text: string }> = [];
-  let pos = 0;
-  for (const rs of sortedRecip) {
-    if (rs.start > pos) {
-      const seg = norm.slice(pos, rs.start);
-      if (seg.trim()) eligibleItemSpans.push({ start: pos, end: rs.start, text: seg });
-    }
-    pos = Math.max(pos, rs.end);
-  }
-  if (pos < norm.length) {
-    const seg = norm.slice(pos);
-    if (seg.trim()) eligibleItemSpans.push({ start: pos, end: norm.length, text: seg });
+  // When only a delivery address was supplied without a separate billing address, mirror it onto buyerAddress
+  // for single-address compatibility while keeping billing & shipping strictly distinct whenever both exist.
+  if (!facts.buyerAddress && facts.buyerShipToAddress) {
+    facts.buyerAddress = facts.buyerShipToAddress;
   }
 
-  // 3) Extract whole-message tax ID, email, phone outside recipient blocks if not already found
+  // 2) Extract whole-message tax ID, email, phone outside recipient blocks if not already found
   const taxRe = /\b(?:gstin|gst\s*(?:no\.?|number|id)?|tax\s*id|vat(?:\s*(?:no\.?|number|id))?|tin)\s*[:=#-]?\s*([A-Za-z0-9\-]{4,24})\b/gi;
   for (const m of norm.matchAll(taxRe)) {
     const start = m.index ?? 0;
@@ -1086,24 +1198,26 @@ export function parseCommercialMessage(rawText: string): ParsedCommercialMessage
     }
   }
 
-  // 4) Extract freight / shipping charges (span-protected against phones & addresses)
+  // 3) Extract freight / shipping charges (span-protected against phones & addresses)
   const currency = detectCurrencyIn(norm) ?? 'INR';
-  if (
-    /\b(?:free\s+(?:delivery|shipping|freight)|(?:delivery|shipping|freight)\s+(?:charges?\s+)?(?:is\s+|are\s+)?(?:included|free|inclusive))\b/i.test(
+  const freeFreightM =
+    /\b(?:free\s+(?:delivery|shipping|freight)|(?:delivery|shipping|freight)\s+(?:charges?\s+)?(?:is\s+|are\s+)?(?:included|free|inclusive))\b/i.exec(
       norm,
-    )
-  ) {
+    );
+  const waivedFreightM =
+    /\b(?:waive(?:d)?\s+(?:delivery|shipping|freight)|remove\s+(?:delivery|shipping|freight)|no\s+(?:delivery|shipping|freight)\s+charges?|(?:delivery|shipping|freight)\s+(?:charges?\s+)?(?:is\s+|are\s+)?waived)\b/i.exec(
+      norm,
+    );
+  if (freeFreightM) {
     facts.freightMode = 'included';
     facts.freightAmount = '0';
     facts.freightCurrency = currency;
-  } else if (
-    /\b(?:waive(?:d)?\s+(?:delivery|shipping|freight)|remove\s+(?:delivery|shipping|freight)|no\s+(?:delivery|shipping|freight)\s+charges?|(?:delivery|shipping|freight)\s+(?:charges?\s+)?(?:is\s+|are\s+)?waived)\b/i.test(
-      norm,
-    )
-  ) {
+    spans.push({ start: freeFreightM.index, end: freeFreightM.index + freeFreightM[0].length, role: 'freight' });
+  } else if (waivedFreightM) {
     facts.freightMode = 'waived';
     facts.freightAmount = '0';
     facts.freightCurrency = currency;
+    spans.push({ start: waivedFreightM.index, end: waivedFreightM.index + waivedFreightM[0].length, role: 'freight' });
   } else {
     const freightHit = extractShippingSpan(norm, spans);
     if (freightHit) {
@@ -1114,9 +1228,10 @@ export function parseCommercialMessage(rawText: string): ParsedCommercialMessage
     }
   }
 
-  // 5) Discount percentage
+  // 4) Discount percentage (mask the entire standalone discount phrase/sentence including indirect objects
+  //    like "Please give them a 10% discount." so orphan stubs like "Please give them" NEVER leak into item clauses!)
   const discMatch =
-    /\b(?:give|apply|add|offer|with|allow)?\s*(\d+(?:\.\d+)?)\s*%\s*(?:off|discount)\b|\bdiscount\s*(?:of|:|=)?\s*(\d+(?:\.\d+)?)\s*%/i.exec(
+    /\b(?:(?:please|pls)\s+)?(?:(?:give|apply|add|offer|grant|provide|with|allow)\s+(?:(?:them|us|him|her|me|client|buyer|customer|the\s+(?:client|buyer|customer))\s+)?)?(?:a\s+|an\s+)?(\d+(?:\.\d+)?)\s*%\s*(?:off|discount)(?:\s+(?:for\s+(?:them|us|the\s+client)|on\s+(?:all\s+)?(?:products?|items?|lines?|everything|total|order)|overall))?[.!]?|\b(?:(?:please|pls)\s+)?(?:(?:give|apply|add|offer|grant|provide|allow)\s+(?:(?:them|us|him|her|me|client|buyer|customer|the\s+(?:client|buyer|customer))\s+)?)?(?:a\s+|an\s+)?discount\s*(?:of|:|=)?\s*(\d+(?:\.\d+)?)\s*%(?:\s+(?:for\s+(?:them|us|the\s+client)|on\s+(?:all\s+)?(?:products?|items?|lines?|everything|total|order)|overall))?[.!]?/i.exec(
       norm,
     );
   const rawDisc = discMatch?.[1] ?? discMatch?.[2];
@@ -1130,7 +1245,7 @@ export function parseCommercialMessage(rawText: string): ParsedCommercialMessage
     }
   }
 
-  // 6) Payment terms
+  // 5) Payment terms
   const explicitPay = /\bpayment\s+terms?\s*[:=-]\s*([^\n;.]+)/i.exec(norm);
   if (explicitPay?.[1]) {
     facts.paymentTerms = explicitPay[1].trim();
@@ -1149,7 +1264,24 @@ export function parseCommercialMessage(rawText: string): ParsedCommercialMessage
     }
   }
 
-  // 7) Extract scoped SKU lines ONLY from eligible item spans (excluding recipient, address, freight, phone, email, tax spans!)
+  // 6) Compute eligible item spans STRICTLY AFTER masking ALL non-item commercial spans
+  //    (recipient, billing/delivery addresses, tax, email, phone, freight, discount, payment terms)!
+  const sortedNonItem = [...spans].sort((a, b) => a.start - b.start);
+  const eligibleItemSpans: Array<{ start: number; end: number; text: string }> = [];
+  let pos = 0;
+  for (const rs of sortedNonItem) {
+    if (rs.start > pos) {
+      const seg = norm.slice(pos, rs.start);
+      if (seg.trim()) eligibleItemSpans.push({ start: pos, end: rs.start, text: seg });
+    }
+    pos = Math.max(pos, rs.end);
+  }
+  if (pos < norm.length) {
+    const seg = norm.slice(pos);
+    if (seg.trim()) eligibleItemSpans.push({ start: pos, end: norm.length, text: seg });
+  }
+
+  // 7) Extract scoped SKU lines ONLY from eligible item spans (excluding recipient, address, freight, discount, phone, email, tax spans!)
   const docRefs = extractCommercialDocRefs(norm);
   const { lines, combinedTotals } = extractScopedLinesFromEligibleSpans(norm, eligibleItemSpans, docRefs, spans);
 
@@ -1169,6 +1301,58 @@ export function parseCommercialMessage(rawText: string): ParsedCommercialMessage
     lines,
     combinedTotalAllocations: combinedTotals,
   };
+}
+
+/**
+ * Rejects pure conversational filler, polite/imperative fragments, address/logistics
+ * stubs, and quote-finalization instructions that carry NO actual product/service
+ * specification (e.g., "Please give them", "nothing is left", "just create the qutation now",
+ * "that's all", "go ahead", "their billing address is ...").
+ */
+export function isNonOfferingConversationalClause(text: string): boolean {
+  const s = normalizePreserveLines(text)
+    .replace(/^[,\s:;.\-!?]+|[,\s:;.\-!?]+$/g, '')
+    .trim();
+  if (!s || s.length < 2) return true;
+  if (/^\d+$/.test(s)) return true;
+  // Pure conversational/imperative/politeness/finalize phrases without any SKU or product noun
+  if (
+    /^(?:(?:please|pls|plz|kindly|just|now|ok|okay|yes|no|nope|nah|haan|ha|nahi|bas|sirf|only|already|done|fine|thanks?|thank\s+you|thx)\b[\s,]*)+$/i.test(
+      s,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /^(?:please\s+|pls\s+|kindly\s+)?(?:give|apply|add|offer|grant|provide|allow|send|share|make|create|prepare|generate|draft|build|finalize|complete|finish|proceed|go\s+ahead)(?:\s+(?:them|us|me|him|her|it|this|that|now|asap|immediately|fast|quickly))+(?:\s+(?:now|please|pls|asap))?$/i.test(
+      s,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /^(?:nothing(?:\s+else)?(?:\s+is)?\s+(?:left|remaining|pending|more|needed|required)|nothing\s+else|that'?s\s+(?:all|it)|all\s+done|no\s+(?:more|other)\s+(?:items?|products?|lines?|quantities?|details?)|bas\s+itna\s+hi|aur\s+kuch\s+nahi|kuch\s+baki\s+nahi|sab\s+ho\s+gaya)$/i.test(
+      s,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /^(?:please\s+|pls\s+|kindly\s+|just\s+|now\s+)*(?:create|make|prepare|generate|draft|finalize|finish|complete|issue|give|send|proceed(?:\s+with)?|go\s+ahead(?:\s+with)?)\s+(?:the\s+|my\s+|this\s+|a\s+|an\s+|final\s+|draft\s+)?(?:quot(?:e|ation|ations)|qout(?:e|ation|ations)|quat(?:e|ation|ations)|qut(?:e|ation|ations)|quation|qutation|qutaion|estimate|proforma|pdf|doc|document)(?:\s+(?:now|please|pls|asap|right\s+now|immediately|only))?$/i.test(
+      s,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /^(?:(?:their|our|his|her|the|client'?s?|buyer'?s?)\s+)?(?:billing|delivery|shipping|office|company|registered)\s+address\b/i.test(
+      s,
+    ) ||
+    /^(?:they|we|client|buyer|customer)\s+(?:are|is)\s+(?:based|located)\s+in\b/i.test(s)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export interface PlainOfferingRequirement {
@@ -1195,48 +1379,81 @@ export function splitPlainOfferingRequirements(rawDesc: string): PlainOfferingRe
     .trim();
   if (!cleaned) return [];
 
-  // Split into coordinated offering segments ONLY when boundaries separate distinct quantities/items
-  // (e.g. "20 units of liquid soap and 10 cleaning visits", "5 hand dryers, 3 soap dispensers", newline/semicolon lists)
+  // Split into sentence/line/semicolon blocks first (protecting decimals like 2.5 and abbreviations like Pvt. Ltd., No.176, Rs.)
   const rawSegments: string[] = [];
-  const lineOrSemi = cleaned
-    .split(/\s*(?:\n|;)\s*/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const sentenceBlocks = cleaned
+    .split(/(?:\s*(?:\n|;)\s*|(?<!\b(?:pvt|ltd|inc|corp|co|no|nos|rs|mr|mrs|ms|dr|st|rd|sq|ft|approx))\.\s+)/i)
+    .map((s) =>
+      s
+        .replace(/^(?:(?:hi|hello|hey|namaste)[,!\s]+)?/i, '')
+        .replace(
+          /^(?:please\s+|pls\s+)?(?:(?:they|we|he|she|i|client|buyer|customer)\s+(?:also\s+)?(?:need|needs|want|wants|require|requires|would\s+like|are\s+looking\s+for)\s+|(?:items?|products?|services?)\s*(?:needed|required|list)?\s*[:=-]\s*)/i,
+          '',
+        )
+        .replace(/^[,\s:;.\-]+|[?!.,;\s]+$/g, '')
+        .trim(),
+    )
+    .filter((s) => s.length >= 2);
 
-  const coordinatedQtySplitRe = new RegExp(
-    `\\s*(?:,|\\band\\b|\\baur\\b|&|\\+)\\s+(?=(?:qty|quantity)?\\s*\\d+(?:,\\d+)*(?:\\.\\d+)?\\s*(?:${UNIT_INLINE_SRC}|[A-Za-z]))`,
-    'i',
-  );
+  // Protect compound single-item phrases where "and" is part of the product name rather than a list delimiter
+  const COMPOUND_AND_PROTECT_RE =
+    /\b(?:supply\s+and\s+install(?:ation)?|install(?:ation)?\s+and\s+commission(?:ing)?|hot\s+and\s+cold|black\s+and\s+white|lock\s+and\s+key|plug\s+and\s+play|wash\s+and\s+dry|soap\s+and\s+sanitizer|paper\s+and\s+waste)\b/i;
 
-  for (const part of lineOrSemi) {
-    // Only split on "and / , + <number> <noun>" when the left side does NOT end with a bare unit-dimension prefix
-    // (avoid splitting "10 air curtains, 2 metre models"!)
-    const candidates = part.split(coordinatedQtySplitRe);
-    if (candidates.length > 1) {
-      const merged: string[] = [candidates[0]];
-      for (let i = 1; i < candidates.length; i += 1) {
-        const seg = candidates[i].trim();
-        // If the segment starts with a product dimension modifier ("2 metre models", "1.2 m wide", "1100 ml"), keep attached!
-        if (
-          /^\d+(?:\.\d+)?\s*(?:mm|cm|m|mtrs?|meters?|metres?|ft|feet|ml|l|ltrs?|liters?|litres?|w|kw|db|kg|g)\s*(?:models?|variants?|wide|width|high|height|capacity|version|size)?$/i.test(
-            seg,
-          ) ||
-          /^\d+(?:\.\d+)?\s*(?:mm|cm|m|mtrs?|meters?|metres?)\s+(?:models?|variants?|wide|width|opening|door)\b/i.test(seg)
-        ) {
-          merged[merged.length - 1] = `${merged[merged.length - 1]}, ${seg}`;
-        } else {
-          merged.push(seg);
-        }
-      }
-      rawSegments.push(...merged.map((s) => s.trim()).filter(Boolean));
-    } else {
-      rawSegments.push(part);
+  const isDimensionTail = (seg: string): boolean =>
+    /^\d+(?:\.\d+)?\s*(?:mm|cm|m|mtrs?|meters?|metres?|ft|feet|ml|l|ltrs?|liters?|litres?|w|kw|db|kg|g)\s*(?:models?|variants?|wide|width|high|height|capacity|version|size)?$/i.test(
+      seg,
+    ) ||
+    /^\d+(?:\.\d+)?\s*(?:mm|cm|m|mtrs?|meters?|metres?)\s+(?:models?|variants?|wide|width|opening|door)\b/i.test(seg);
+
+  const isCoordinatedListPart = (part: string): boolean => {
+    // Either has comma-separated clauses OR quantified/coordinated "and / aur" items
+    const commaCount = (part.match(/,/g) ?? []).length;
+    if (commaCount >= 1) return true;
+    if (
+      new RegExp(
+        `\\s+(?:and|aur|&|\\+)\\s+(?:qty|quantity)?\\s*\\d+(?:,\\d+)*(?:\\.\\d+)?\\s*(?:${UNIT_INLINE_SRC}|[A-Za-z])`,
+        'i',
+      ).test(part)
+    ) {
+      return true;
     }
+    return false;
+  };
+
+  for (const part of sentenceBlocks) {
+    if (!part) continue;
+    // Split coordinated lists across commas and final "and / aur" (supports BOTH quantified AND unquantified items,
+    // e.g. 5-of-10 missing quantities: "8 wall hung wash basins, basin faucets, paper towel dispensers and commercial hand dryers"!)
+    if (isCoordinatedListPart(part) && !COMPOUND_AND_PROTECT_RE.test(part)) {
+      const pieces = part
+        .split(/\s*(?:,\s*(?:and\s+|aur\s+)?|\s+\band\b\s+|\s+\baur\b\s+|\s+\+\s+)\s*/i)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (pieces.length > 1) {
+        const merged: string[] = [pieces[0]];
+        for (let i = 1; i < pieces.length; i += 1) {
+          const seg = pieces[i];
+          if (isDimensionTail(seg)) {
+            merged[merged.length - 1] = `${merged[merged.length - 1]}, ${seg}`;
+          } else {
+            merged.push(seg);
+          }
+        }
+        rawSegments.push(...merged.map((s) => s.trim()).filter(Boolean));
+        continue;
+      }
+    }
+    rawSegments.push(part);
   }
 
   const out: PlainOfferingRequirement[] = [];
   for (const seg of rawSegments) {
-    let work = seg.trim();
+    let work = seg
+      .replace(
+        /^(?:(?:they|we|he|she|i|client|buyer|customer)\s+(?:also\s+)?(?:need|needs|want|wants|require|requires|would\s+like)\s+)/i,
+        '',
+      )
+      .trim();
     let qty: string | null = null;
     let unit: string | null = null;
 
@@ -1273,8 +1490,10 @@ export function splitPlainOfferingRequirements(rawDesc: string): PlainOfferingRe
     }
 
     // 3) Leading "<qty> <offering>" where offering might end with a service unit like "10 cleaning visits" or "10 air curtains"
+    //    Protect single-letter units (m, l, w) ONLY when not part of a hyphenated shape/style descriptor (e.g. "12 L-Shaped", "20 M-Fold").
     if (qty === null) {
-      const leadCountRe = /^(\d+(?:,\d+)*(?:\.\d+)?)\s+(?!(?:mm|cm|m|mtrs?|meters?|metres?|ft|feet|ml|l|ltrs?|liters?|litres?|inch|inches|w|kw|db)\b)(.+)$/i;
+      const leadCountRe =
+        /^(\d+(?:,\d+)*(?:\.\d+)?)\s+(?!(?:mm|cm|mtrs?|meters?|metres?|ft|feet|ml|ltrs?|liters?|litres?|inch|inches|kw|db)\b|(?:m|l|w)\b(?!-[A-Za-z]))(.+)$/i;
       const lcm = leadCountRe.exec(work);
       if (lcm?.[1] && lcm[2]) {
         const parsed = parseNumToken(lcm[1]);
@@ -1307,7 +1526,7 @@ export function splitPlainOfferingRequirements(rawDesc: string): PlainOfferingRe
     }
 
     const cleanQuery = work.replace(/^[,\s:;.\-]+|[?!.,;\s]+$/g, '').trim();
-    if (cleanQuery.length >= 2) {
+    if (cleanQuery.length >= 2 && !isNonOfferingConversationalClause(cleanQuery)) {
       out.push({
         query: cleanQuery,
         quantity: qty,

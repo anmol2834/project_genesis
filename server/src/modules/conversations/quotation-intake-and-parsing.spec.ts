@@ -1113,30 +1113,14 @@ describe('Quotation Intake, Span Parsing, Quantity Binding & Workflow Regression
     });
 
     expect(h.fakeRetrieval.discover).toHaveBeenCalledTimes(1);
-    expect(t.result?.workflow?.state).toBe('needs_selection');
-    expect(t.result?.workflow?.nextAction?.kind).toBe('select_items');
-    const selectAction = t.result!.workflow!.nextAction!;
-    const selectItems = selectAction.payload.items as Array<{ entityId: string; defaultQuantity: string | null }>;
-    expect(selectItems.length).toBeGreaterThanOrEqual(1);
-    expect(selectItems[0].defaultQuantity).toBe('10');
-
-    // Start quote from that server-owned selection action -> recovers buyer details & quantity 10!
-    const started = await h.workflows.startQuoteFromSelection(
-      h.scope.workspaceId,
-      { userId: h.scope.actorId!, capabilities: h.scope.capabilities },
-      t.threadId,
-      {
-        idempotencyKey: 'sel-air-curtain-1',
-        audience: 'buyer',
-        actionId: selectAction.id,
-        items: [{ entityId: selectItems[0].entityId, quantity: '10' }],
-      },
-    );
-    expect(started.review.buyerName).toBe('Acme Corp');
-    expect(started.review.buyerDetails?.phone).toBe('+91 9876543210');
-    expect(started.review.buyerDetails?.email).toBe('buyer@acme.example');
-    expect(started.review.lines[0].quotedQuantity).toBe('10');
-    expect(started.workflow.state).toBe('review_ready');
+    // Conversational-only zero-picker contract: resolves directly into a ready review without select_items!
+    expect(t.result?.workflow?.state).toBe('review_ready');
+    expect(t.result?.workflow?.nextAction?.kind).toBe('review_quote');
+    const rev = h.reviewsById.get(t.result!.workflow!.reviewId!)!;
+    expect(rev.buyerName).toBe('Acme Corp');
+    expect(rev.buyerDetails?.phone).toBe('+91 9876543210');
+    expect(rev.buyerDetails?.email).toBe('buyer@acme.example');
+    expect(rev.lines[0].quotedQuantity).toBe('10');
   });
 
   it('Blocking safety: updating client details while an offering remains unmatched keeps generation disabled and reports real blocker', async () => {
@@ -1203,14 +1187,13 @@ describe('Quotation Intake, Span Parsing, Quantity Binding & Workflow Regression
       attachmentIds: [],
       requestedAudience: 'buyer',
     });
-    const rev = h.reviewsById.get(t.result!.workflow!.reviewId!)!;
+    const rev = [...h.reviewsById.values()][0]!;
     expect(rev.lines.map((l) => l.quotedQuantity)).toEqual(['5', null]);
     expect(rev.buyerDetails.phone).toBe('+91 9876500123');
+    // Zero manual quantity form emitted: prompts in chat for only the missing line
+    expect(t.result?.workflow?.nextAction).toBeNull();
     expect(t.result?.workflow?.state).toBe('needs_quantities');
-    expect(t.result?.workflow?.nextAction?.kind).toBe('enter_quantities');
-    expect((t.result?.workflow?.nextAction?.payload?.lines as Array<{ itemCode: string }>).map((l) => l.itemCode)).toEqual([
-      'DAST0015-B',
-    ]);
+    expect(t.answerText).toContain('DAST0015-B');
   });
 
   it('Greeting, email request, and negation during an open review do NOT mutate the open quote review', async () => {
@@ -1256,10 +1239,9 @@ describe('Quotation Intake, Span Parsing, Quantity Binding & Workflow Regression
       attachmentIds: [],
       requestedAudience: 'buyer',
     });
-    const selectAction = t.result!.workflow!.nextAction!;
-    const selectItems = selectAction.payload.items as Array<{ entityId: string }>;
+    expect(t.result?.workflow?.state).toBe('review_ready');
 
-    // Stale expectedRevision rejected cleanly
+    // Retired startQuoteFromSelection always rejects with HTTP 410 workflow_retired for any caller
     await expect(
       h.workflows.startQuoteFromSelection(
         h.scope.workspaceId,
@@ -1268,14 +1250,13 @@ describe('Quotation Intake, Span Parsing, Quantity Binding & Workflow Regression
         {
           idempotencyKey: 'sel-stale-rev',
           audience: 'buyer',
-          actionId: selectAction.id,
+          actionId: '00000000-0000-4000-8000-000000000099',
           expectedRevision: 99,
-          items: [{ entityId: selectItems[0].entityId, quantity: '10' }],
+          items: [{ entityId: '00000000-0000-4000-8000-000000000001', quantity: '10' }],
         },
       ),
-    ).rejects.toThrow(/revision changed/i);
+    ).rejects.toMatchObject({ status: 410 });
 
-    // Unauthorized teammate (different userId without conversations.view_all) cannot mutate thread
     await expect(
       h.workflows.startQuoteFromSelection(
         h.scope.workspaceId,
@@ -1284,11 +1265,11 @@ describe('Quotation Intake, Span Parsing, Quantity Binding & Workflow Regression
         {
           idempotencyKey: 'sel-unauth-1',
           audience: 'buyer',
-          actionId: selectAction.id,
-          items: [{ entityId: selectItems[0].entityId, quantity: '10' }],
+          actionId: '00000000-0000-4000-8000-000000000099',
+          items: [{ entityId: '00000000-0000-4000-8000-000000000001', quantity: '10' }],
         },
       ),
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({ status: 410 });
   });
 
   it('Buyer replacement clears stale phone/contact/email while minor spelling fix preserves them', async () => {

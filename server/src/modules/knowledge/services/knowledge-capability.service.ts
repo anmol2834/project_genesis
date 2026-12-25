@@ -86,9 +86,9 @@ const EXCLUSION_CUE = /\b(not\s+(?:suitable|recommended|meant|for)|cannot\s+be\s
 export type InferredOfferingRole = CapabilityRole | 'unknown';
 
 const ROLE_PATTERNS: Array<[RegExp, CapabilityRole]> = [
-  [/\b(spare\s*part|replacement\s*part|seal\s*kit|o-?ring|gasket|cartridge|impeller|blade|filter\s*element|consumable|refill|hepa\s*filter|carbon\s*filter|nozzle\s*spare)\b/i, 'spare_part'],
-  [/\b(component|sub-?assembly|module\s+only|motor\s+only|pcb\b|sensor\s+board|heating\s+element|housing\s+only|internal\s+part)\b/i, 'component'],
-  [/\b(accessory|accessories|bracket|mount(?:ing)?\s*kit|adapter|remote\s*control|extension\s*cable|stand|cover|drip\s*tray)\b/i, 'accessory'],
+  [/\b(spare\s*parts?|replacement\s*parts?|seal\s*kits?|o-?rings?|gaskets?|cartridges?|impellers?|blades?|filter\s*elements?|consumables?|refills?|hepa\s*filters?|carbon\s*filters?|nozzle\s*spares?)\b/i, 'spare_part'],
+  [/\b(raw\s*materials?|binding\s*wire|components?|sub-?assembl(?:y|ies)|module\s+only|motor\s+only|pcbs?\b|sensor\s+boards?|heating\s+elements?|housing\s+only|internal\s+parts?)\b/i, 'component'],
+  [/\b(accessor(?:y|ies)|brackets?|mount(?:ing)?\s*kits?|adapters?|remote\s*controls?|extension\s*cables?|stands?|covers?|drip\s*trays?)\b/i, 'accessory'],
   [/\b(installation|commissioning|site\s*setup|fitting\s*service|amc|preventive\s*maintenance|on-?site\s*visit)\b/i, 'installation_service'],
   [/\b(subscription|annual\s*plan|monthly\s*retainer|saas|license\s*seat|renewal)\b/i, 'subscription'],
   [/\b(troubleshooting|support\s*process|escalation|warranty\s*claim|return\s*policy|sop)\b/i, 'support_process'],
@@ -128,15 +128,21 @@ function slugifyConcept(text: string): string {
  *  - Contradictory cues (e.g. both spare/component and complete unit cues)
  *    return `'unknown'` rather than guessing.
  */
+const DISCLAIMER_EXCLUSION_RE =
+  /\([^)]*\b(?:not\s+included|excluded|without|optional|sold\s+separately)\b[^)]*\)|\b(?:without|excludes?|excluding)\s+(?:battery|batteries|adapter|adapters|power\s+adapter|cable|cables|stand|bracket|remote|accessories?)\b|\b(?:battery|batteries|adapter|adapters|remote|cable|cables)(?:\s*(?:&|and|\/)\s*(?:battery|batteries|adapter|adapters|remote|cable|cables))*\s+not\s+included\b/gi;
+
 export function inferOfferingRole(entityKind: string, text: string): InferredOfferingRole {
   if (entityKind === 'policy_clause' || entityKind === 'faq' || entityKind === 'playbook_step') {
     return 'support_process';
   }
+  // Strip negative disclaimers like "(Battery & Adapter Not Included)" so complete equipment
+  // is never misclassified as an accessory or spare part due to an excluded item note.
+  const effectiveText = text.replace(DISCLAIMER_EXCLUSION_RE, ' ');
   const matchedRoles: CapabilityRole[] = [];
   for (const [pattern, role] of ROLE_PATTERNS) {
-    if (pattern.test(text)) matchedRoles.push(role);
+    if (pattern.test(effectiveText)) matchedRoles.push(role);
   }
-  const hasCompleteCue = COMPLETE_EQUIPMENT_CUE_RE.test(text);
+  const hasCompleteCue = COMPLETE_EQUIPMENT_CUE_RE.test(effectiveText);
 
   if (matchedRoles.length > 0) {
     const hasNonComplete = matchedRoles.some(
@@ -455,7 +461,65 @@ export class KnowledgeCapabilityService {
 
     const metrics = { entitiesScanned: 0, flaggedSparse: 0, linksProposed: 0, conceptsProposed: 0 };
     let cursorId: string | null = typeof job.checkpoint?.lastEntityId === 'string' ? job.checkpoint.lastEntityId : null;
-    const batchSize = 200;
+    const batchSize = 1000;
+    let leaseExtendedAt = Date.now();
+
+    // Fast path: when a workspace has zero capability concepts and this source
+    // carries zero application/scope facts, flag truly sparse entities in one
+    // set-based UPDATE instead of pulling every entity and fact over the WAN.
+    if (!cursorId) {
+      const fastCheck = await this.database.withTenant(ws, async (tx) => {
+        const src = await one<{ deleted_at: string | null }>(
+          tx,
+          sql`SELECT deleted_at FROM knowledge_sources WHERE workspace_id = ${ws} AND id = ${sourceId}`,
+        );
+        if (!src || src.deleted_at) return { done: true as const, skipped: 'source_deleted' as const, total: 0, flagged: 0 };
+        const summary = await one<{ has_concepts: boolean; has_app_facts: boolean; total_entities: number }>(
+          tx,
+          sql`SELECT
+                EXISTS (
+                  SELECT 1 FROM capability_concepts
+                  WHERE workspace_id = ${ws} AND review_state IN ('approved','proposed')
+                ) AS has_concepts,
+                EXISTS (
+                  SELECT 1 FROM knowledge_facts f
+                  JOIN knowledge_entities e ON e.workspace_id = f.workspace_id AND e.id = f.entity_id
+                  WHERE f.workspace_id = ${ws} AND e.owner_source_id = ${sourceId} AND e.status = 'active'
+                    AND f.is_current AND f.value_text IS NOT NULL AND length(btrim(f.value_text)) >= 5
+                    AND f.field_key ~* '(application|use[_ ]?case|purpose|scope|function|benefit|suitable|description|summary|feature|capability|problem|solution)'
+                    AND f.field_key !~* '^(price\\.|stock\\.|product\\.sku$|product\\.name$|product\\.family$|catalog\\.sku|catalog\\.price|catalog\\.stock)'
+                ) AS has_app_facts,
+                (SELECT count(*)::int FROM knowledge_entities WHERE workspace_id = ${ws} AND owner_source_id = ${sourceId} AND status = 'active') AS total_entities`,
+        );
+        if (!summary || summary.has_concepts || summary.has_app_facts) {
+          return { done: false as const, skipped: null, total: summary?.total_entities ?? 0, flagged: 0 };
+        }
+        const flagged = await q<{ id: string }>(
+          tx,
+          sql`UPDATE knowledge_entities e
+              SET attributes = e.attributes || '{"missingApplicationKnowledge": true}'::jsonb,
+                  updated_at = now()
+              WHERE e.workspace_id = ${ws} AND e.owner_source_id = ${sourceId} AND e.status = 'active'
+                AND btrim(COALESCE(e.summary, '')) = ''
+                AND array_length(regexp_split_to_array(btrim(lower(e.title)), '[^a-z0-9]+'), 1) <= 2
+                AND NOT EXISTS (
+                  SELECT 1 FROM knowledge_facts f
+                  WHERE f.workspace_id = e.workspace_id AND f.entity_id = e.id AND f.is_current
+                    AND f.value_text IS NOT NULL AND btrim(f.value_text) <> ''
+                    AND f.field_key !~* '^(price\\.|stock\\.|product\\.sku$|product\\.name$|product\\.family$|catalog\\.sku|catalog\\.price|catalog\\.stock)'
+                )
+              RETURNING e.id`,
+        );
+        return { done: true as const, skipped: 'fast_path' as const, total: summary.total_entities, flagged: flagged.length };
+      });
+      if (fastCheck.done) {
+        if (fastCheck.skipped === 'source_deleted') return { skipped: 'source_deleted' };
+        metrics.entitiesScanned = fastCheck.total;
+        metrics.flaggedSparse = fastCheck.flagged;
+        this.logger.log({ workspace: redact(ws), source: redact(sourceId), ...metrics, fastPath: true }, 'Capability enrichment finished');
+        return metrics;
+      }
+    }
 
     for (;;) {
       const batchResult = await this.database.withTenant(ws, async (tx) => {
@@ -615,7 +679,10 @@ export class KnowledgeCapabilityService {
 
       if (batchResult.done) break;
       cursorId = batchResult.lastId ?? null;
-      await extendLease();
+      if (Date.now() - leaseExtendedAt > 60_000) {
+        await extendLease();
+        leaseExtendedAt = Date.now();
+      }
     }
 
     this.logger.log({ workspace: redact(ws), source: redact(sourceId), ...metrics }, 'Capability enrichment finished');

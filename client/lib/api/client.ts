@@ -446,7 +446,11 @@ export function fetchSessionStatus(): Promise<AuthSessionResponse> {
 }
 
 export function fetchAuthConfig(): Promise<AuthConfigResponse> {
-  return requestJson<AuthConfigResponse>("/api/v1/auth/config", { method: "GET" });
+  const signal =
+    typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? AbortSignal.timeout(5_000)
+      : undefined;
+  return requestJson<AuthConfigResponse>("/api/v1/auth/config", { method: "GET", signal });
 }
 
 export async function logout(): Promise<{ providerLogoutUrl: string | null }> {

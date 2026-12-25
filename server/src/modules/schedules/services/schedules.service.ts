@@ -565,7 +565,7 @@ export class SchedulesService {
         const validMembers = await q<{ user_id: string; display_name: string | null }>(
           tx,
           sql`SELECT m.user_id, u.display_name
-              FROM workspace_memberships m
+              FROM memberships m
               JOIN users u ON u.id = m.user_id
               WHERE m.workspace_id = ${ws}
                 AND m.user_id = ANY(${uuidArray(input.participantMemberIds)})`,

@@ -587,19 +587,12 @@ export class ConversationsController {
 
   @RequireWorkspace('quotes.review')
   @Post('threads/:threadId/workflow/start-quote')
-  @HttpCode(201)
-  startQuoteFromSelection(
-    @CurrentUser() user: AuthContext,
-    @CurrentWorkspace() access: WorkspaceAccess,
-    @Param('threadId', { schema: uuid }) threadId: string,
-    @Body({ schema: startQuoteFromSelectionSchema }) body: z.infer<typeof startQuoteFromSelectionSchema>,
-  ) {
-    const audience = authorizeAudience(access, body.audience);
-    return this.workflows.startQuoteFromSelection(
-      access.workspaceId,
-      { userId: user.userId, capabilities: access.capabilities },
-      threadId,
-      { ...body, audience },
+  @HttpCode(410)
+  startQuoteFromSelection() {
+    throw apiError(
+      HttpStatus.GONE,
+      'workflow_retired',
+      'Manual product selection has been retired. Describe the products and quantities directly in chat to prepare a quotation.',
     );
   }
 

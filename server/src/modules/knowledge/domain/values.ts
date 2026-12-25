@@ -486,8 +486,41 @@ export function parseIdentifier(raw: string | null | undefined): NormalizedValue
   return { ...empty(display), state: 'value', text: display };
 }
 
+const CP1252_EXTRA_BYTES: Record<number, number> = {
+  0x20ac: 0x80, 0x201a: 0x82, 0x0192: 0x83, 0x201e: 0x84, 0x2026: 0x85,
+  0x2020: 0x86, 0x2021: 0x87, 0x02c6: 0x88, 0x2030: 0x89, 0x0160: 0x8a,
+  0x2039: 0x8b, 0x0152: 0x8c, 0x017d: 0x8e, 0x2018: 0x91, 0x2019: 0x92,
+  0x201c: 0x93, 0x201d: 0x94, 0x2022: 0x95, 0x2013: 0x96, 0x2014: 0x97,
+  0x02dc: 0x98, 0x2122: 0x99, 0x0161: 0x9a, 0x203a: 0x9b, 0x0153: 0x9c,
+  0x017e: 0x9e, 0x0178: 0x9f,
+};
+
+const MOJIBAKE_CUE_RE = /(?:â€[\u0080-\u00bf\u2018-\u203a\u0152-\u017e\u02c6\u02dc]|Ã[\u0080-\u00bf\u0152-\u017e\u02c6\u02dc\u2013-\u203a\u20ac\u2122]|Â[\u00a0-\u00bf])/;
+
+/**
+ * Repairs unambiguous UTF-8-decoded-as-Windows-1252 mojibake sequences
+ * (e.g. "Ã˜380Ã—H715mm" -> "Ø380×H715mm", "24â€\u009d" -> "24”") without
+ * touching valid UTF-8, Devanagari, or currency symbols.
+ */
+export function repairMojibakeText(value: string): string {
+  if (!MOJIBAKE_CUE_RE.test(value)) return value;
+  const bytes: number[] = [];
+  for (const ch of value) {
+    const code = ch.charCodeAt(0);
+    if (code <= 0xff) {
+      bytes.push(code);
+    } else if (CP1252_EXTRA_BYTES[code] !== undefined) {
+      bytes.push(CP1252_EXTRA_BYTES[code]);
+    } else {
+      return value;
+    }
+  }
+  const decoded = Buffer.from(bytes).toString('utf8');
+  return decoded.includes('\uFFFD') ? value : decoded;
+}
+
 export function parseText(raw: string | null | undefined): NormalizedValue {
-  const display = (raw ?? '').trim();
+  const display = repairMojibakeText((raw ?? '').trim());
   if (BLANK_TOKENS.has(display)) return empty(display);
   return { ...empty(display), state: 'value', text: display };
 }

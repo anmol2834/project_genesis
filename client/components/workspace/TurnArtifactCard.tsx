@@ -1,10 +1,11 @@
 "use client";
 
 import * as React from "react";
-import { AlertCircle, CheckCircle2, Download, FileText, Loader2, RefreshCw } from "lucide-react";
+import { AlertCircle, CheckCircle2, Download, FileText, Loader2, Pencil, RefreshCw } from "lucide-react";
 import type { Audience, TurnOwnedArtifactView } from "@/lib/conversations/api";
 import { getDraftPdfStatus, getQuoteDraftPdfUrl, retryDraftPdf } from "@/lib/commercial/api";
 import { describeApiError } from "@/lib/api/errors";
+import { QuotePreviewEditorModal } from "./QuotePreviewEditorModal";
 
 export interface TurnArtifactCardProps {
   workspaceId: string;
@@ -38,11 +39,20 @@ export function TurnArtifactCard({
   } | null>(null);
   const [downloading, setDownloading] = React.useState(false);
   const [retrying, setRetrying] = React.useState(false);
+  const [editorOpen, setEditorOpen] = React.useState(false);
+  const [overrideArtifact, setOverrideArtifact] = React.useState<{
+    baseDraftId: string;
+    artifact: TurnOwnedArtifactView;
+  } | null>(null);
+  const activeArtifact =
+    overrideArtifact && overrideArtifact.baseDraftId === artifact.draftVersionId
+      ? overrideArtifact.artifact
+      : artifact;
 
   const activePolled =
-    polledState && polledState.draftId === artifact.draftVersionId ? polledState : null;
-  const pdfStatus = activePolled ? activePolled.pdfStatus : artifact.pdfStatus;
-  const pdfError = activePolled ? activePolled.pdfError : (artifact.pdfError ?? null);
+    polledState && polledState.draftId === activeArtifact.draftVersionId ? polledState : null;
+  const pdfStatus = activePolled ? activePolled.pdfStatus : activeArtifact.pdfStatus;
+  const pdfError = activePolled ? activePolled.pdfError : (activeArtifact.pdfError ?? null);
 
   // Bounded polling ONLY for non-terminal rendering states; stops cleanly on ready/failed/unmount
   React.useEffect(() => {
@@ -57,11 +67,11 @@ export function TurnArtifactCard({
         window.clearInterval(timer);
         return;
       }
-      void getDraftPdfStatus(workspaceId, artifact.draftVersionId, audience)
+      void getDraftPdfStatus(workspaceId, activeArtifact.draftVersionId, audience)
         .then((status) => {
           if (cancelled) return;
           setPolledState({
-            draftId: artifact.draftVersionId,
+            draftId: activeArtifact.draftVersionId,
             pdfStatus: status.pdfStatus,
             pdfError: status.error ?? null,
           });
@@ -76,24 +86,24 @@ export function TurnArtifactCard({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [workspaceId, audience, artifact.draftVersionId, pdfStatus]);
+  }, [workspaceId, audience, activeArtifact.draftVersionId, pdfStatus]);
 
-  const fileName = artifact.fileName || `${artifact.draftCode}.pdf`;
+  const fileName = activeArtifact.fileName || `${activeArtifact.draftCode}.pdf`;
   const isReady = pdfStatus === "ready";
   const isPending = pdfStatus === "queued" || pdfStatus === "rendering";
   const isFailed = pdfStatus === "failed";
   const statusTag =
-    artifact.approvalStatus === "pending_approval"
+    activeArtifact.approvalStatus === "pending_approval"
       ? "Pending approval"
-      : artifact.approvalStatus === "revoked"
+      : activeArtifact.approvalStatus === "revoked"
         ? "Revoked"
-        : "Draft";
+        : "Quotation";
 
   const handleDownload = async () => {
     if (!isReady || downloading) return;
     setDownloading(true);
     try {
-      const url = getQuoteDraftPdfUrl(workspaceId, artifact.draftVersionId, audience);
+      const url = getQuoteDraftPdfUrl(workspaceId, activeArtifact.draftVersionId, audience);
       const res = await fetch(url, { credentials: "include" });
       if (!res.ok) {
         throw new Error(`Download failed (${res.status})`);
@@ -194,6 +204,17 @@ export function TurnArtifactCard({
         </div>
 
         <div className="flex items-center gap-2">
+          {!readOnly && activeArtifact.reviewId ? (
+            <button
+              type="button"
+              onClick={() => setEditorOpen(true)}
+              data-testid="edit-artifact-preview-btn"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--surface-card-subtle)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:border-indigo-400"
+            >
+              <Pencil size={12} aria-hidden="true" />
+              <span>Edit</span>
+            </button>
+          ) : null}
           {isFailed && !readOnly ? (
             <button
               type="button"
@@ -227,6 +248,37 @@ export function TurnArtifactCard({
 
       {isFailed && pdfError ? (
         <div className="text-[11px] text-red-600 dark:text-red-400">{pdfError}</div>
+      ) : null}
+
+      {activeArtifact.reviewId ? (
+        <QuotePreviewEditorModal
+          open={editorOpen}
+          workspaceId={workspaceId}
+          reviewId={activeArtifact.reviewId}
+          audience={audience}
+          initialMode="edit"
+          readOnly={readOnly}
+          onClose={() => setEditorOpen(false)}
+          onDraftConfirmed={(draft) => {
+            setOverrideArtifact({
+              baseDraftId: artifact.draftVersionId,
+              artifact: {
+                ...activeArtifact,
+                id: draft.id,
+                draftVersionId: draft.id,
+                draftCode: draft.draftCode,
+                versionNumber: draft.versionNumber,
+                fileName: `${draft.draftCode}.pdf`,
+                approvalStatus: draft.approvalStatus,
+                pdfStatus: draft.pdfStatus ?? "ready",
+                pdfPageCount: draft.pdfPageCount ?? null,
+                pdfSizeBytes: draft.pdfSizeBytes ?? null,
+                pdfError: draft.pdfError ?? null,
+              },
+            });
+          }}
+          onToast={onToast}
+        />
       ) : null}
     </div>
   );

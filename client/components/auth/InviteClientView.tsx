@@ -24,7 +24,6 @@ import {
   ApiClientError,
   buildLoginUrl,
   confirmSignUp,
-  fetchAuthConfig,
   logout,
   passwordSignIn,
   passwordSignUp,
@@ -35,7 +34,7 @@ import {
   type MfaChallenge,
   type PasswordSignInResult,
 } from "@/lib/api/client";
-import { workspaceQueryKeys } from "@/lib/query/query-client";
+import { useAuthConfig } from "./useAuthConfig";
 import styles from "./AuthLayout.module.scss";
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
@@ -157,11 +156,7 @@ export function InviteClientView() {
     staleTime: 0,
   });
 
-  const authConfig = useQuery({
-    queryKey: workspaceQueryKeys.authConfig(),
-    queryFn: fetchAuthConfig,
-    staleTime: 5 * 60_000,
-  });
+  const authConfig = useAuthConfig();
 
   const [accountMode, setAccountMode] = React.useState<AccountMode>("create");
   const [authStep, setAuthStep] = React.useState<AccountAuthStep>("choose");
@@ -625,8 +620,14 @@ export function InviteClientView() {
       ? `You were invited to join ${workspaceName} as ${invitedRole === "admin" ? "an Admin" : "a Member"}. Set up your access below.`
       : "Checking your invitation…";
 
-  const passwordMode = Boolean(authConfig.data?.passwordEnabled);
-  const googleEnabled = Boolean(authConfig.data?.googleEnabled);
+  const { passwordMode, googleEnabled, configUnreachable, passwordMinLength: inviteMinLength } = authConfig;
+  const effectiveNotice: Notice =
+    notice ??
+    (configUnreachable
+      ? { tone: "error", text: "Sign-in service is temporarily unreachable. Retrying…" }
+      : !passwordMode && !googleEnabled
+        ? { tone: "error", text: "Sign-in is temporarily unavailable. Please try again in a moment." }
+        : null);
   const wrongAccountSignedIn = Boolean(caller?.signedIn && !caller.matchesInvitedEmail);
 
   return (
@@ -758,7 +759,7 @@ export function InviteClientView() {
                         autoComplete="new-password"
                         preventAutofill
                         showStrength
-                        minLength={authConfig.data?.passwordMinLength ?? 8}
+                        minLength={inviteMinLength}
                       />
                       <PasswordField
                         id="invite-confirm-password"
@@ -800,7 +801,7 @@ export function InviteClientView() {
                     </>
                   )}
 
-                  <StatusNotice notice={notice} />
+                  <StatusNotice notice={effectiveNotice} />
 
                   <button type="submit" className={styles.signInPrimaryBtn} disabled={busy}>
                     <span>
@@ -855,7 +856,7 @@ export function InviteClientView() {
                   </div>
                 </>
               ) : (
-                <StatusNotice notice={notice} />
+                <StatusNotice notice={effectiveNotice} />
               )}
             </form>
           ) : authStep === "cognito_confirm" ? (

@@ -21,6 +21,7 @@ import {
   hasAnyVerifiedStock,
   hasBuyerInfo,
   renderBuyerInline,
+  renderCustomFieldsBlock,
   renderDraftBanner,
   renderDraftFooter,
   renderExcludedLinesBlock,
@@ -33,21 +34,34 @@ import {
 
 export function render01ExecutiveLetter(doc: QuoteDocument): string {
   const cur = doc.totals.currency;
+  const hidden = doc.documentConfig?.hiddenSections ?? {};
   const showDisc = hasAnyDiscount(doc);
+  const showStock = hasAnyVerifiedStock(doc);
+  const showSku = !hidden.skuCodes;
   const termsHtml = renderTermsList(doc);
   const sigHtml = renderSignatoryBlock(doc);
   const hasClosing = Boolean(termsHtml || sigHtml);
+  const headerCustom = renderCustomFieldsBlock(doc, 'header');
+  const buyerCustom = renderCustomFieldsBlock(doc, 'buyer');
+  const docTitle = doc.documentConfig?.documentTitle?.trim() || doc.documentTitle?.trim() || 'Commercial Quotation Summary';
+  const greetingText =
+    doc.documentConfig?.greetingText?.trim() ||
+    `Thank you for your inquiry${doc.projectTitle ? ` regarding ${doc.projectTitle}` : ''}. We are pleased to submit our formal commercial quotation below.`;
+
+  const colCount = 5 + (showStock ? 1 : 0) + (showDisc ? 1 : 0);
   const rows = doc.includedLines
     .map((l) => {
       const sub = cleanLineSubtitle(l);
+      const stockBadge = showStock ? formatVerifiedStockBadge(l.stockStatus) : null;
       return `<tr>
         <td style="width:28px" class="num muted">${l.ordinal}</td>
         <td>
           <div class="strong">${esc(l.itemTitle)}</div>
-          ${l.itemCode ? `<div class="mono muted" style="font-size:8.5px;">${esc(l.itemCode)}</div>` : ''}
+          ${showSku && l.itemCode ? `<div class="mono muted" style="font-size:8.5px;">${esc(l.itemCode)}</div>` : ''}
           ${sub ? `<div class="muted" style="font-size:8.5px;">${esc(sub)}</div>` : ''}
         </td>
         <td class="num">${fmtQty(l.quotedQuantity, l.unit)}</td>
+        ${showStock ? `<td>${stockBadge ? `<span class="status-pill">${esc(stockBadge)}</span>` : '—'}</td>` : ''}
         <td class="num mono">${fmtMoney(l.unitPrice, l.currency ?? cur, doc.locale)}</td>
         ${showDisc ? `<td class="num">${Number(l.discountPct) > 0 ? `${esc(l.discountPct)}%` : '—'}</td>` : ''}
         <td class="num strong mono">${fmtMoney(l.lineSubtotal, l.currency ?? cur, doc.locale)}</td>
@@ -75,33 +89,40 @@ export function render01ExecutiveLetter(doc: QuoteDocument): string {
   <div class="draft-watermark">DRAFT</div>
   <div class="doc-shell">
     ${renderDraftBanner(doc)}
-    <header class="letterhead">
-      <div>${renderSellerLogoOrMark(doc, { maxHeightPx: 44 })}</div>
-      <div class="lh-right">${renderPartyLines(doc.seller)}</div>
-    </header>
+    ${
+      !hidden.sellerHeader
+        ? `<header class="letterhead">
+            <div>${renderSellerLogoOrMark(doc, { maxHeightPx: 44 })}</div>
+            <div class="lh-right">${renderPartyLines(doc.seller)}${headerCustom}</div>
+          </header>`
+        : ''
+    }
     <div class="letter-date">
       <div><strong>Date:</strong> ${fmtDate(doc.createdAt, doc.locale, doc.timezone)}</div>
-      <div class="mono"><strong>Ref:</strong> ${esc(doc.isPreview ? 'INTERNAL PREVIEW' : doc.draftCode)}${doc.referenceNumber ? ` · ${esc(doc.referenceNumber)}` : ''}</div>
+      <div class="mono"><strong>Ref:</strong> ${esc(doc.isPreview ? 'DRAFT PREVIEW' : doc.draftCode)}${doc.referenceNumber ? ` · ${esc(doc.referenceNumber)}` : ''}</div>
     </div>
     ${
-      hasBuyerInfo(doc.buyer)
+      !hidden.buyerBlock && (hasBuyerInfo(doc.buyer) || buyerCustom)
         ? `<div class="recipient-box">
             ${doc.buyer.legalName ? `<div class="strong" style="font-size:11px;">${esc(doc.buyer.legalName)}</div>` : ''}
             ${renderPartyLines(doc.buyer)}
+            ${buyerCustom}
           </div>`
         : ''
     }
-    <div class="salutation">Dear ${esc(doc.buyer.contactName || doc.buyer.legalName || 'Sir / Madam')},</div>
-    <p class="prose">
-      Thank you for your inquiry${doc.projectTitle ? ` regarding <strong>${esc(doc.projectTitle)}</strong>` : ''}. We are pleased to submit our formal commercial quotation below.
-    </p>
+    ${
+      !hidden.greeting
+        ? `<div class="salutation">Dear ${esc(doc.buyer.contactName || doc.buyer.legalName || 'Sir / Madam')},</div>
+           <p class="prose">${esc(greetingText)}</p>`
+        : ''
+    }
     <div class="inset-card">
-      <div class="inset-head">Commercial Quotation Summary</div>
+      <div class="inset-head">${esc(docTitle)}</div>
       <table class="inset-table">
         <thead>
-          <tr><th class="num">#</th><th>Description</th><th class="num">Qty</th><th class="num">Unit Rate</th>${showDisc ? '<th class="num">Disc.</th>' : ''}<th class="num">Amount</th></tr>
+          <tr><th class="num">#</th><th>Description</th><th class="num">Qty</th>${showStock ? '<th>Stock</th>' : ''}<th class="num">Unit Rate</th>${showDisc ? '<th class="num">Disc.</th>' : ''}<th class="num">Amount</th></tr>
         </thead>
-        <tbody>${rows || `<tr><td colspan="${showDisc ? 6 : 5}" class="muted">No included lines.</td></tr>`}</tbody>
+        <tbody>${rows || `<tr><td colspan="${colCount}" class="muted">No included lines.</td></tr>`}</tbody>
       </table>
       <div class="inset-totals">
         <div class="inset-totals-inner">${renderTotalsRows(doc.totals, doc.locale)}</div>
@@ -179,7 +200,7 @@ export function render02PrecisionLedger(doc: QuoteDocument): string {
         <div class="ledger-col-label">Quotation Ledger Control</div>
         <div class="mono strong" style="font-size:11px;">${esc(doc.isPreview ? 'PREVIEW' : doc.draftCode)} · v${doc.versionNumber}</div>
         <div class="p-line">Date: ${fmtDate(doc.createdAt, doc.locale, doc.timezone)}</div>
-        <div class="p-line">Lines: ${doc.includedLines.length} active${doc.excludedLines.length ? ` · ${doc.excludedLines.length} excl.` : ''}</div>
+        <div class="p-line">Lines: ${doc.includedLines.length}</div>
         ${cur ? `<div class="p-line">Currency: ${esc(cur)}</div>` : ''}
       </div>
     </div>
@@ -401,9 +422,7 @@ export function render05ServiceScope(doc: QuoteDocument): string {
   const inclusions = doc.terms.inclusions?.length
     ? doc.terms.inclusions
     : doc.includedLines.map((l) => `${l.itemTitle} (${fmtQty(l.quotedQuantity, l.unit)})`);
-  const exclusions = doc.terms.exclusions?.length
-    ? doc.terms.exclusions
-    : doc.excludedLines.map((e) => `${e.requirementText} — ${e.reason}`);
+  const exclusions = doc.terms.exclusions?.length ? doc.terms.exclusions : [];
 
   const deliverables = doc.includedLines
     .map((l) => {

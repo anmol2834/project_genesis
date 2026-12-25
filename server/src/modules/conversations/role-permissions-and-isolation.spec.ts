@@ -293,15 +293,15 @@ describe('Role capabilities and chat/workspace isolation', () => {
     // Crucial: read-only inspection NEVER writes or supersedes Member A's proposed actions!
     expect(proposeSpy).not.toHaveBeenCalled();
 
-    // Writing into Member A's workflow as Admin throws 403
+    // Writing into Member A's workflow via retired manual selection throws HTTP 410 Gone
     await expect(
       wfService.startQuoteFromSelection(
         WS_ID,
         { userId: ADMIN_ID, capabilities: [...ROLE_CAPABILITIES.admin] },
         THREAD_A_ID,
-        { audience: 'buyer', items: [{ entityId: DRAFT_A_ID, quantity: '1' }] },
+        { audience: 'buyer', items: [{ entityId: DRAFT_A_ID, quantity: '1' }], idempotencyKey: 'retired-admin-1' },
       ),
-    ).rejects.toMatchObject({ status: 403 });
+    ).rejects.toMatchObject({ status: 410 });
   });
 
   it('QuotationsService & RfqService deny Admin writes on Member reviews/drafts/RFQs while allowing read inspection', async () => {

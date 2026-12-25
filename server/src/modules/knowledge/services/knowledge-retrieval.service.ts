@@ -35,6 +35,7 @@ import {
   selectEligiblePriceObservations,
 } from '../../pricing/dto/pricing.contracts.js';
 import { queryVariants } from '../domain/transliterate.js';
+import { expandQuerySynonymsForSearch, extractCoreLexicalPhrases } from '../domain/relevance-verifier.js';
 import { type BillingBasis, type Currency, normalizeText, parseDuration } from '../domain/values.js';
 import { one, q, slices, textArray, type Tx, uuidArray } from '../knowledge.db.js';
 import {
@@ -213,15 +214,67 @@ interface CacheEntry<T> {
   value: T;
 }
 
+export interface WorkspaceKnowledgeProfile {
+  workspaceId: string;
+  projection: Projection;
+  categories: Array<{ categorySlug: string; sourceCount: number; entityCount: number; chunkCount: number }>;
+  catalogCategories: Array<{ name: string; count: number }>;
+  brands: string[];
+  entityKinds: Array<{ kind: string; count: number }>;
+  nonCatalogTitles: Array<{ categorySlug: string; kind: string; title: string }>;
+}
+
+/**
+ * Formats an isolated workspace's knowledge profile into a compact, prompt-safe
+ * summary (~250-400 tokens) for the schema-constrained intent planner.
+ */
+export function formatWorkspaceKnowledgeProfileForPrompt(
+  profile: WorkspaceKnowledgeProfile | null | undefined,
+): string | null {
+  if (!profile) return null;
+  const lines: string[] = [];
+  if (profile.categories.length > 0) {
+    lines.push(
+      `Uploaded knowledge categories: ${profile.categories
+        .map((c) => `${c.categorySlug} (${c.entityCount} items, ${c.chunkCount} indexed chunks)`)
+        .join('; ')}`,
+    );
+  } else {
+    lines.push('Uploaded knowledge categories: none yet.');
+  }
+  if (profile.catalogCategories.length > 0) {
+    lines.push(
+      `Catalog product/service categories in this workspace: ${profile.catalogCategories
+        .slice(0, 28)
+        .map((c) => `${c.name} (${c.count})`)
+        .join(', ')}`,
+    );
+  }
+  if (profile.brands.length > 0) {
+    lines.push(`Catalog brands: ${profile.brands.slice(0, 10).join(', ')}`);
+  }
+  if (profile.nonCatalogTitles.length > 0) {
+    lines.push(
+      `Company/Policy/FAQ/Offer topics available: ${profile.nonCatalogTitles
+        .slice(0, 12)
+        .map((t) => `[${t.categorySlug}] ${t.title}`)
+        .join('; ')}`,
+    );
+  }
+  return lines.join('\n');
+}
+
 @Injectable()
 export class KnowledgeRetrievalService {
   private readonly logger = new Logger(KnowledgeRetrievalService.name);
   private readonly cache = new Map<string, CacheEntry<unknown>>();
+  private readonly profileCache = new Map<string, CacheEntry<WorkspaceKnowledgeProfile>>();
   private readonly inFlight = new Map<string, Promise<unknown>>();
   private readonly fingerprintCache = new Map<string, { fp: string; expiresAt: number }>();
   private readonly workspaceEpoch = new Map<string, number>();
   private readonly cacheMaxEntries = 400;
   private readonly cacheTtlMs = 20_000;
+  private readonly profileTtlMs = 180_000;
   private readonly fingerprintTtlMs = 2_000;
 
   constructor(
@@ -242,6 +295,127 @@ export class KnowledgeRetrievalService {
     for (const key of this.cache.keys()) {
       if (key.startsWith(prefix)) this.cache.delete(key);
     }
+    for (const key of this.profileCache.keys()) {
+      if (key.startsWith(prefix)) this.profileCache.delete(key);
+    }
+  }
+
+  /**
+   * Builds a compact, strictly tenant- and audience-isolated summary of what
+   * exists in this workspace's pgvector & structured knowledge base so the
+   * intent planner understands the organization's exact categories, brands,
+   * policies, and FAQs before planning retrieval.
+   */
+  async getWorkspaceKnowledgeProfile(
+    ws: string,
+    projection: Projection,
+  ): Promise<WorkspaceKnowledgeProfile> {
+    const cacheKey = `${ws}|${projection}`;
+    const now = Date.now();
+    const cached = this.profileCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.value;
+    }
+
+    const projectionFilter = this.projectionChunkFilter(projection);
+    const visFilter = projection === 'buyer' ? sql`AND s.visibility <> 'internal_only'` : sql``;
+    const entVisFilter = projection === 'buyer' ? sql`AND e.visibility <> 'internal_only'` : sql``;
+
+    const profile = await this.run(ws, async (tx) => {
+      const [categories, catalogCategories, brands, entityKinds, nonCatalogTitles] = await Promise.all([
+        q<{ category_slug: string; source_count: number; entity_count: number; chunk_count: number }>(
+          tx,
+          sql`SELECT s.category_slug,
+                     count(DISTINCT s.id)::int AS source_count,
+                     (SELECT count(*)::int FROM knowledge_entities e
+                      WHERE e.workspace_id = ${ws} AND e.category_slug = s.category_slug
+                        AND e.status = 'active' ${entVisFilter}
+                        AND EXISTS (SELECT 1 FROM knowledge_sources ks WHERE ks.workspace_id = e.workspace_id AND ks.id = e.owner_source_id AND ks.deleted_at IS NULL)) AS entity_count,
+                     (SELECT count(*)::int FROM knowledge_chunks c
+                      JOIN knowledge_sources ks ON ks.workspace_id = c.workspace_id AND ks.id = c.source_id
+                      WHERE c.workspace_id = ${ws} AND ks.category_slug = s.category_slug
+                        AND ks.deleted_at IS NULL AND c.status = 'active' AND c.generation = ks.active_generation
+                        AND ${projectionFilter}) AS chunk_count
+              FROM knowledge_sources s
+              WHERE s.workspace_id = ${ws} AND s.deleted_at IS NULL ${visFilter}
+              GROUP BY s.category_slug
+              ORDER BY entity_count DESC`,
+        ),
+        q<{ name: string; cnt: number }>(
+          tx,
+          sql`SELECT f.value_text AS name, count(*)::int AS cnt
+              FROM knowledge_facts f
+              JOIN knowledge_entities e ON e.workspace_id = f.workspace_id AND e.id = f.entity_id
+              JOIN knowledge_sources s ON s.workspace_id = e.workspace_id AND s.id = e.owner_source_id
+              WHERE f.workspace_id = ${ws}
+                AND f.field_key IN ('product.category', 'service.category')
+                AND f.is_current AND f.value_text IS NOT NULL AND btrim(f.value_text) <> ''
+                AND e.status = 'active' AND s.deleted_at IS NULL ${visFilter} ${entVisFilter}
+              GROUP BY f.value_text
+              ORDER BY cnt DESC
+              LIMIT 30`,
+        ),
+        q<{ name: string; cnt: number }>(
+          tx,
+          sql`SELECT f.value_text AS name, count(*)::int AS cnt
+              FROM knowledge_facts f
+              JOIN knowledge_entities e ON e.workspace_id = f.workspace_id AND e.id = f.entity_id
+              JOIN knowledge_sources s ON s.workspace_id = e.workspace_id AND s.id = e.owner_source_id
+              WHERE f.workspace_id = ${ws}
+                AND f.field_key IN ('attr.brand', 'product.brand', 'brand')
+                AND f.is_current AND f.value_text IS NOT NULL AND btrim(f.value_text) <> ''
+                AND e.status = 'active' AND s.deleted_at IS NULL ${visFilter} ${entVisFilter}
+              GROUP BY f.value_text
+              ORDER BY cnt DESC
+              LIMIT 10`,
+        ),
+        q<{ kind: string; cnt: number }>(
+          tx,
+          sql`SELECT e.entity_kind AS kind, count(*)::int AS cnt
+              FROM knowledge_entities e
+              JOIN knowledge_sources s ON s.workspace_id = e.workspace_id AND s.id = e.owner_source_id
+              WHERE e.workspace_id = ${ws} AND e.status = 'active' AND s.deleted_at IS NULL ${visFilter} ${entVisFilter}
+              GROUP BY e.entity_kind
+              ORDER BY cnt DESC`,
+        ),
+        q<{ category_slug: string; entity_kind: string; title: string }>(
+          tx,
+          sql`SELECT e.category_slug, e.entity_kind, left(e.title, 100) AS title
+              FROM knowledge_entities e
+              JOIN knowledge_sources s ON s.workspace_id = e.workspace_id AND s.id = e.owner_source_id
+              WHERE e.workspace_id = ${ws} AND e.status = 'active' AND s.deleted_at IS NULL ${visFilter} ${entVisFilter}
+                AND e.entity_kind IN ('company_profile', 'policy_clause', 'faq', 'offer', 'playbook_step')
+              ORDER BY e.updated_at DESC
+              LIMIT 15`,
+        ),
+      ]);
+
+      return {
+        workspaceId: ws,
+        projection,
+        categories: categories.map((r) => ({
+          categorySlug: r.category_slug,
+          sourceCount: r.source_count,
+          entityCount: r.entity_count,
+          chunkCount: r.chunk_count,
+        })),
+        catalogCategories: catalogCategories.map((r) => ({ name: r.name, count: r.cnt })),
+        brands: brands.map((r) => r.name),
+        entityKinds: entityKinds.map((r) => ({ kind: r.kind, count: r.cnt })),
+        nonCatalogTitles: nonCatalogTitles.map((r) => ({
+          categorySlug: r.category_slug,
+          kind: r.entity_kind,
+          title: r.title,
+        })),
+      };
+    });
+
+    if (this.profileCache.size >= 200) {
+      const oldest = this.profileCache.keys().next().value;
+      if (oldest) this.profileCache.delete(oldest);
+    }
+    this.profileCache.set(cacheKey, { expiresAt: now + this.profileTtlMs, value: profile });
+    return profile;
   }
 
   private async getWorkspaceRevisionFingerprint(ws: string): Promise<string> {
@@ -489,9 +663,8 @@ export class KnowledgeRetrievalService {
       for (const [i, list] of byItem) {
         const exactOnes = list.filter((c) => c.via === 'exact');
         if (exactOnes.length === 1) chosen.set(i, exactOnes[0]);
-        else if (!exactOnes.length && list[0].score >= 0.6 && (list.length === 1 || list[0].score - list[1].score >= 0.1)) {
-          chosen.set(i, list[0]);
-        }
+        // Never auto-promote a fuzzy/trigram neighbor into a confirmed exact match;
+        // surface it as an ambiguous candidate for strict verification instead!
       }
 
       const ids = [...new Set([...chosen.values()].map((c) => c.id))];
@@ -1284,6 +1457,52 @@ export class KnowledgeRetrievalService {
           }
           const tsQuerySimple = sql`(${sql.join(safeVariants.map((v) => sql`plainto_tsquery('simple', ${v})`), sql` || `)})`;
           const tsQueryEnglish = sql`(${sql.join(safeVariants.map((v) => sql`websearch_to_tsquery('english', ${v})`), sql` || `)})`;
+          const synVariants = [...new Set(safeVariants.flatMap((v) => expandQuerySynonymsForSearch(v, 3)))].slice(0, 4);
+          const hasSyn = synVariants.length > 0;
+          const tsQuerySynSimple = hasSyn
+            ? sql`(${sql.join(synVariants.map((v) => sql`plainto_tsquery('simple', ${v})`), sql` || `)})`
+            : null;
+          const tsQuerySynEnglish = hasSyn
+            ? sql`(${sql.join(synVariants.map((v) => sql`websearch_to_tsquery('english', ${v})`), sql` || `)})`
+            : null;
+          const coreVariants = [
+            ...new Set(
+              safeVariants
+                .flatMap((v) => extractCoreLexicalPhrases(v))
+                .filter((p) => !safeVariants.includes(p) && !synVariants.includes(p)),
+            ),
+          ].slice(0, 4);
+          const hasCore = coreVariants.length > 0;
+          const tsQueryCoreSimple = hasCore
+            ? sql`(${sql.join(coreVariants.map((v) => sql`plainto_tsquery('simple', ${v})`), sql` || `)})`
+            : null;
+          const tsQueryCoreEnglish = hasCore
+            ? sql`(${sql.join(coreVariants.map((v) => sql`websearch_to_tsquery('english', ${v})`), sql` || `)})`
+            : null;
+          const synRankExpr =
+            tsQuerySynSimple && tsQuerySynEnglish
+              ? sql`+ GREATEST(
+                      ts_rank(to_tsvector('simple', c.content), ${tsQuerySynSimple}),
+                      ts_rank(to_tsvector('english', c.content), ${tsQuerySynEnglish})
+                    ) * 0.55`
+              : sql``;
+          const coreRankExpr =
+            tsQueryCoreSimple && tsQueryCoreEnglish
+              ? sql`+ GREATEST(
+                      ts_rank(to_tsvector('simple', c.content), ${tsQueryCoreSimple}),
+                      ts_rank(to_tsvector('english', c.content), ${tsQueryCoreEnglish})
+                    ) * 0.35`
+              : sql``;
+          const synWhereExpr =
+            tsQuerySynSimple && tsQuerySynEnglish
+              ? sql`OR to_tsvector('simple', c.content) @@ ${tsQuerySynSimple}
+                    OR to_tsvector('english', c.content) @@ ${tsQuerySynEnglish}`
+              : sql``;
+          const coreWhereExpr =
+            tsQueryCoreSimple && tsQueryCoreEnglish
+              ? sql`OR to_tsvector('simple', c.content) @@ ${tsQueryCoreSimple}
+                    OR to_tsvector('english', c.content) @@ ${tsQueryCoreEnglish}`
+              : sql``;
           const norm = normalizeText(safeVariants[0] || safeVariants[safeVariants.length - 1]);
           const rows = await this.run(ws, async (tx) => {
             if (norm.length >= 3) {
@@ -1307,6 +1526,8 @@ export class KnowledgeRetrievalService {
                             ts_rank(to_tsvector('simple', c.content), ${tsQuerySimple}),
                             ts_rank(to_tsvector('english', c.content), ${tsQueryEnglish})
                           )
+                          ${synRankExpr}
+                          ${coreRankExpr}
                           + COALESCE((SELECT max(word_similarity(${norm}, a.alias_norm)) FROM knowledge_aliases a WHERE a.workspace_id = c.workspace_id AND a.entity_id = c.entity_id), 0)
                           + COALESCE(word_similarity(${norm}, e.title), 0) * 0.65)::float AS rank
                   FROM knowledge_chunks c
@@ -1319,6 +1540,8 @@ export class KnowledgeRetrievalService {
                     AND (
                       to_tsvector('simple', c.content) @@ ${tsQuerySimple}
                       OR to_tsvector('english', c.content) @@ ${tsQueryEnglish}
+                      ${synWhereExpr}
+                      ${coreWhereExpr}
                       OR (length(${norm}) >= 3 AND EXISTS (SELECT 1 FROM knowledge_aliases a WHERE a.workspace_id = c.workspace_id AND a.entity_id = c.entity_id AND ${norm} <% a.alias_norm))
                       OR (length(${norm}) >= 3 AND e.title IS NOT NULL AND ${norm} <% e.title)
                     )
@@ -2346,6 +2569,52 @@ export class KnowledgeRetrievalService {
     const projectionFilter = this.projectionChunkFilter(input.projection);
     const tsQuerySimple = sql`(${sql.join(variants.map((v) => sql`plainto_tsquery('simple', ${v})`), sql` || `)})`;
     const tsQueryEnglish = sql`(${sql.join(variants.map((v) => sql`websearch_to_tsquery('english', ${v})`), sql` || `)})`;
+    const synVariants = [...new Set(variants.flatMap((v) => expandQuerySynonymsForSearch(v, 3)))].slice(0, 4);
+    const hasSyn = synVariants.length > 0;
+    const tsQuerySynSimple = hasSyn
+      ? sql`(${sql.join(synVariants.map((v) => sql`plainto_tsquery('simple', ${v})`), sql` || `)})`
+      : null;
+    const tsQuerySynEnglish = hasSyn
+      ? sql`(${sql.join(synVariants.map((v) => sql`websearch_to_tsquery('english', ${v})`), sql` || `)})`
+      : null;
+    const coreVariants = [
+      ...new Set(
+        variants
+          .flatMap((v) => extractCoreLexicalPhrases(v))
+          .filter((p) => !variants.includes(p) && !synVariants.includes(p)),
+      ),
+    ].slice(0, 4);
+    const hasCore = coreVariants.length > 0;
+    const tsQueryCoreSimple = hasCore
+      ? sql`(${sql.join(coreVariants.map((v) => sql`plainto_tsquery('simple', ${v})`), sql` || `)})`
+      : null;
+    const tsQueryCoreEnglish = hasCore
+      ? sql`(${sql.join(coreVariants.map((v) => sql`websearch_to_tsquery('english', ${v})`), sql` || `)})`
+      : null;
+    const synRankExpr =
+      tsQuerySynSimple && tsQuerySynEnglish
+        ? sql`+ GREATEST(
+                ts_rank(to_tsvector('simple', c.content), ${tsQuerySynSimple}),
+                ts_rank(to_tsvector('english', c.content), ${tsQuerySynEnglish})
+              ) * 0.55`
+        : sql``;
+    const coreRankExpr =
+      tsQueryCoreSimple && tsQueryCoreEnglish
+        ? sql`+ GREATEST(
+                ts_rank(to_tsvector('simple', c.content), ${tsQueryCoreSimple}),
+                ts_rank(to_tsvector('english', c.content), ${tsQueryCoreEnglish})
+              ) * 0.35`
+        : sql``;
+    const synWhereExpr =
+      tsQuerySynSimple && tsQuerySynEnglish
+        ? sql`OR to_tsvector('simple', c.content) @@ ${tsQuerySynSimple}
+              OR to_tsvector('english', c.content) @@ ${tsQuerySynEnglish}`
+        : sql``;
+    const coreWhereExpr =
+      tsQueryCoreSimple && tsQueryCoreEnglish
+        ? sql`OR to_tsvector('simple', c.content) @@ ${tsQueryCoreSimple}
+              OR to_tsvector('english', c.content) @@ ${tsQueryCoreEnglish}`
+        : sql``;
     const norm = normalizeText(variants[variants.length - 1]);
 
     // Run lexical and semantic independently so an embedding outage never breaks lexical search.
@@ -2357,6 +2626,8 @@ export class KnowledgeRetrievalService {
                       ts_rank(to_tsvector('simple', c.content), ${tsQuerySimple}),
                       ts_rank(to_tsvector('english', c.content), ${tsQueryEnglish})
                     )
+                    ${synRankExpr}
+                    ${coreRankExpr}
                     + COALESCE((SELECT max(similarity(a.alias_norm, ${norm})) FROM knowledge_aliases a WHERE a.workspace_id = c.workspace_id AND a.entity_id = c.entity_id), 0))::float AS rank
             FROM knowledge_chunks c
             JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
@@ -2366,6 +2637,8 @@ export class KnowledgeRetrievalService {
               AND (c.entity_id IS NULL OR e.status = 'active')
               AND (to_tsvector('simple', c.content) @@ ${tsQuerySimple}
                    OR to_tsvector('english', c.content) @@ ${tsQueryEnglish}
+                   ${synWhereExpr}
+                   ${coreWhereExpr}
                    OR (length(${norm}) >= 3 AND EXISTS (SELECT 1 FROM knowledge_aliases a WHERE a.workspace_id = c.workspace_id AND a.entity_id = c.entity_id AND a.alias_norm % ${norm})))
             ORDER BY rank DESC LIMIT ${Math.max(k * 3, BASE_LEXICAL_BUDGET)}`,
       ),

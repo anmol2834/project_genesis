@@ -155,8 +155,10 @@ export function deriveQuoteGapModel(review: {
     entityId?: string | null;
     itemCode?: string | null;
     itemTitle?: string | null;
+    itemKind?: string | null;
     requirementText?: string | null;
     quotedQuantity?: string | null;
+    unitPrice?: string | null;
     unit?: string | null;
     unitConflictReason?: string | null;
     excluded?: boolean;
@@ -182,7 +184,8 @@ export function deriveQuoteGapModel(review: {
 
   for (const l of activeLines) {
     const displayName = l.itemTitle?.trim() || l.itemCode?.trim() || l.requirementText?.trim() || `Item #${l.ordinal}`;
-    if (!l.entityId) {
+    const isPricedCustom = l.itemKind === 'custom_item' && Boolean(l.unitPrice && Number(l.unitPrice) > 0);
+    if (!l.entityId && !isPricedCustom) {
       unresolvedMatches.push({
         lineId: l.id,
         ordinal: l.ordinal,
@@ -217,19 +220,12 @@ export function deriveQuoteGapModel(review: {
     .filter((d) => d.code !== 'quantity_missing' && d.code !== 'unit_conflict')
     .map((d) => ({ lineId: d.lineId ?? null, ordinal: d.ordinal ?? null, code: d.code, message: d.message }));
 
-  const bd = (review.buyerDetails ?? {}) as Record<string, unknown>;
-  const isAnonymous = bd.anonymousMode === true || bd.anonymousMode === 'true';
-  const buyerName = review.buyerName?.trim() || null;
-  const buyerPhone = typeof bd.phone === 'string' && bd.phone.trim() ? bd.phone.trim() : null;
+  // Private draft policy (Section 1 & 7): optional buyer name, phone, email, and GST ID
+  // NEVER block creation of a private draft quotation. Issue-time validation stays separate.
   const missingBuyerFields: Array<'buyerName' | 'phone'> = [];
-  if (!isAnonymous) {
-    if (!buyerName) missingBuyerFields.push('buyerName');
-    if (!buyerPhone) missingBuyerFields.push('phone');
-  }
 
   const canGenerate =
     activeLines.length > 0 &&
-    missingBuyerFields.length === 0 &&
     missingQuantityRows.length === 0 &&
     unitConflicts.length === 0 &&
     unresolvedMatches.length === 0 &&
@@ -393,36 +389,11 @@ export class ConversationWorkflowService {
       };
     }
 
-    // 2) Missing quantities or unit conflicts (highest priority blocking decision)
+    // 2) Missing quantities or unit conflicts (conversational-only: never emit enter_quantities manual forms!)
     const qtyOrUnitMissing = activeLines.filter(
       (l) => !l.quotedQuantity || Number(l.quotedQuantity) <= 0 || Boolean(l.unitConflictReason),
     );
     if (qtyOrUnitMissing.length > 0) {
-      const savedLinesCount = activeLines.length - qtyOrUnitMissing.length;
-      const action = await emitAction('enter_quantities', review.revision, `${depVersion}:qty`, {
-          reason: qtyOrUnitMissing.some((l) => l.unitConflictReason)
-            ? 'unit_conflict_or_quantity_missing'
-            : 'quantity_missing',
-          lineIds: qtyOrUnitMissing.map((l) => l.id),
-          allowedChoices: ['submit_quantities', 'exclude_line'],
-          canSkip: false,
-          totalActiveLines: activeLines.length,
-          savedLinesCount,
-          lines: qtyOrUnitMissing.map((l) => ({
-            lineId: l.id,
-            ordinal: l.ordinal,
-            entityId: l.entityId,
-            itemCode: l.itemCode,
-            itemTitle: l.itemTitle || l.requirementText,
-            requestedQuantity: l.requestedQuantity,
-            quotedQuantity: l.quotedQuantity,
-            unit: l.unit,
-            billingBasis: l.billingBasis,
-            unitPrice: l.unitPrice,
-            currency: l.currency,
-            unitConflictReason: l.unitConflictReason,
-          })),
-      });
       return {
         workflowId,
         caseId,
@@ -431,7 +402,7 @@ export class ConversationWorkflowService {
         revision: review.revision,
         state: 'needs_quantities',
         actionState: 'proposed',
-        nextAction: action,
+        nextAction: null,
       };
     }
 
@@ -461,57 +432,16 @@ export class ConversationWorkflowService {
             : 'Availability subject to confirmation.',
       }));
 
-    // 4) Minimal personalized buyer details: require ONLY client name and client phone number (unless anonymous mode enabled)
+    // 4) Private draft policy: buyer name, phone, email, and GST ID are OPTIONAL for private drafts.
+    //    Never block a private draft or emit a form for missing phone/buyer details!
     const bd = (review.buyerDetails ?? {}) as Record<string, unknown>;
-    const isAnonymousQuote = bd.anonymousMode === true || bd.anonymousMode === 'true';
     const currentBuyerName = review.buyerName?.trim() || null;
     const currentBuyerPhone = typeof bd.phone === 'string' && bd.phone.trim() ? bd.phone.trim() : null;
-    const missingFields: Array<'buyerName' | 'phone'> = [];
-    if (!isAnonymousQuote) {
-      if (!currentBuyerName) missingFields.push('buyerName');
-      if (!currentBuyerPhone) missingFields.push('phone');
-    }
-
-    if (missingFields.length > 0 && !skipped.has(`provide_quote_details:${depVersion}`)) {
-      const action = await emitAction('provide_quote_details', review.revision, `${depVersion}:details`, {
-        reason: missingFields.length === 1 && missingFields[0] === 'phone' ? 'client_phone_missing' : 'client_details_missing',
-        lineIds: activeLines.map((l) => l.id),
-        allowedChoices: ['update_quote_details'],
-        canSkip: false,
-        reviewId: review.id,
-        revision: review.revision,
-        missingFields,
-        buyerName: currentBuyerName,
-        buyerPhone: currentBuyerPhone,
-        stockAdvisories,
-        lines: activeLines.map((l) => ({
-          lineId: l.id,
-          ordinal: l.ordinal,
-          itemCode: l.itemCode,
-          itemTitle: l.itemTitle || l.requirementText,
-          quotedQuantity: l.quotedQuantity,
-          unit: l.unit,
-          unitPrice: l.unitPrice,
-          currency: l.currency,
-          lineSubtotal: l.lineSubtotal,
-        })),
-        totals: review.totals,
-      });
-      return {
-        workflowId,
-        caseId,
-        ownerTurnId,
-        reviewId: review.id,
-        revision: review.revision,
-        state: 'needs_decision',
-        actionState: 'proposed',
-        nextAction: action,
-      };
-    }
 
     // 5) Review is ready! Compact summary + 1-click Generate draft PDF
     const logoRes = await this.brandAssets.resolveSellerLogo(ws, review.sellerLogoAssetId);
     const shouldPromptLogo = logoRes.status === 'absent' && !review.sellerLogoSkipped && !skipped.has(`upload_logo:${depVersion}`);
+    const totalUnits = activeLines.reduce((acc, l) => acc + (Number(l.quotedQuantity) || 0), 0);
     const action = await emitAction('review_quote', review.revision, `${depVersion}:review`, {
         reason: 'review_ready_for_confirmation',
         lineIds: activeLines.map((l) => l.id),
@@ -519,6 +449,11 @@ export class ConversationWorkflowService {
         canSkip: false,
         reviewId: review.id,
         revision: review.revision,
+        buyerName: review.buyerName ?? null,
+        lineCount: activeLines.length,
+        totalUnits,
+        currency: review.totals?.currency ?? review.currency ?? 'INR',
+        previewReady: true,
         templateId: review.templateId,
         templateVersion: review.templateVersion,
         templateSelectionReason: review.templateSelectionReason,
@@ -766,6 +701,14 @@ export class ConversationWorkflowService {
     input: z.infer<typeof startQuoteFromSelectionSchema>,
     opts?: { skipMemoryWrite?: boolean; turnId?: string | null },
   ) {
+    // Reject HTTP/manual selection callers cleanly with 410 Gone (zero writes).
+    if (!opts?.skipMemoryWrite) {
+      throw apiError(
+        HttpStatus.GONE,
+        'workflow_retired',
+        'Manual product selection has been retired. Describe the products and quantities directly in chat to prepare a quotation.',
+      );
+    }
     await assertConversationThreadAccess(
       this.database,
       ws,
@@ -1086,6 +1029,14 @@ export class ConversationWorkflowService {
     actionId: string,
     input: z.infer<typeof commitWorkflowActionSchema>,
   ) {
+    // Reject retired manual form mutations with a typed 410 Gone and zero database writes.
+    if (input.decision === 'submit_quantities' || input.decision === 'restore_legacy_selection') {
+      throw apiError(
+        HttpStatus.GONE,
+        'workflow_retired',
+        'Manual quantity and legacy selection forms have been retired. Reply directly in chat to provide quantities or update your quotation.',
+      );
+    }
     await assertConversationThreadAccess(
       this.database,
       ws,
@@ -1118,70 +1069,7 @@ export class ConversationWorkflowService {
       };
     }
 
-    // 2) Restore legacy multi-line turn when explicitly requested by the user
-    if (input.decision === 'restore_legacy_selection') {
-      if (!input.legacyTurnId) {
-        throw apiError(HttpStatus.BAD_REQUEST, 'missing_legacy_turn_id', 'legacyTurnId is required to restore a historical selection.');
-      }
-      const turn = await this.database.withTenant(ws, (tx) =>
-        one<{ message_text: string }>(
-          tx,
-          sql`SELECT message_text FROM conversation_turns WHERE workspace_id = ${ws} AND thread_id = ${threadId} AND id = ${input.legacyTurnId}`,
-        ),
-      );
-      if (!turn) throw apiError(HttpStatus.NOT_FOUND, 'legacy_turn_not_found', 'Historical turn not found.');
-      const pairs = extractStructuredLineItems(turn.message_text);
-      if (pairs.length === 0) {
-        throw apiError(HttpStatus.UNPROCESSABLE_ENTITY, 'no_structured_lines', 'No SKU-quantity pairs found in that turn.');
-      }
-      const resolvedLines: Array<{
-        requirementText: string;
-        entityId: string | null;
-        itemCode: string;
-        itemTitle: string | null;
-        itemKind: 'product_variant' | 'service_offering' | 'custom_item';
-        requestedQuantity: string | null;
-        quotedQuantity: string | null;
-        unit: string | null;
-        location: string;
-        discountPct: number;
-        excluded: boolean;
-        excludedAcknowledged: boolean;
-      }> = [];
-      for (const p of pairs) {
-        const priceRes = await this.retrieval.priceOf(ws, p.sku, input.audience, { quantity: p.quantity ?? undefined });
-        const ent = 'entity' in priceRes && priceRes.entity ? priceRes.entity : null;
-        const entKind = ent && 'entityKind' in ent ? ent.entityKind : 'product_variant';
-        resolvedLines.push({
-          requirementText: `${p.sku}${p.quantity ? ` — Qty: ${p.quantity}` : ''}`,
-          entityId: ent?.entityId ?? null,
-          itemCode: ent?.code ?? p.sku,
-          itemTitle: ent?.title ?? null,
-          itemKind: entKind === 'service_offering' ? 'service_offering' : 'product_variant',
-          requestedQuantity: p.quantity,
-          quotedQuantity: p.quantity,
-          unit: p.unit,
-          location: 'default',
-          discountPct: 0,
-          excluded: false,
-          excludedAcknowledged: false,
-        });
-      }
-      const review = await this.quotations.createReview(ws, actor.userId, input.audience, {
-        threadId,
-        audience: input.audience,
-        lines: resolvedLines,
-      });
-      const workflow = await this.computeContractForReview(ws, threadId, review.id, input.audience, actor.capabilities);
-      return {
-        idempotentReplay: false,
-        receipt: { summary: `Restored all ${resolvedLines.length} lines into quote review.` },
-        review,
-        workflow,
-      };
-    }
-
-    // 3) Load target proposed action (preserving originating turn_id and case_id!)
+    // 2) Load target proposed action (preserving originating turn_id and case_id!)
     const actionRow = await this.database.withTenant(ws, (tx) =>
       one<{
         id: string;
@@ -1241,35 +1129,6 @@ export class ConversationWorkflowService {
       const depPrefix = actionRow.dependency_version.split(':')[0];
       skippedKindsForDep.add(`${actionRow.action_kind}:${depPrefix}`);
       receiptSummary = `Skipped ${actionRow.action_kind.replace(/_/g, ' ')} step (previous observations preserved).`;
-    } else if (input.decision === 'submit_quantities') {
-      if (!reviewId || !input.lineQuantities?.length) {
-        throw apiError(HttpStatus.BAD_REQUEST, 'missing_line_quantities', 'Provide at least one line quantity update.');
-      }
-      const allowedLineIds = Array.isArray(actionRow.payload_json?.lineIds)
-        ? new Set((actionRow.payload_json.lineIds as unknown[]).filter((x): x is string => typeof x === 'string'))
-        : null;
-      if (allowedLineIds && allowedLineIds.size > 0) {
-        const foreign = input.lineQuantities.find((l) => !allowedLineIds.has(l.lineId));
-        if (foreign) {
-          throw apiError(
-            HttpStatus.UNPROCESSABLE_ENTITY,
-            'workflow_line_out_of_scope',
-            'One or more submitted line IDs do not belong to the active quantity prompt.',
-          );
-        }
-      }
-      await this.quotations.patchReview(ws, actor.userId, input.audience, reviewId, {
-        expectedRevision: actionRow.revision,
-        audience: input.audience,
-        lineUpdates: input.lineQuantities.map((l) => ({
-          lineId: l.lineId,
-          quotedQuantity: l.quotedQuantity,
-          unit: l.unit,
-          excluded: l.excluded,
-          excludedAcknowledged: Boolean(l.excluded),
-        })),
-      });
-      receiptSummary = `Saved quantities for ${input.lineQuantities.length} line(s).`;
     } else if (input.decision === 'verify_stock') {
       if (!actor.capabilities.includes('stock.verify')) {
         throw apiError(HttpStatus.FORBIDDEN, 'stock_verify_denied', 'Your role does not permit updating inventory counts.');

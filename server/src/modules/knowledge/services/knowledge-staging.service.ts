@@ -1555,7 +1555,7 @@ export class KnowledgeStagingService {
             tx,
             sql`SELECT count(*)::int AS n FROM knowledge_staged_units WHERE workspace_id = ${workspaceId} AND import_id = ${importId}`,
           );
-          if (!cnt || cnt.n === 0) return 0;
+          if (!cnt || !Number.isFinite(Number(cnt.n)) || Number(cnt.n) <= 0) return 0;
           await tx.execute(sql`UPDATE knowledge_imports SET status = 'processing', stage = 'validate', processing_pct = 80, error_code = NULL, error_message = NULL, updated_at = now()
                                WHERE workspace_id = ${workspaceId} AND id = ${importId}`);
           await this.validate(tx, workspaceId, importId);

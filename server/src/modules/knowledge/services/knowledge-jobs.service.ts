@@ -71,6 +71,7 @@ export class KnowledgeJobsService implements OnApplicationShutdown {
   private currentPollMs = 1_000;
   private readonly maxIdlePollMs = 15_000;
   private running = 0;
+  private claiming = false;
   private stopping = false;
   private lastTickAtMs: number | null = null;
   private activeWorkersInProcess = false;
@@ -177,18 +178,23 @@ export class KnowledgeJobsService implements OnApplicationShutdown {
 
   /** One polling round: claim up to the free slots and run them. Exposed for tests. */
   async tick(kind?: KnowledgeJobKind): Promise<number> {
-    if (this.stopping) return 0;
+    if (this.stopping || this.claiming) return 0;
     this.lastTickAtMs = Date.now();
     const free = this.concurrency - this.running;
     if (free <= 0 || !this.database.isConfigured) return 0;
     let jobs: KnowledgeJob[];
+    this.claiming = true;
+    let runPromises: Promise<void>[];
     try {
       jobs = await this.claim(free, kind);
+      runPromises = jobs.map((job) => this.execute(job));
     } catch (error) {
       this.logger.warn({ err: error instanceof Error ? error.message : 'unknown' }, 'Knowledge job claim failed');
       return 0;
+    } finally {
+      this.claiming = false;
     }
-    await Promise.all(jobs.map((job) => this.execute(job)));
+    await Promise.all(runPromises);
     return jobs.length;
   }
 
@@ -273,27 +279,29 @@ export class KnowledgeJobsService implements OnApplicationShutdown {
   }
 
   private async claim(limit: number, kind?: KnowledgeJobKind): Promise<KnowledgeJob[]> {
+    // Lock directly on knowledge_jobs (never wrap FOR UPDATE SKIP LOCKED around
+    // a WindowAgg CTE — Postgres silently drops LockRows on subquery window plans,
+    // allowing concurrent claimers to pick and execute the same job twice).
     return withSystemWorkerContext(this.database.getDb(), (tx) =>
       q<KnowledgeJob>(
         tx,
-        sql`WITH candidate AS (
-              SELECT id,
-                     row_number() OVER (PARTITION BY workspace_id ORDER BY run_after, created_at) AS ws_rank,
-                     run_after,
-                     created_at
+        sql`WITH pick AS (
+              SELECT id
               FROM knowledge_jobs
               WHERE ((status = 'queued' AND run_after <= now())
                  OR (status = 'running' AND lease_until < now()))
                 ${kind ? sql`AND kind = ${kind}` : sql``}
+              ORDER BY run_after ASC, created_at ASC
+              LIMIT ${limit}
+              FOR UPDATE SKIP LOCKED
             )
             UPDATE knowledge_jobs j
             SET status = 'running', lease_owner = ${this.owner}, lease_until = now() + make_interval(secs => ${LEASE_SECONDS}),
                 attempts = j.attempts + 1, started_at = COALESCE(j.started_at, now())
-            WHERE j.id IN (
-              SELECT id FROM candidate
-              ORDER BY ws_rank, run_after, created_at
-              LIMIT ${limit}
-              FOR UPDATE SKIP LOCKED)
+            FROM pick
+            WHERE j.id = pick.id
+              AND ((j.status = 'queued' AND j.run_after <= now())
+                OR (j.status = 'running' AND j.lease_until < now()))
             RETURNING j.id, j.workspace_id, j.kind, j.ref_id, j.dedupe_key, j.payload, j.attempts, j.max_attempts, j.checkpoint, j.created_at,
                       (extract(epoch FROM now() - j.run_after) * 1000)::int AS queue_lag_ms`,
       ),

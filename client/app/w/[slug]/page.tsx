@@ -34,7 +34,7 @@ async function WorkspaceRootGate({
   if (UUID_RE.test(legacyThread)) {
     redirect(`/w/${encodeURIComponent(slug)}/c/${encodeURIComponent(legacyThread)}`);
   }
-  return <WorkspaceClientView />;
+  return <WorkspaceClientView key="new-chat" />;
 }
 
 export default function WorkspaceRoutePage({

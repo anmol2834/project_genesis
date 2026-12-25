@@ -48,7 +48,7 @@ function createConversationHarness(opts?: {
       id: 'aaaa1111-1111-4111-8111-111111111111',
       entityKind: 'product_variant',
       code: 'HD-100',
-      title: 'Jet Air Dryer 100',
+      title: 'Jet Air Hand Dryer 100',
       price: '8500',
       basis: 'per_unit',
       currency: 'INR',
@@ -58,7 +58,7 @@ function createConversationHarness(opts?: {
       id: 'bbbb2222-2222-4222-8222-222222222222',
       entityKind: 'product_variant',
       code: 'HD-200',
-      title: 'Compact Dryer 200',
+      title: 'Compact Hand Dryer 200',
       price: '12400',
       basis: 'per_unit',
       currency: 'INR',
@@ -68,7 +68,7 @@ function createConversationHarness(opts?: {
       id: 'cccc3333-3333-4333-8333-333333333333',
       entityKind: 'product_variant',
       code: 'HD-300',
-      title: 'Sensor Pro Dryer 300',
+      title: 'Sensor Pro Hand Dryer 300',
       price: '15900',
       basis: 'per_unit',
       currency: 'INR',
@@ -455,16 +455,7 @@ function createConversationHarness(opts?: {
       revision: 1,
       state: 'needs_quantities' as const,
       actionState: 'proposed' as const,
-      nextAction: {
-        id: 'act-1',
-        kind: 'enter_quantities' as const,
-        reason: 'quantities_needed',
-        lineIds: ['line-1'],
-        allowedChoices: ['submit_quantities'],
-        canSkip: false,
-        dependencyVersion: '1',
-        payload: {},
-      },
+      nextAction: null,
     })),
   });
 
@@ -836,7 +827,7 @@ describe('Regression & Response Pipeline Gates', () => {
       attachmentIds: [],
       requestedAudience: 'buyer',
     });
-    expect(browseTurn.result?.presentation?.catalogMode).toBe('select_for_quote');
+    expect(browseTurn.result?.presentation?.catalogMode).toBe('read_only');
     expect(browseTurn.result?.browseItems?.length).toBe(3);
 
     // 2) "Suggest one option in one sentence" -> single_sentence, catalogMode: 'none'
@@ -953,7 +944,9 @@ describe('Regression & Response Pipeline Gates', () => {
     const createdLines = h.createReviewSpy.mock.calls[0][3].lines;
     expect(createdLines).toHaveLength(2);
     expect(createdLines.map((l: { itemCode?: string | null }) => l.itemCode)).toEqual(['HD-200', 'HD-300']);
-    expect(selectTurn.result?.workflow?.state).toBe('needs_quantities');
+    // Conversational zero-picker contract: zero manual form emitted while chat asks for quantities
+    expect(selectTurn.result?.workflow?.nextAction ?? null).toBeNull();
+    expect(selectTurn.answerText).toMatch(/how many units|quantit/i);
 
     // "Resume my quote" in the same thread resumes existing review cleanly without catalog discovery
     const prevDiscoverCount = h.discoverSpy.mock.calls.length;
@@ -1075,7 +1068,7 @@ describe('Regression & Response Pipeline Gates', () => {
           items: [{ entityId: '11111111-1111-4111-8111-111111111111', code: 'company', title: 'Company Profile' }],
         },
       ),
-    ).rejects.toMatchObject({ status: 422 });
+    ).rejects.toMatchObject({ status: 410 });
 
     const h = createConversationHarness();
     await expect(

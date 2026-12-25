@@ -135,11 +135,16 @@ describe('KnowledgeStagingService view telemetry', () => {
       error_message: 'Previous upload failed.',
     });
 
-    // Missing file bytes → clean 409 reupload_required
+    // 1) Missing file bytes AND zero staged rows -> clean 409 reupload_required
+    let missingTxCall = 0;
     const dbMissing = {
-      withTenant: vi.fn(async (_ws: string, fn: (tx: unknown) => Promise<unknown>) =>
-        fn({ execute: vi.fn(async () => ({ rows: [failedRow] })) }),
-      ),
+      withTenant: vi.fn(async (_ws: string, fn: (tx: unknown) => Promise<unknown>) => {
+        missingTxCall += 1;
+        if (missingTxCall === 1) {
+          return fn({ execute: vi.fn(async () => ({ rows: [failedRow] })) });
+        }
+        return fn({ execute: vi.fn(async () => ({ rows: [{ n: 0 }] })) });
+      }),
     } as unknown as DatabaseService;
     const storageMissing = {
       getObjectBuffer: vi.fn(async () => {
@@ -156,6 +161,38 @@ describe('KnowledgeStagingService view telemetry', () => {
       status: 409,
       response: expect.objectContaining({ code: 'reupload_required' }),
     });
+
+    // 2) Missing file bytes WITH recoverable staged rows -> re-validates from staged units without requiring reupload
+    let recoverTxCall = 0;
+    const recoveredSnapshot = makeSnapshotRow({
+      status: 'needs_review',
+      stage: 'validate',
+      processing_pct: 80,
+      parse_job_status: 'succeeded',
+    });
+    const dbRecover = {
+      withTenant: vi.fn(async (_ws: string, fn: (tx: unknown) => Promise<unknown>) => {
+        recoverTxCall += 1;
+        if (recoverTxCall === 1) {
+          return fn({ execute: vi.fn(async () => ({ rows: [failedRow] })) });
+        }
+        if (recoverTxCall === 2) {
+          const steps = [[{ n: 12 }], []];
+          return fn({ execute: vi.fn(async () => ({ rows: steps.shift() ?? [] })) });
+        }
+        const viewSteps = [[recoveredSnapshot], [], [], [], [], [{ outcome: 'accepted', n: 12 }]];
+        return fn({ execute: vi.fn(async () => ({ rows: viewSteps.shift() ?? [] })) });
+      }),
+    } as unknown as DatabaseService;
+    const stagingRecover = new KnowledgeStagingService(
+      dbRecover,
+      storageMissing as never,
+      { get: vi.fn((_k: string, d: unknown) => d) } as unknown as ConfigService,
+      {} as ColumnModelService,
+    );
+    vi.spyOn(stagingRecover, 'validate').mockResolvedValueOnce(undefined as never);
+    const recoveredView = await stagingRecover.retryImport('ws-1', 'usr-1', 'imp-1');
+    expect(recoveredView.importState).toBe('needs_review');
 
     // Stored bytes exist → resets import, source version, and job to queued
     let txCalls = 0;

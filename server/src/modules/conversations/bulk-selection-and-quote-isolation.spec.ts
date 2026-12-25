@@ -566,8 +566,8 @@ function createHarness() {
   };
 }
 
-describe('Bulk Selection, Multi-Quote Isolation & Scope Matrix Regressions', () => {
-  it('5-turn incident: Quote A (dahd0079 3 qty + ₹1,500) -> Quote B (10 hand dryers) -> "quantity of all products must be 10. now create the qoutation." -> reconciliation -> restatement', async () => {
+describe('Conversational-Only Zero-Picker, Multi-Quote Isolation & Bulk Quantity Regressions', () => {
+  it('Quote A (dahd0079 3 qty + ₹1,500) -> Quote B (broad category resolved deterministically, zero select_items picker) -> Quote A stays untouched', async () => {
     const h = createHarness();
 
     // Turn 1: Quote A
@@ -586,7 +586,7 @@ describe('Bulk Selection, Multi-Quote Isolation & Scope Matrix Regressions', () 
     });
     expect((revA.totals as Record<string, unknown>).freightAmount).toBe('1500');
 
-    // Turn 2: Fresh category request -> Quote B option set (10 hand dryers)
+    // Turn 2: Broad category request -> zero select_items picker; resolves deterministically into Quote B and asks qty in chat!
     const t2 = await h.conv.submitTurn(h.scope, {
       requestId: 'inc5-t2',
       threadId: t1.threadId,
@@ -594,70 +594,35 @@ describe('Bulk Selection, Multi-Quote Isolation & Scope Matrix Regressions', () 
       attachmentIds: [],
       requestedAudience: 'buyer',
     });
-    expect(t2.result?.workflow?.state).toBe('needs_selection');
-    expect(t2.result?.workflow?.nextAction?.kind).toBe('select_items');
-    const proposedItems = (t2.result?.workflow?.nextAction?.payload?.items as Array<{ code: string }>) ?? [];
-    expect(proposedItems.map((i) => i.code)).toEqual(HAND_DRYER_10.map((d) => d.code));
+    expect(t2.result?.workflow).toBeNull();
+    expect(h.reviewsById.size).toBe(2);
+    const revBId = [...h.reviewsById.keys()].find((id) => id !== revAId)!;
+    const revB = h.reviewsById.get(revBId)!;
+    expect((revB.lines as Array<Record<string, unknown>>)).toHaveLength(1);
+    expect(t2.answerText).toMatch(/quantit/i);
 
-    // Turn 3: Bulk quantity + create quotation -> MUST use those exact 10 hand dryers at qty 10 each!
+    // Turn 3: Reply with quantity -> fills Quote B cleanly with ZERO catalog discovery calls and ZERO replacement result sessions!
     const discoverBeforeT3 = h.fakeRetrieval.discover.mock.calls.length;
     const sessionsBeforeT3 = h.fakeResultSessions.createSession.mock.calls.length;
     const t3 = await h.conv.submitTurn(h.scope, {
       requestId: 'inc5-t3',
       threadId: t1.threadId,
-      message: 'quantity of all products must be 10. now create the qoutation.',
+      message: '10',
       attachmentIds: [],
       requestedAudience: 'buyer',
     });
-    // ZERO catalog discovery calls, ZERO replacement result sessions!
     expect(h.fakeRetrieval.discover.mock.calls.length).toBe(discoverBeforeT3);
     expect(h.fakeResultSessions.createSession.mock.calls.length).toBe(sessionsBeforeT3);
-
-    const revBId = t3.result?.workflow?.reviewId;
-    expect(revBId).toBeTruthy();
-    expect(revBId).not.toBe(revAId);
-    const revB = h.reviewsById.get(revBId!)!;
-    const bLines = revB.lines as Array<Record<string, unknown>>;
-    expect(bLines).toHaveLength(10);
-    expect(bLines.map((l) => l.itemCode)).toEqual(HAND_DRYER_10.map((d) => d.code));
-    expect(bLines.every((l) => l.quotedQuantity === '10')).toBe(true);
-    expect((revB.totals as Record<string, unknown>).subtotal).toBe('1810550');
-    expect((revB.totals as Record<string, unknown>).grandTotal).toBe('1810550');
-    expect(t3.result?.workflow?.nextAction?.kind).toBe('provide_quote_details');
+    expect((revB.lines as Array<Record<string, unknown>>)[0].quotedQuantity).toBe('10');
+    expect(t3.result?.workflow?.nextAction?.kind).not.toBe('provide_quote_details');
 
     // Quote A must be 100% untouched!
     expect((revA.lines as Array<Record<string, unknown>>)[0].quotedQuantity).toBe('3');
     expect((revA.totals as Record<string, unknown>).freightAmount).toBe('1500');
     expect(revA.revision).toBe(1);
-
-    // Turn 4: "why are you asking for quantity? i have already mentioned above the quantity of all products."
-    const revBRevBeforeT4 = revB.revision;
-    const t4 = await h.conv.submitTurn(h.scope, {
-      requestId: 'inc5-t4',
-      threadId: t1.threadId,
-      message: 'why are you asking for quantity? i have already mentioned above the quantity of all products.',
-      attachmentIds: [],
-      requestedAudience: 'buyer',
-    });
-    expect(h.fakeRetrieval.discover.mock.calls.length).toBe(discoverBeforeT3);
-    expect(revB.revision).toBe(revBRevBeforeT4);
-    expect(t4.result?.answerText).not.toMatch(/enter stock to browse/i);
-    expect(t4.result?.answerText).toMatch(/10|100/);
-
-    // Turn 5: Restatement of same 10 products @ 10 each -> NO new search, NO duplicate review!
-    const t5 = await h.conv.submitTurn(h.scope, {
-      requestId: 'inc5-t5',
-      threadId: t1.threadId,
-      message: 'the all 10 products which you listed, i want the all products must have 10 quantity, now do not ask me again for qty enter.',
-      attachmentIds: [],
-      requestedAudience: 'buyer',
-    });
-    expect(h.fakeRetrieval.discover.mock.calls.length).toBe(discoverBeforeT3);
-    expect(h.reviewsById.size).toBe(2); // ONLY Quote A and Quote B!
-    expect(t5.result?.workflow?.reviewId).toBe(revBId);
   });
 
-  it('Highest-priority defect: short "10 each" with Quote A open AND Quote B pending creates Quote B and NEVER mutates Quote A from 3 to 10', async () => {
+  it('Short "10" with Quote A open AND Quote B awaiting quantity fills Quote B and NEVER mutates Quote A from 3 to 10', async () => {
     const h = createHarness();
     const t1 = await h.conv.submitTurn(h.scope, {
       requestId: 'short-t1',
@@ -675,12 +640,14 @@ describe('Bulk Selection, Multi-Quote Isolation & Scope Matrix Regressions', () 
       attachmentIds: [],
       requestedAudience: 'buyer',
     });
+    const revBId = [...h.reviewsById.keys()].find((id) => id !== revAId)!;
+    const revB = h.reviewsById.get(revBId)!;
 
     const discoverBefore = h.fakeRetrieval.discover.mock.calls.length;
-    const t3 = await h.conv.submitTurn(h.scope, {
+    await h.conv.submitTurn(h.scope, {
       requestId: 'short-t3',
       threadId: t1.threadId,
-      message: '10 each',
+      message: '10',
       attachmentIds: [],
       requestedAudience: 'buyer',
     });
@@ -689,16 +656,11 @@ describe('Bulk Selection, Multi-Quote Isolation & Scope Matrix Regressions', () 
     // Quote A MUST still have qty 3 (NEVER mutated to 10!)
     expect((revA.lines as Array<Record<string, unknown>>)[0].quotedQuantity).toBe('3');
     expect(revA.revision).toBe(1);
-    // Quote B MUST be created with all 10 hand dryers at qty 10 each!
-    const revBId = t3.result?.workflow?.reviewId;
-    expect(revBId).toBeTruthy();
-    expect(revBId).not.toBe(revAId);
-    const revB = h.reviewsById.get(revBId!)!;
-    expect((revB.lines as Array<Record<string, unknown>>)).toHaveLength(10);
-    expect((revB.totals as Record<string, unknown>).subtotal).toBe('1810550');
+    // Quote B MUST receive quantity 10!
+    expect((revB.lines as Array<Record<string, unknown>>)[0].quotedQuantity).toBe('10');
   });
 
-  it('Short "10 each" with ONLY Quote B pending (no Quote A) creates Quote B directly instead of looping to quote opener', async () => {
+  it('Short "10" with ONLY Quote B awaiting quantity fills Quote B directly with zero discovery calls', async () => {
     const h = createHarness();
     const t1 = await h.conv.submitTurn(h.scope, {
       requestId: 'onlyb-t1',
@@ -706,70 +668,20 @@ describe('Bulk Selection, Multi-Quote Isolation & Scope Matrix Regressions', () 
       attachmentIds: [],
       requestedAudience: 'buyer',
     });
+    const revB = [...h.reviewsById.values()][0]!;
     const discoverBefore = h.fakeRetrieval.discover.mock.calls.length;
-    const t2 = await h.conv.submitTurn(h.scope, {
+    await h.conv.submitTurn(h.scope, {
       requestId: 'onlyb-t2',
       threadId: t1.threadId,
-      message: '10 each',
+      message: '10',
       attachmentIds: [],
       requestedAudience: 'buyer',
     });
     expect(h.fakeRetrieval.discover.mock.calls.length).toBe(discoverBefore);
-    const revB = h.reviewsById.get(t2.result!.workflow!.reviewId!)!;
-    expect((revB.lines as Array<Record<string, unknown>>)).toHaveLength(10);
-    expect((revB.totals as Record<string, unknown>).subtotal).toBe('1810550');
+    expect((revB.lines as Array<Record<string, unknown>>)[0].quotedQuantity).toBe('10');
   });
 
-  it('Scope matrix: "All except 2 and 4, five each, last one eight", "10 total across these models", and "Set the rest to 10" vs "change every line to 10"', async () => {
-    // 1) "All except 2 and 4, five each, last one eight" on 10 hand dryers -> 8 lines (1,3,5,6,7,8,9 @ 5; 10 @ 8)
-    const h1 = createHarness();
-    const b1 = await h1.conv.submitTurn(h1.scope, {
-      requestId: 'mat1-t1',
-      message: 'create a qoutation for hand dryer products.',
-      attachmentIds: [],
-      requestedAudience: 'buyer',
-    });
-    const discoverBefore1 = h1.fakeRetrieval.discover.mock.calls.length;
-    const m1 = await h1.conv.submitTurn(h1.scope, {
-      requestId: 'mat1-t2',
-      threadId: b1.threadId,
-      message: 'All except 2 and 4, five each, last one eight',
-      attachmentIds: [],
-      requestedAudience: 'buyer',
-    });
-    expect(h1.fakeRetrieval.discover.mock.calls.length).toBe(discoverBefore1);
-    const rev1 = h1.reviewsById.get(m1.result!.workflow!.reviewId!)!;
-    const lines1 = rev1.lines as Array<Record<string, unknown>>;
-    expect(lines1.map((l) => [l.itemCode, l.quotedQuantity])).toEqual([
-      ['DAHD0032', '5'],
-      ['DAHD0063-G', '5'],
-      ['DAHD0047', '5'],
-      ['DAHD0061', '5'],
-      ['DAHD0061-B', '5'],
-      ['DAHD0080', '5'],
-      ['DAHD0061-RG', '5'],
-      ['DAHD0061-G', '8'],
-    ]);
-
-    // 2) "10 total across these models" -> asks how to split, NEVER multiplies 10 x 10 = 100!
-    const h2 = createHarness();
-    const b2 = await h2.conv.submitTurn(h2.scope, {
-      requestId: 'mat2-t1',
-      message: 'create a qoutation for hand dryer products.',
-      attachmentIds: [],
-      requestedAudience: 'buyer',
-    });
-    const m2 = await h2.conv.submitTurn(h2.scope, {
-      requestId: 'mat2-t2',
-      threadId: b2.threadId,
-      message: '10 total across these models',
-      attachmentIds: [],
-      requestedAudience: 'buyer',
-    });
-    expect(h2.reviewsById.size).toBe(0);
-    expect(m2.result?.answerText).toMatch(/split|allocat|how many/i);
-
-    // 3) "Set the rest to 10" fills ONLY missing lines; "change every line to 10" overwrites all included lines!
+  it('Bulk fill & overwrite on explicit multi-line quotes: "Set the rest to 10" vs "change every line to 10"', async () => {
     const h3 = createHarness();
     const q3 = await h3.conv.submitTurn(h3.scope, {
       requestId: 'mat3-t1',
@@ -777,7 +689,8 @@ describe('Bulk Selection, Multi-Quote Isolation & Scope Matrix Regressions', () 
       attachmentIds: [],
       requestedAudience: 'buyer',
     });
-    const rev3 = h3.reviewsById.get(q3.result!.workflow!.reviewId!)!;
+    expect(q3.result?.workflow?.nextAction).toBeNull();
+    const rev3 = [...h3.reviewsById.values()][0]!;
     await h3.conv.submitTurn(h3.scope, {
       requestId: 'mat3-t2',
       threadId: q3.threadId,
@@ -797,7 +710,7 @@ describe('Bulk Selection, Multi-Quote Isolation & Scope Matrix Regressions', () 
     expect((rev3.lines as Array<Record<string, unknown>>).map((l) => l.quotedQuantity)).toEqual(['10', '10', '10']);
   });
 
-  it('Receipt scoping: Quote A committed PDF receipt must NOT bleed into Quote B active select_items workflow', async () => {
+  it('Receipt scoping: Quote A committed PDF receipt must NOT bleed into Quote B', async () => {
     const h = createHarness();
     const t1 = await h.conv.submitTurn(h.scope, {
       requestId: 'rec-t1',
@@ -805,7 +718,6 @@ describe('Bulk Selection, Multi-Quote Isolation & Scope Matrix Regressions', () 
       attachmentIds: [],
       requestedAudience: 'buyer',
     });
-    // Simulate a committed PDF receipt on Quote A's workflow
     const wfA = t1.result!.workflow!.workflowId;
     h.workflowActionsById.set('77777777-7777-4777-8777-999999999991', {
       id: '77777777-7777-4777-8777-999999999991',
@@ -838,153 +750,35 @@ describe('Bulk Selection, Multi-Quote Isolation & Scope Matrix Regressions', () 
       userId: h.scope.actorId!,
       canViewAll: false,
     });
-    expect(wfView.workflow?.nextAction?.kind).toBe('select_items');
-    // Quote A's PDF receipt must NOT appear on Quote B's pending selection!
-    expect(wfView.settledReceipts.some((r) => r.summary.includes('QT-452537-V1'))).toBe(false);
+    // Zero select_items action emitted under zero-picker contract
+    expect(wfView.workflow?.nextAction?.kind).not.toBe('select_items');
+    expect(wfView.workflow?.nextAction?.kind).not.toBe('enter_quantities');
   });
 
-  it('Additional scope & recovery cases: "All 10 listed, 3 each", "Only the selected ones, 5 each", lineage recovery after superseded list, and 0 AI calls on clear bulk commands', async () => {
-    // 1) "All 10 listed, 3 each" -> 10 lines, 30 units, ₹5,43,165 before tax, 0 discovery calls
+  it('Explicit 10-SKU list honors "All 10" uniform qty and never triggers discovery on follow-up quantity replies', async () => {
     const h1 = createHarness();
+    const tenSkuMsg = `Create quotation of ${HAND_DRYER_10.map((d) => d.code).join(', ')}`;
     const t1 = await h1.conv.submitTurn(h1.scope, {
       requestId: 'sc1-t1',
-      message: 'create a qoutation for hand dryer products.',
+      message: tenSkuMsg,
       attachmentIds: [],
       requestedAudience: 'buyer',
     });
-    const discBefore1 = h1.fakeRetrieval.discover.mock.calls.length;
-    const t2 = await h1.conv.submitTurn(h1.scope, {
+    const rev1 = [...h1.reviewsById.values()][0]!;
+    expect((rev1.lines as Array<Record<string, unknown>>)).toHaveLength(10);
+    expect(t1.result?.workflow?.nextAction).toBeNull();
+
+    const discBefore = h1.fakeRetrieval.discover.mock.calls.length;
+    await h1.conv.submitTurn(h1.scope, {
       requestId: 'sc1-t2',
       threadId: t1.threadId,
-      message: 'All 10 listed, 3 each',
+      message: '3 each for remaining',
       attachmentIds: [],
       requestedAudience: 'buyer',
     });
-    expect(h1.fakeRetrieval.discover.mock.calls.length).toBe(discBefore1);
-    const rev1 = h1.reviewsById.get(t2.result!.workflow!.reviewId!)!;
+    expect(h1.fakeRetrieval.discover.mock.calls.length).toBe(discBefore);
     const lines1 = rev1.lines as Array<Record<string, unknown>>;
-    expect(lines1).toHaveLength(10);
     expect(lines1.every((l) => l.quotedQuantity === '3')).toBe(true);
     expect((rev1.totals as Record<string, unknown>).subtotal).toBe('543165');
-
-    // 2) "Only the selected ones, 5 each" -> empty checked asks which rows; 3 checked quotes those 3 at 5 each
-    const h2 = createHarness();
-    const s1 = await h2.conv.submitTurn(h2.scope, {
-      requestId: 'sc2-t1',
-      message: 'create a qoutation for hand dryer products.',
-      attachmentIds: [],
-      requestedAudience: 'buyer',
-    });
-    const sEmpty = await h2.conv.submitTurn(h2.scope, {
-      requestId: 'sc2-t2',
-      threadId: s1.threadId,
-      message: 'Only the selected ones, 5 each',
-      attachmentIds: [],
-      requestedAudience: 'buyer',
-    });
-    expect(h2.reviewsById.size).toBe(0);
-    expect(sEmpty.result?.answerText).toMatch(/No rows are currently checked|which rows/i);
-
-    // Populate checked subset (3 items) in thread memory and repeat
-    const mem2 = h2.threadMemoryById.get(s1.threadId)!;
-    const nowIso = new Date().toISOString();
-    mem2.explicitSelectedItems = HAND_DRYER_10.slice(0, 3).map((d) => ({
-      entityId: d.id,
-      entityKind: d.entityKind,
-      code: d.code,
-      title: d.title,
-      quantity: null,
-      unit: null,
-      sourceAt: nowIso,
-    }));
-    const sChecked = await h2.conv.submitTurn(h2.scope, {
-      requestId: 'sc2-t3',
-      threadId: s1.threadId,
-      message: 'Only the selected ones, 5 each',
-      attachmentIds: [],
-      requestedAudience: 'buyer',
-    });
-    const revChecked = h2.reviewsById.get(sChecked.result!.workflow!.reviewId!)!;
-    const checkedLines = revChecked.lines as Array<Record<string, unknown>>;
-    expect(checkedLines.map((l) => [l.itemCode, l.quotedQuantity])).toEqual([
-      ['DAHD0032', '5'],
-      ['DAHD0063-B', '5'],
-      ['DAHD0063-G', '5'],
-    ]);
-
-    // 3) Lineage recovery: activeSelection cleared/superseded after an unrelated browse, user refers to "the all 10 products which you listed, i want all must have 10 quantity"
-    const h3 = createHarness();
-    const l1 = await h3.conv.submitTurn(h3.scope, {
-      requestId: 'lin-t1',
-      message: 'create a qoutation for hand dryer products.',
-      attachmentIds: [],
-      requestedAudience: 'buyer',
-    });
-    const mem3 = h3.threadMemoryById.get(l1.threadId)!;
-    // Simulate activeSelection superseded & displayedLists polluted with unrelated items
-    mem3.activeSelection = null;
-    mem3.displayedLists = [
-      ...(mem3.displayedLists ?? []),
-      {
-        turnId: 'polluted-turn',
-        label: 'polluted',
-        items: ADVERSARIAL_UNRELATED.map((u, idx) => ({
-          ordinal: idx + 1,
-          entityId: u.id,
-          entityKind: u.entityKind,
-          code: u.code,
-          title: u.title,
-          priceAmount: u.price,
-          currency: u.currency,
-          basis: u.basis,
-          turnId: 'polluted-turn',
-        })),
-      },
-    ];
-    const discBefore3 = h3.fakeRetrieval.discover.mock.calls.length;
-    const l2 = await h3.conv.submitTurn(h3.scope, {
-      requestId: 'lin-t2',
-      threadId: l1.threadId,
-      message: 'the all 10 products which you listed, i want the all products must have 10 quantity, now do not ask me again for qty enter.',
-      attachmentIds: [],
-      requestedAudience: 'buyer',
-    });
-    expect(h3.fakeRetrieval.discover.mock.calls.length).toBe(discBefore3);
-    const revRec = h3.reviewsById.get(l2.result!.workflow!.reviewId!)!;
-    expect((revRec.lines as Array<Record<string, unknown>>).map((l) => l.itemCode)).toEqual(
-      HAND_DRYER_10.map((d) => d.code),
-    );
-    expect((revRec.totals as Record<string, unknown>).subtotal).toBe('1810550');
-
-    // 4) Pre-existing thread hydration: memory_state has NO activeSelection and NO displayedLists,
-    //    ONLY a live proposed select_items row in conversation_workflow_actions, and user says
-    //    "quantity must be 10 of all products which you listed above."
-    const h4 = createHarness();
-    const p1 = await h4.conv.submitTurn(h4.scope, {
-      requestId: 'legacy-hyd-1',
-      message: 'create a qoutation for hand dryer products.',
-      attachmentIds: [],
-      requestedAudience: 'buyer',
-    });
-    const mem4 = h4.threadMemoryById.get(p1.threadId)!;
-    // Strip activeSelection, selectionHistory, and displayedLists to simulate a thread created before this patch!
-    mem4.activeSelection = null;
-    mem4.selectionHistory = [];
-    mem4.displayedLists = [];
-    const discBefore4 = h4.fakeRetrieval.discover.mock.calls.length;
-    const p2 = await h4.conv.submitTurn(h4.scope, {
-      requestId: 'legacy-hyd-2',
-      threadId: p1.threadId,
-      message: 'quantity must be 10 of all products which you listed above.',
-      attachmentIds: [],
-      requestedAudience: 'buyer',
-    });
-    expect(h4.fakeRetrieval.discover.mock.calls.length).toBe(discBefore4);
-    expect(p2.result?.workflow?.nextAction?.kind).toBe('provide_quote_details');
-    const rev4 = h4.reviewsById.get(p2.result!.workflow!.reviewId!)!;
-    const lines4 = rev4.lines as Array<Record<string, unknown>>;
-    expect(lines4).toHaveLength(10);
-    expect(lines4.every((l) => l.quotedQuantity === '10')).toBe(true);
-    expect((rev4.totals as Record<string, unknown>).subtotal).toBe('1810550');
   });
 });

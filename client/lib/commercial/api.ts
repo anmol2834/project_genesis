@@ -58,12 +58,59 @@ export interface QuoteReviewSummary {
   created_at: string;
 }
 
+export interface QuoteCustomField {
+  id: string;
+  label: string;
+  value: string;
+  placement: "header" | "buyer" | "summary" | "footer";
+}
+
+export interface QuoteHiddenSections {
+  sellerHeader?: boolean;
+  greeting?: boolean;
+  buyerBlock?: boolean;
+  skuCodes?: boolean;
+  stockColumn?: boolean;
+  discountColumn?: boolean;
+  shipTo?: boolean;
+  terms?: boolean;
+  notes?: boolean;
+  signatory?: boolean;
+  footer?: boolean;
+}
+
+export interface QuoteDocumentConfig {
+  documentTitle?: string | null;
+  greetingText?: string | null;
+  quoteDate?: string | null;
+  referenceCode?: string | null;
+  sellerOverrides?: {
+    legalName?: string | null;
+    address?: string | null;
+    email?: string | null;
+    phone?: string | null;
+    website?: string | null;
+    taxId?: string | null;
+  } | null;
+  taxOverride?: {
+    enabled?: boolean;
+    label?: string | null;
+    ratePct?: number | null;
+    inclusive?: boolean;
+  } | null;
+  customFields?: QuoteCustomField[];
+  hiddenSections?: QuoteHiddenSections;
+}
+
 export interface CommercialTotalsView {
   currency: string | null;
   mixedCurrencies?: string[];
   grossSubtotal?: string | null;
   subtotal: string | null;
   discountTotal: string | null;
+  orderDiscountMode?: "none" | "percent" | "fixed";
+  orderDiscountPct?: string | null;
+  orderDiscountAmount?: string | null;
   freightMode?: string | null;
   freightAmount?: string | null;
   freightLabel?: string | null;
@@ -117,6 +164,7 @@ export interface QuoteReviewLineView {
   overrideReason: string | null;
   gapReason: string | null;
   status: "verified" | "conditional" | "needs_decision" | "excluded" | "unresolved";
+  metadata?: Record<string, unknown>;
 }
 
 export interface QuoteReviewDetail {
@@ -155,6 +203,19 @@ export interface QuoteReviewDetail {
     deliveryTerms?: string;
     warrantyTerms?: string;
     notes?: string;
+    freightCharge?: {
+      mode: "included" | "chargeable" | "waived" | "inapplicable" | "unresolved";
+      amount?: string | null;
+      currency?: string | null;
+      label?: string | null;
+      taxable?: boolean;
+      payer?: "buyer" | "seller";
+    };
+    orderDiscount?: {
+      mode: "none" | "percent" | "fixed";
+      value: string;
+    };
+    documentConfig?: QuoteDocumentConfig | null;
   };
   unresolvedDecisions: UnresolvedDecisionView[];
   totals: CommercialTotalsView;
@@ -488,27 +549,66 @@ export function patchQuoteReview(
     buyerName?: string | null;
     buyerScope?: string | null;
     buyerDetails?: Record<string, string | null | undefined>;
+    currency?: string | null;
     templateId?: string;
     sellerLogoSkipped?: boolean;
     sellerLogoAssetId?: string | null;
     locale?: string;
     cancel?: boolean;
+    freightCharge?: {
+      mode: "included" | "chargeable" | "waived" | "inapplicable" | "unresolved";
+      amount?: string | null;
+      currency?: string | null;
+      label?: string | null;
+      taxable?: boolean;
+      payer?: "buyer" | "seller";
+    } | null;
+    orderDiscount?: {
+      mode: "none" | "percent" | "fixed";
+      value: string;
+    } | null;
+    documentConfig?: QuoteDocumentConfig | null;
     terms?: {
       validityDays?: number;
       paymentTerms?: string;
       deliveryTerms?: string;
       warrantyTerms?: string;
       notes?: string;
+      documentConfig?: QuoteDocumentConfig | null;
     };
     lineUpdates?: Array<{
       lineId: string;
       entityId?: string | null;
+      ordinal?: number;
+      itemTitle?: string;
+      itemCode?: string | null;
+      description?: string | null;
       quotedQuantity?: string | null;
       unit?: string | null;
+      unitPriceOverride?: string | null;
+      currencyOverride?: string | null;
+      stockStatus?: string;
       location?: string;
       siteName?: string | null;
       shortfallResolution?: "partial" | "alternative" | "other_location" | "lead_time" | "defer" | null;
       discountPct?: number;
+      excluded?: boolean;
+      excludedAcknowledged?: boolean;
+      overrideReason?: string | null;
+    }>;
+    addLines?: Array<{
+      requirementText: string;
+      entityId?: string | null;
+      itemCode?: string | null;
+      itemTitle?: string | null;
+      itemKind?: "product_variant" | "service_offering" | "custom_item";
+      requestedQuantity?: string | null;
+      quotedQuantity?: string | null;
+      unit?: string | null;
+      location?: string;
+      discountPct?: number;
+      unitPriceOverride?: string | null;
+      currencyOverride?: string | null;
       excluded?: boolean;
       excludedAcknowledged?: boolean;
       overrideReason?: string | null;
@@ -684,38 +784,6 @@ export function getThreadWorkflow(
   );
 }
 
-export function startQuoteFromSelection(
-  workspaceId: string,
-  threadId: string,
-  input: {
-    audience: Audience;
-    buyerName?: string | null;
-    actionId?: string;
-    expectedRevision?: number;
-    items: Array<{
-      entityId: string;
-      code?: string | null;
-      title?: string | null;
-      quantity?: string | null;
-      unit?: string | null;
-    }>;
-  },
-): Promise<{
-  review: QuoteReviewDetail;
-  workflow: import("@/lib/conversations/api").WorkflowInteractionContract;
-}> {
-  return apiRequest(
-    `/workspaces/${encodeURIComponent(workspaceId)}/conversations/threads/${encodeURIComponent(threadId)}/workflow/start-quote`,
-    {
-      method: "POST",
-      body: JSON.stringify({
-        ...input,
-        idempotencyKey: randomKey("startq"),
-      }),
-    },
-  );
-}
-
 export function commitWorkflowAction(
   workspaceId: string,
   threadId: string,
@@ -725,12 +793,9 @@ export function commitWorkflowAction(
     audience: Audience;
     decision:
     | "skip"
-    | "submit_quantities"
     | "verify_stock"
     | "resolve_shortfall"
-    | "update_quote_details"
-    | "restore_legacy_selection";
-    lineQuantities?: Array<{ lineId: string; quotedQuantity?: string | null; unit?: string | null; excluded?: boolean }>;
+    | "update_quote_details";
     stockUpdates?: Array<{
       entityId: string;
       quantity: string;

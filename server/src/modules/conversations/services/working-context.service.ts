@@ -161,7 +161,20 @@ export function pruneExpiredMemoryState(
 
   const hasAnyLiveFocus = Boolean(activeReviewLive || activeSelection || displayedLists.length > 0 || recentTurns.length > 0);
 
+  // Per-case independent 24-hour UTC pruning: each case expires strictly at its own openedAt + 24h!
+  const cases = (memory.cases ?? []).map((c) => {
+    const live = c.status !== 'expired' && isWithinRolling24Hours(c.openedAt, nowUtc, c.expiresAt);
+    if (!live && c.status !== 'expired') droppedCount += 1;
+    return live ? c : { ...c, status: 'expired' as const };
+  });
+  const liveCaseIds = new Set(cases.filter((c) => c.status !== 'expired').map((c) => c.caseId));
+  const focusedCaseId =
+    memory.focusedCaseId && liveCaseIds.has(memory.focusedCaseId) ? memory.focusedCaseId : null;
+
   const pruned: ThreadMemoryState = {
+    ...(cases.length > 0 ? { cases } : {}),
+    focusedCaseId,
+    ...(memory.undoSnapshots && Object.keys(memory.undoSnapshots).length > 0 ? { undoSnapshots: memory.undoSnapshots } : {}),
     ...(displayedLists.length > 0 ? { displayedLists } : {}),
     activeSelection,
     ...(selectionHistory.length > 0 ? { selectionHistory } : {}),

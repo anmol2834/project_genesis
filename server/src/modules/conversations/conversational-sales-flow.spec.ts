@@ -762,9 +762,9 @@ describe('Conversational Sales Flow & Evidence-First Matching Regressions', () =
     expect(bd.address).toContain('No.176');
     expect(bd.address).toContain('600060');
     expect((rev.totals as Record<string, string>).subtotal).toBe('470000');
-    // Only missing field is client phone
-    expect(t4.result?.workflow?.nextAction?.kind).toBe('provide_quote_details');
-    expect(t4.result?.workflow?.nextAction?.payload?.missingFields).toEqual(['phone']);
+    // Phone is optional for private drafts under the conversational-only contract
+    expect(t4.result?.workflow?.nextAction?.kind).toBe('review_quote');
+    expect(t4.result?.workflow?.state).toBe('review_ready');
     expect(t4.answerText).toContain('4,70,000');
     // Buyer/address PII must NOT leak into catalog search query
     const discoverQuery = String(h.fakeRetrieval.discover.mock.calls[0]?.[1]?.query ?? '');
@@ -910,9 +910,11 @@ describe('Conversational Sales Flow & Evidence-First Matching Regressions', () =
       requestedAudience: 'buyer',
     });
     expect(follow.result?.task).toBe('start_or_resume_quote');
-    expect(follow.result?.workflow?.reviewId).toBeTruthy();
-    const rev2 = h2.reviewsById.get(follow.result!.workflow!.reviewId!)!;
+    expect(follow.result?.workflow).toBeNull();
+    expect(h2.reviewsById.size).toBe(1);
+    const rev2 = [...h2.reviewsById.values()][0]!;
     expect((rev2.lines as Array<Record<string, unknown>>)[0].itemCode).toBe('DSDR0100');
+    expect(follow.answerText).toMatch(/quantit/i);
   });
 
   it('RFQ multi-demand cell ("AX-01 and BX-02 each 10 quantities") & shared row qty ("AX-01 + BX-02" with Qty 20 NEVER copied to both)', async () => {
@@ -1094,7 +1096,7 @@ describe('Conversational Sales Flow & Evidence-First Matching Regressions', () =
       },
     });
 
-    // 1) Injecting an entityId NOT in the select_items action allowlist must fail with 422!
+    // Retired manual picker endpoints return HTTP 410 Gone with zero reviews created!
     await expect(
       h.workflows.startQuoteFromSelection(h.scope.workspaceId, actor, threadId, {
         audience: 'buyer',
@@ -1110,26 +1112,26 @@ describe('Conversational Sales Flow & Evidence-First Matching Regressions', () =
           },
         ],
       }),
-    ).rejects.toMatchObject({ status: 422 });
+    ).rejects.toMatchObject({ status: 410 });
     expect(h.fakeQuotations.createReview).not.toHaveBeenCalled();
 
-    // 2) Legitimate first submission succeeds; competing second tab submission gets 409 without creating a 2nd review!
-    const first = await h.workflows.startQuoteFromSelection(h.scope.workspaceId, actor, threadId, {
-      audience: 'buyer',
-      actionId: proposed.id,
-      expectedRevision: 1,
-      idempotencyKey: 'sec-claim-1',
-      items: [
-        {
-          entityId: DEFAULT_CATALOG[0].id,
-          code: DEFAULT_CATALOG[0].code,
-          title: DEFAULT_CATALOG[0].title,
-          quantity: '200',
-        },
-      ],
-    });
-    expect(first.review.id).toBeTruthy();
-    expect(h.fakeQuotations.createReview).toHaveBeenCalledTimes(1);
+    await expect(
+      h.workflows.startQuoteFromSelection(h.scope.workspaceId, actor, threadId, {
+        audience: 'buyer',
+        actionId: proposed.id,
+        expectedRevision: 1,
+        idempotencyKey: 'sec-claim-1',
+        items: [
+          {
+            entityId: DEFAULT_CATALOG[0].id,
+            code: DEFAULT_CATALOG[0].code,
+            title: DEFAULT_CATALOG[0].title,
+            quantity: '200',
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ status: 410 });
+    expect(h.fakeQuotations.createReview).not.toHaveBeenCalled();
 
     await expect(
       h.workflows.startQuoteFromSelection(h.scope.workspaceId, actor, threadId, {
@@ -1146,8 +1148,8 @@ describe('Conversational Sales Flow & Evidence-First Matching Regressions', () =
           },
         ],
       }),
-    ).rejects.toMatchObject({ status: 409 });
-    expect(h.fakeQuotations.createReview).toHaveBeenCalledTimes(1);
+    ).rejects.toMatchObject({ status: 410 });
+    expect(h.fakeQuotations.createReview).not.toHaveBeenCalled();
   });
 
   it('Task switching & quote continuity: remove_item, unrelated email draft, then continue my quote preserves active review', async () => {

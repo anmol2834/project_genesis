@@ -24,7 +24,8 @@ export type InventoryClassification =
   | 'spare_parts'
   | 'raw_material'
   | 'consumable'
-  | 'service_contract';
+  | 'service_contract'
+  | 'non_sellable';
 
 export type FieldType =
   | 'identifier' // exact string, leading zeros kept, never numeric
@@ -235,12 +236,37 @@ export function isSensitiveHeader(header: string): boolean {
 export function inferInventoryClassification(value: string | undefined | null): InventoryClassification | null {
   const v = normalizeHeader(value ?? '');
   if (!v) return null;
+  if (/\b(non\s*sellable|accounting|adjustment|discount\s*line|migration)\b/.test(v)) return 'non_sellable';
   if (/\b(finished\s*goods?|fg|finish\s*goods?)\b/.test(v)) return 'finished_goods';
-  if (/\b(spare\s*parts?|spares?|component|components|accessory|accessories)\b/.test(v)) return 'spare_parts';
+  // Keep "accessories" distinct from spare parts: categories like
+  // "Hotel Bathroom Accessories" or "Bathroom Accessories" are sellable finished lines.
+  if (/\b(spare\s*parts?|spares?|replacement\s*parts?|components?|sub[\s-]?assembl(?:y|ies))\b/.test(v)) return 'spare_parts';
   if (/\b(raw\s*materials?|rm|ingot|sheet|coil)\b/.test(v)) return 'raw_material';
   if (/\b(consumables?|packaging)\b/.test(v)) return 'consumable';
-  if (/\b(amc|annual\s*maintenance|retainer|service\s*contract)\b/.test(v)) return 'service_contract';
+  if (/\b(amc|annual\s*maintenance|retainer|service\s*contract|service\s*items?)\b/.test(v)) return 'service_contract';
   return null;
+}
+
+/** Semantic classification of accounting/metadata spreadsheet rows (never hardcoded tenant SKUs). */
+export function isAccountingNonSellableRow(
+  title: string | null | undefined,
+  code: string | null | undefined,
+  hasPriceObservation: boolean,
+): boolean {
+  const t = (title ?? '').trim().toLowerCase();
+  const c = (code ?? '').trim().toLowerCase();
+  if (!t) return false;
+  if (
+    /^(?:discount|discounts|subtotal|sub[\s-]?total|grand\s+total|total|tax|gst|cgst|sgst|igst|vat|rounding|round\s+off|adjustment|misc\s+adjustment|opening\s+balance|migration|header|summary)$/i.test(
+      t,
+    )
+  ) {
+    return true;
+  }
+  if (!hasPriceObservation && /^(?:mig|adj|disc|tax)[-_]?\d+$/i.test(c) && t.length <= 24) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -260,10 +286,10 @@ export function normalizeHeader(value: string): string {
 export function rowCatalogKind(value: string | undefined | null): CatalogKind | null {
   const v = normalizeHeader(value ?? '');
   if (!v) return null;
-  if (/^(product|products|goods|item|items|sku|part|parts|equipment|hardware|unit|finished goods?|spare parts?|raw materials?|consumables?)$/.test(v)) {
+  if (/^(product|products|goods|item|items|sku|part|parts|equipment|hardware|unit|finished goods?|finish goods?|spare parts?|raw materials?|consumables?)$/.test(v)) {
     return 'product';
   }
-  if (/^(service|services|labour|labor|amc|work|installation|commissioning|maintenance|consulting|retainer|visit|repair)$/.test(v)) {
+  if (/^(service|services|service items?|labour|labor|amc|work|installation|commissioning|maintenance|consulting|retainer|visit|repair)$/.test(v)) {
     return 'service';
   }
   return null;

@@ -123,6 +123,8 @@ interface WorkspaceShellContextValue {
 
   showToast: (message: string) => void;
   askAiInWorkspace: (prompt: string) => void;
+  newChatNonce: number;
+  startNewChat: () => void;
   registerChatHandlers: (handlers: RegisteredChatHandlers | null) => void;
   handleSignOut: () => Promise<void>;
 }
@@ -221,6 +223,7 @@ export function WorkspaceShellProvider({
   const [mobileInspectorOpen, setMobileInspectorOpen] = React.useState(false);
 
   const [activeView, setActiveView] = React.useState<CenterViewMode>("chat");
+  const [newChatNonce, setNewChatNonce] = React.useState(0);
 
   // The library shows this workspace's real knowledge sources (never demo
   // data), plus files attached to chat during this visit.
@@ -616,12 +619,12 @@ export function WorkspaceShellProvider({
       redirectToRequiredUpload();
       return;
     }
+    setActiveView("chat");
+    setNewChatNonce((n) => n + 1);
     if (pathname !== baseRoute) {
       router.push(baseRoute);
-      return;
     }
-    executeIntentOrQueue({ type: "new-chat" });
-  }, [baseRoute, executeIntentOrQueue, isWorkspaceUnlocked, pathname, redirectToRequiredUpload, router]);
+  }, [baseRoute, isWorkspaceUnlocked, pathname, redirectToRequiredUpload, router]);
 
   const handleSelectThread = React.useCallback(
     (thread: ChatThreadSummary) => {
@@ -811,6 +814,8 @@ export function WorkspaceShellProvider({
       setHelpOpen,
       showToast,
       askAiInWorkspace,
+      newChatNonce,
+      startNewChat: handleSidebarNewChat,
       registerChatHandlers,
       handleSignOut,
     }),
@@ -856,6 +861,8 @@ export function WorkspaceShellProvider({
       helpOpen,
       showToast,
       askAiInWorkspace,
+      newChatNonce,
+      handleSidebarNewChat,
       registerChatHandlers,
       handleSignOut,
     ]

@@ -3,7 +3,7 @@
 import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { motion } from "motion/react";
 import { ArrowRight } from "lucide-react";
 import { AuthSplitShell } from "./AuthSplitShell";
@@ -25,12 +25,11 @@ import {
   ApiClientError,
   buildLoginUrl,
   confirmSignUp,
-  fetchAuthConfig,
   passwordSignIn,
   passwordSignUp,
   resendSignUpCode,
 } from "@/lib/api/client";
-import { workspaceQueryKeys } from "@/lib/query/query-client";
+import { useAuthConfig } from "./useAuthConfig";
 import { postSignInPath } from "./workspace-setup";
 import styles from "./AuthLayout.module.scss";
 
@@ -58,25 +57,28 @@ export function SignupClientView() {
   const { resending, setResending, cooldown, markSent, resetCooldown } = useResendCooldown();
   const [notice, setNotice] = React.useState<Notice>(null);
 
-  const config = useQuery({
-    queryKey: workspaceQueryKeys.authConfig(),
-    queryFn: fetchAuthConfig,
-    staleTime: 5 * 60_000,
-  });
-  const authUnavailable = config.isError || (config.data && !config.data.oidcEnabled);
-  const passwordMode = Boolean(config.data?.passwordEnabled);
-  const minLength = config.data?.passwordMinLength ?? 8;
+  const config = useAuthConfig();
+  const {
+    authUnavailable,
+    passwordMode,
+    googleEnabled,
+    configUnreachable,
+    passwordMinLength: minLength,
+  } = config;
   const trimmedEmail = email.trim().toLowerCase();
+  const effectiveNotice: Notice =
+    notice ??
+    (authUnavailable
+      ? { tone: "error", text: LOGIN_ERROR_MESSAGES.auth_unavailable }
+      : configUnreachable
+        ? { tone: "error", text: "Sign-in service is temporarily unreachable. Retrying…" }
+        : null);
 
   /** Invitations bring their own destination; everyone else sets up a workspace next. */
   const destination = (fromProvider = false) =>
     joiningExisting ? safeClientPath(explicitReturn) : fromProvider ? "/onboarding?from=signup" : "/onboarding";
 
-  const validateCommon = (): boolean => {
-    if (authUnavailable) {
-      setNotice({ tone: "error", text: LOGIN_ERROR_MESSAGES.auth_unavailable });
-      return false;
-    }
+  const validateTerms = (): boolean => {
     if (!agreedTerms) {
       setNotice({ tone: "error", text: "Please agree to the proxipilot Terms and Privacy Policy to continue." });
       return false;
@@ -84,8 +86,16 @@ export function SignupClientView() {
     return true;
   };
 
+  const validateCommon = (forProvider = false): boolean => {
+    if (authUnavailable || (forProvider && config.data && !config.data.oidcEnabled)) {
+      setNotice({ tone: "error", text: LOGIN_ERROR_MESSAGES.auth_unavailable });
+      return false;
+    }
+    return validateTerms();
+  };
+
   const continueWithProvider = (provider?: "google") => {
-    if (!validateCommon()) return;
+    if (!validateCommon(true)) return;
     if (!provider && !EMAIL_PATTERN.test(trimmedEmail)) {
       setNotice({ tone: "error", text: "Please enter a valid work email address." });
       return;
@@ -301,12 +311,12 @@ export function SignupClientView() {
             </label>
           </div>
 
-          <StatusNotice notice={notice} />
+          <StatusNotice notice={effectiveNotice} />
 
           <button
             type="submit"
             className={styles.signInPrimaryBtn}
-            disabled={busy || config.isPending}
+            disabled={busy || authUnavailable}
             aria-busy={busy}
           >
             <span>
@@ -315,7 +325,7 @@ export function SignupClientView() {
             <ArrowRight size={15} aria-hidden="true" />
           </button>
 
-          {config.data?.googleEnabled ? (
+          {googleEnabled ? (
             <button
               type="button"
               onClick={() => continueWithProvider("google")}

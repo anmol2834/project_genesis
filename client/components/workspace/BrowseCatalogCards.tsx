@@ -1,11 +1,9 @@
 "use client";
 
 import * as React from "react";
-import { Check, Eye, FileSpreadsheet, Loader2, Minus } from "lucide-react";
+import { Eye } from "lucide-react";
 import type { Audience, BrowseCatalogItemView, WorkflowInteractionContract } from "@/lib/conversations/api";
-import { startQuoteFromSelection, type QuoteReviewDetail } from "@/lib/commercial/api";
-import { describeApiError } from "@/lib/api/errors";
-import { useCan } from "./WorkspaceAccessContext";
+import type { QuoteReviewDetail } from "@/lib/commercial/api";
 
 export interface UnifiedCatalogMarkdownData {
   beforeText: string;
@@ -246,83 +244,17 @@ function formatCleanPriceParts(item: BrowseCatalogItemView): { amount: string; u
 }
 
 /**
- * Unified interactive catalog table for ProxiPilot chat replies.
- * Replaces duplicate prose/card lists with a single crisp tabular grid supporting:
- *  - Header Select-All checkbox (checked / indeterminate / unchecked) & Select All / Clear button
- *  - Click-anywhere row selection across every column
- *  - Source evidence preview & "Start quote" launch
+ * Read-only catalog table for ProxiPilot chat replies.
+ * Presents verified options with source evidence inspection and zero manual
+ * checkboxes or quote-selection controls (all quotation requests flow in chat).
  */
 export function BrowseCatalogCards({
-  workspaceId,
-  threadId,
-  audience,
   items,
   extraHeaders = [],
   extraCellsByEntityId = {},
-  disabled = false,
-  readOnly = false,
-  onQuoteStarted,
   onInspectEvidence,
-  onToast,
-  onPendingAction,
 }: BrowseCatalogCardsProps) {
-  const canReviewQuote = useCan("quotes.review");
-  const canSelect = Boolean(!readOnly && canReviewQuote && threadId);
-  const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
-  const [starting, setStarting] = React.useState(false);
-
   if (items.length === 0) return null;
-
-  const allSelected = items.length > 0 && items.every((i) => selectedIds.has(i.entityId));
-  const someSelected = selectedIds.size > 0 && !allSelected;
-
-  const toggle = (entityId: string) => {
-    if (!canSelect) return;
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(entityId)) next.delete(entityId);
-      else next.add(entityId);
-      return next;
-    });
-  };
-
-  const toggleAll = () => {
-    if (!canSelect) return;
-    if (allSelected) {
-      setSelectedIds(new Set());
-    } else {
-      setSelectedIds(new Set(items.map((i) => i.entityId)));
-    }
-  };
-
-  const handleStartQuote = async () => {
-    if (!threadId || selectedIds.size === 0 || starting || disabled) return;
-    setStarting(true);
-    onPendingAction?.({
-      label: "Preparing your quotation workflow…",
-      sublabel: "Loading selected items, pricing & stock status",
-    });
-    try {
-      const chosen = items.filter((i) => selectedIds.has(i.entityId));
-      const res = await startQuoteFromSelection(workspaceId, threadId, {
-        audience,
-        items: chosen.map((c) => ({
-          entityId: c.entityId,
-          code: c.code,
-          title: c.title,
-          unit: c.unit,
-        })),
-      });
-      setSelectedIds(new Set());
-      onQuoteStarted(res.review, res.workflow);
-      onToast(`Started quote workflow with ${chosen.length} item${chosen.length === 1 ? "" : "s"}.`);
-    } catch (err) {
-      onToast(describeApiError(err, "Could not start quotation workflow."));
-    } finally {
-      setStarting(false);
-      onPendingAction?.(null);
-    }
-  };
 
   const hasCode = items.some((i) => Boolean(i.code && i.code !== i.title));
   const hasBrand = items.some((i) => Boolean(i.brand || extraCellsByEntityId[i.entityId]?.__brand));
@@ -334,81 +266,26 @@ export function BrowseCatalogCards({
   return (
     <section
       data-testid="browse-catalog-cards"
-      aria-label="Matched catalog options table"
+      aria-label="Catalogue items table"
       className="my-2.5 w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] shadow-[0_1px_3px_rgba(15,23,42,0.05)]"
     >
-      {/* Unified Header Toolbar */}
+      {/* Read-Only Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-default)] bg-[var(--surface-sheet-header)] px-3.5 py-2">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-[11.5px] font-semibold text-[var(--text-primary)]">
-            Matched Options ({items.length})
+            Catalogue Items ({items.length})
           </span>
-          {canSelect ? (
-            <span className="text-[11px] text-[var(--text-tertiary)]">
-              {selectedIds.size > 0
-                ? `${selectedIds.size} of ${items.length} selected`
-                : "Click any row to select for quote"}
-            </span>
-          ) : null}
+          <span className="text-[11px] text-[var(--text-tertiary)]">
+            Ask in chat to prepare or update a quotation
+          </span>
         </div>
-
-        {canSelect ? (
-          <div className="flex items-center gap-2">
-            {items.length > 1 ? (
-              <button
-                type="button"
-                onClick={toggleAll}
-                data-testid="browse-select-all-btn"
-                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-indigo-400 hover:text-[var(--text-primary)]"
-              >
-                {allSelected ? "Deselect page" : "Select visible page"}
-              </button>
-            ) : null}
-            <button
-              type="button"
-              disabled={selectedIds.size === 0 || starting || disabled}
-              onClick={() => void handleStartQuote()}
-              data-testid="browse-start-quote-btn"
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--text-primary,#111827)] px-3 py-1 text-[11px] font-semibold text-[var(--surface-card,#ffffff)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {starting ? (
-                <Loader2 size={11} className="animate-spin" aria-hidden="true" />
-              ) : (
-                <FileSpreadsheet size={11} aria-hidden="true" />
-              )}
-              <span>Start quote{selectedIds.size > 0 ? ` (${selectedIds.size})` : ""}</span>
-            </button>
-          </div>
-        ) : null}
       </div>
 
-      {/* Single Responsive Interactive Data Table */}
+      {/* Read-Only Data Table */}
       <div className="w-full overflow-x-auto">
         <table className="w-full border-collapse text-left text-[0.81rem] leading-[1.45]">
           <thead className="border-b border-[var(--border-default)] bg-[var(--surface-sheet-header)] text-[0.7rem] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
             <tr>
-              {canSelect ? (
-                <th className="w-9 px-3 py-2 text-center">
-                  <button
-                    type="button"
-                    onClick={toggleAll}
-                    aria-label={allSelected ? "Deselect all options" : "Select all options"}
-                    className={`mx-auto flex h-4 w-4 items-center justify-center rounded border transition-colors ${
-                      allSelected || someSelected
-                        ? "border-indigo-600 bg-indigo-600 text-white"
-                        : "border-[var(--border-default,#cbd5e1)] bg-[var(--surface-card)] text-transparent hover:border-indigo-400"
-                    }`}
-                  >
-                    {allSelected ? (
-                      <Check size={10} strokeWidth={3} aria-hidden="true" />
-                    ) : someSelected ? (
-                      <Minus size={10} strokeWidth={3} aria-hidden="true" />
-                    ) : (
-                      <Check size={10} strokeWidth={3} aria-hidden="true" />
-                    )}
-                  </button>
-                </th>
-              ) : null}
               <th className="w-9 px-2.5 py-2 text-right font-semibold text-[var(--text-tertiary)]">#</th>
               <th className="min-w-[190px] px-3 py-2">Item</th>
               {hasCode ? <th className="whitespace-nowrap px-3 py-2">Code</th> : null}
@@ -427,7 +304,6 @@ export function BrowseCatalogCards({
           </thead>
           <tbody className="divide-y divide-[var(--border-subtle)]">
             {items.map((item, idx) => {
-              const isChecked = selectedIds.has(item.entityId);
               const price = formatCleanPriceParts(item);
               const extraMap = extraCellsByEntityId[item.entityId] ?? {};
               const brandText = item.brand || extraMap.__brand || null;
@@ -438,37 +314,8 @@ export function BrowseCatalogCards({
               return (
                 <tr
                   key={item.entityId}
-                  onClick={() => {
-                    if (typeof window !== "undefined" && window.getSelection()?.toString()) return;
-                    toggle(item.entityId);
-                  }}
-                  aria-selected={canSelect ? isChecked : undefined}
-                  className={`transition-colors ${canSelect ? "cursor-pointer" : ""} ${
-                    isChecked
-                      ? "bg-indigo-500/[0.08] hover:bg-indigo-500/[0.11]"
-                      : "hover:bg-[var(--surface-card-subtle,rgba(15,23,42,0.03))]"
-                  }`}
+                  className="transition-colors hover:bg-[var(--surface-card-subtle,rgba(15,23,42,0.03))]"
                 >
-                  {canSelect ? (
-                    <td className="px-3 py-2.5 text-center align-middle">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggle(item.entityId);
-                        }}
-                        aria-label={isChecked ? `Deselect ${item.title}` : `Select ${item.title} for quotation`}
-                        className={`mx-auto flex h-4 w-4 items-center justify-center rounded border transition-colors ${
-                          isChecked
-                            ? "border-indigo-600 bg-indigo-600 text-white"
-                            : "border-[var(--border-default,#cbd5e1)] bg-[var(--surface-card)] text-transparent hover:border-indigo-400"
-                        }`}
-                      >
-                        <Check size={10} strokeWidth={3} aria-hidden="true" />
-                      </button>
-                    </td>
-                  ) : null}
-
                   <td className="px-2.5 py-2.5 text-right font-mono text-[11px] text-[var(--text-tertiary)] tabular-nums">
                     {idx + 1}
                   </td>

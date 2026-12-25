@@ -13,12 +13,22 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { HttpStatus, Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { Decimal } from 'decimal.js';
 import { sql } from 'drizzle-orm';
 import { apiError } from '../../../common/utils/api-error.js';
 import { RequestBudget, SpanRecorder } from '../../../common/utils/request-telemetry.js';
 import { DatabaseService } from '../../../infrastructure/database/database.service.js';
 import { audit, jsonb, one, q, redact, textArray, uuidArray } from '../../knowledge/knowledge.db.js';
-import { KnowledgeRetrievalService } from '../../knowledge/services/knowledge-retrieval.service.js';
+import { KnowledgeIndexService } from '../../knowledge/services/knowledge-index.service.js';
+import { KnowledgePublicationService } from '../../knowledge/services/knowledge-publication.service.js';
+import {
+  formatWorkspaceKnowledgeProfileForPrompt,
+  KnowledgeRetrievalService,
+} from '../../knowledge/services/knowledge-retrieval.service.js';
+import {
+  parseConversationalCatalogIntake,
+  type UnresolvedCatalogCandidate,
+} from '../domain/catalog-intake-parser.js';
 import { QuotationsService } from '../../quotations/services/quotations.service.js';
 import { RfqService } from '../../rfq/services/rfq.service.js';
 import { ScheduleChatOrchestrator } from '../../schedules/services/schedule-chat-orchestrator.js';
@@ -32,8 +42,10 @@ import type {
   ConversationActorScope,
   ConversationChannel,
   DisplayedItemMemory,
+  ReviewUndoSnapshot,
   SuggestedAction,
   ThreadArtifactMemory,
+  ThreadCasePointer,
   ThreadMemoryState,
   TrustedScope,
   TurnGap,
@@ -56,10 +68,19 @@ import { RequestParserService, extractMeasurePredicates } from './request-parser
 import { ResultSessionService } from './result-session.service.js';
 import {
   WorkingContextService,
+  computeWorkingFactExpiry,
   isWithinRolling24Hours,
   pruneExpiredMemoryState,
 } from './working-context.service.js';
 import { parseCommercialMessage, splitPlainOfferingRequirements } from '../domain/commercial-source-parser.js';
+import {
+  parseMissingQuantityReply,
+  parseScopedCaseCommand,
+  resolveTargetCase,
+  isExplicitConfirmPdfCommand,
+  simulateLineQuantityChange,
+} from '../domain/multi-case-router.js';
+import { analyzeRequestedDemand, resolveVariantForDemand } from '../../knowledge/domain/relevance-verifier.js';
 import { convertUnit } from '../../knowledge/domain/measure-registry.js';
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -260,6 +281,8 @@ export class ConversationService {
     @Inject(ConversationWorkflowService) private readonly workflows: ConversationWorkflowService,
     @Optional() @Inject(ScheduleChatOrchestrator) private readonly scheduleOrchestrator?: ScheduleChatOrchestrator,
     @Optional() @Inject(WorkingContextService) private readonly workingContext?: WorkingContextService,
+    @Optional() @Inject(KnowledgePublicationService) private readonly knowledgePublication?: KnowledgePublicationService,
+    @Optional() @Inject(KnowledgeIndexService) private readonly knowledgeIndex?: KnowledgeIndexService,
   ) {}
 
   /* ------------------------------------------------------ Threads ------- */
@@ -1010,6 +1033,15 @@ export class ConversationService {
       if (process.env.PROXIPILOT_DIRECT_DRAFT_ENABLED === 'false') return null;
       if (!scope.actorId || !scope.capabilities.includes('quotes.generate_draft')) return null;
       if (isDirectDraftDeferredByUser(ctx.message)) return null;
+      // Preview-before-PDF mode (default ON in live runtime; opt-in via PROXIPILOT_PREVIEW_BEFORE_PDF=true in tests):
+      // Show a clean editable Draft Preview Card first so the user can inspect/edit every field before PDF generation,
+      // and generate the final PDF immediately when the user explicitly confirms ("confirm", "confirm and generate pdf")!
+      const previewFirstActive =
+        process.env.PROXIPILOT_PREVIEW_BEFORE_PDF === 'true' ||
+        (process.env.PROXIPILOT_PREVIEW_BEFORE_PDF !== 'false' && !process.env.VITEST);
+      const explicitlyConfirmedInChat =
+        operation === 'confirm_preview' || isExplicitConfirmPdfCommand(ctx.message);
+      if (previewFirstActive && !explicitlyConfirmedInChat) return null;
       if (typeof this.quotations.authorizeAndGenerateDirectDraft !== 'function') return null;
       const gapModel = deriveQuoteGapModel(review);
       if (!gapModel.canGenerate) return null;
@@ -1214,15 +1246,1168 @@ export class ConversationService {
       }
     }
 
-    // 1) Parse into validated requirements (with bounded planner deadline & trusted turn clock)
+    // 1) Prefetch active quotation review ONCE (when open) so BOTH the intent planner AND the pre-handler
+    //    have full, exact awareness of verified lines, missing/unmatched items, and pending questions!
+    const preActorScope: ConversationActorScope | undefined = scope.actorId
+      ? { userId: scope.actorId, canViewAll: scope.capabilities.includes('conversations.view_all') }
+      : undefined;
+    const focusedReviewIdForContext =
+      ctx.memory.activeReviewId ??
+      (ctx.memory.cases ?? []).find((c) => c.caseId === ctx.memory.focusedCaseId)?.reviewId ??
+      null;
+    const prefetchedActiveReview =
+      focusedReviewIdForContext && scope.actorId
+        ? await this.quotations
+            .getReview(ws, focusedReviewIdForContext, scope.effectiveAudience, preActorScope)
+            .catch(() => null)
+        : null;
+    let activeReviewContext: string | null = null;
+    if (prefetchedActiveReview && prefetchedActiveReview.status !== 'CANCELLED') {
+      const actLines = prefetchedActiveReview.lines.filter((l) => !l.excluded);
+      const unmatched = actLines.filter((l) => !l.entityId && !l.unitPrice);
+      const missingQty = actLines.filter((l) => !l.quotedQuantity || Number(l.quotedQuantity) <= 0);
+      const verifiedCount = actLines.filter(
+        (l) => (Boolean(l.entityId) || Boolean(l.unitPrice)) && l.quotedQuantity && Number(l.quotedQuantity) > 0,
+      ).length;
+      const ctxParts = [
+        `Active quotation review open: ${prefetchedActiveReview.buyerName ?? 'Unnamed buyer'} (rev r${prefetchedActiveReview.revision}, ${verifiedCount}/${actLines.length} verified priced line(s)).`,
+      ];
+      if (unmatched.length > 0) {
+        ctxParts.push(
+          `Unmatched/missing item(s) awaiting user decision (add price/specs, quote-only, or skip): ${unmatched
+            .map((l) => `"${l.itemTitle ?? l.requirementText}"`)
+            .join(', ')}.`,
+        );
+      }
+      if (missingQty.length > 0) {
+        ctxParts.push(
+          `Line(s) still awaiting quantity: ${missingQty.map((l) => `"${l.itemTitle ?? l.requirementText}"`).join(', ')}.`,
+        );
+      }
+      if (unmatched.length === 0 && missingQty.length === 0 && actLines.length > 0) {
+        ctxParts.push('All lines are verified and ready for preview confirmation or further edits.');
+      }
+      activeReviewContext = ctxParts.join(' ');
+    }
+
+    // Parse into validated requirements (with bounded planner deadline, isolated Workspace Knowledge Profile, live active review state & trusted turn clock)
+    let workspaceKnowledgeSummary: string | null = null;
+    if (
+      this.parser.isModelPlannerEnabled &&
+      typeof this.retrieval.getWorkspaceKnowledgeProfile === 'function'
+    ) {
+      try {
+        const profile = await telemetry.measure('workspace_knowledge_profile', () =>
+          this.retrieval.getWorkspaceKnowledgeProfile(ws, scope.effectiveAudience),
+        );
+        workspaceKnowledgeSummary = formatWorkspaceKnowledgeProfileForPrompt(profile);
+      } catch (err) {
+        this.logger.warn(
+          { err: err instanceof Error ? err.message : 'unknown' },
+          'Workspace knowledge profile fetch failed; continuing planner without profile',
+        );
+      }
+    }
+
     const parsed = await telemetry.measure('parse_turn', () =>
       this.parser.parseTurn(ctx.message, ctx.attachmentIds, ctx.memory, {
         budget,
         telemetry,
         anchorNowUtc,
+        workspaceKnowledgeSummary,
+        activeReviewContext,
       }),
     );
     const requirements = parsed.requirements;
+
+    // Multi-case durable ledger state for this turn (each case carries its own immutable 24h UTC window)
+    let nextCases: ThreadCasePointer[] = (ctx.memory.cases ?? []).map((c) => ({ ...c }));
+    let nextFocusedCaseId: string | null = ctx.memory.focusedCaseId ?? null;
+    let nextUndoSnapshots: Record<string, ReviewUndoSnapshot[]> = { ...(ctx.memory.undoSnapshots ?? {}) };
+
+    const upsertThreadCase = (input: {
+      caseId?: string | null;
+      workflowId: string;
+      reviewId: string | null;
+      rfqJobId?: string | null;
+      draftCode?: string | null;
+      buyerName?: string | null;
+      buyerCity?: string | null;
+      billingAddress?: string | null;
+      deliveryAddress?: string | null;
+      status: ThreadCasePointer['status'];
+      lastEditedLineId?: string | null;
+      focus?: boolean;
+    }): ThreadCasePointer => {
+      const existingIdx = nextCases.findIndex(
+        (c) =>
+          (input.caseId && c.caseId === input.caseId) ||
+          (input.reviewId && c.reviewId === input.reviewId) ||
+          (input.rfqJobId && c.rfqJobId === input.rfqJobId),
+      );
+      if (existingIdx >= 0) {
+        const prev = nextCases[existingIdx];
+        const updated: ThreadCasePointer = {
+          ...prev,
+          workflowId: input.workflowId || prev.workflowId,
+          reviewId: input.reviewId ?? prev.reviewId,
+          rfqJobId: input.rfqJobId ?? prev.rfqJobId,
+          draftCode: input.draftCode ?? prev.draftCode,
+          buyerName: input.buyerName ?? prev.buyerName,
+          buyerCity: input.buyerCity ?? prev.buyerCity,
+          billingAddress: input.billingAddress ?? prev.billingAddress,
+          deliveryAddress: input.deliveryAddress ?? prev.deliveryAddress,
+          status: input.status,
+          lastEditedLineId: input.lastEditedLineId !== undefined ? input.lastEditedLineId : prev.lastEditedLineId,
+          // NEVER extend openedAt or expiresAt on edits, reads, or background completion!
+          openedAt: prev.openedAt,
+          expiresAt: prev.expiresAt,
+        };
+        nextCases[existingIdx] = updated;
+        if (input.focus !== false) nextFocusedCaseId = updated.caseId;
+        return updated;
+      }
+      const caseId = input.caseId || randomUUID();
+      const label =
+        input.buyerName
+          ? input.buyerCity
+            ? `${input.buyerName} (${input.buyerCity})`
+            : input.buyerName
+          : input.draftCode ?? `Quotation ${nextCases.length + 1}`;
+      const created: ThreadCasePointer = {
+        caseId,
+        workflowId: input.workflowId,
+        reviewId: input.reviewId,
+        rfqJobId: input.rfqJobId ?? null,
+        draftCode: input.draftCode ?? null,
+        buyerName: input.buyerName ?? null,
+        buyerCity: input.buyerCity ?? null,
+        billingAddress: input.billingAddress ?? null,
+        deliveryAddress: input.deliveryAddress ?? null,
+        label,
+        status: input.status,
+        openedAt: anchorNowIso,
+        expiresAt: computeWorkingFactExpiry(anchorNowUtc).toISOString(),
+        lastEditedLineId: input.lastEditedLineId ?? null,
+      };
+      nextCases = [...nextCases.slice(-11), created];
+      if (input.focus !== false) nextFocusedCaseId = created.caseId;
+      return created;
+    };
+
+    const captureUndoSnapshot = (rev: {
+      id: string;
+      revision: number;
+      buyerName: string | null;
+      buyerDetails?: Record<string, unknown> | null;
+      lines: Array<{ id: string; quotedQuantity: string | null; discountPct: number | string; excluded: boolean }>;
+    }) => {
+      const stack = nextUndoSnapshots[rev.id] ?? [];
+      nextUndoSnapshots[rev.id] = [
+        ...stack.slice(-4),
+        {
+          capturedAt: anchorNowIso,
+          revision: rev.revision,
+          buyerName: rev.buyerName,
+          buyerDetails: rev.buyerDetails ? { ...rev.buyerDetails } : null,
+          lines: rev.lines.map((l) => ({
+            lineId: l.id,
+            quotedQuantity: l.quotedQuantity,
+            discountPct: Number(l.discountPct ?? 0),
+            excluded: l.excluded,
+          })),
+        },
+      ];
+    };
+
+    // Pre-Handler Multi-Case Interceptor (runs BEFORE retrieval so status queries, hypotheticals,
+    // undo, 5-of-10 missing-quantity replies, and scoped EN/HI/Hinglish edits make ZERO discovery/embedding/OCR calls!)
+    let preHandledDirectText: string | null = null;
+    let preHandledWorkflow: WorkflowInteractionContract | null = null;
+    let preHandledActiveReviewId: string | null = ctx.memory.activeReviewId ?? null;
+    let nextPendingMissingCatalogItems = ctx.memory.pendingMissingCatalogItems ?? null;
+    const isFreshNewQuoteCreation =
+      parsed.task === 'start_or_resume_quote' &&
+      requirements.some((r) => r.queryMode === 'discovery' || r.structuredSelection) &&
+      !/\b(?:continue|resume|skip|drop|ignore|omit|leave\s+out|without|chhod|rehne|baaki|baki|undo|revert|hatao|remove|sirf|only|agar|what\s+if|kya\s+baaki|net\s+kitna|delivery\s+address\s+.*kar|sirf\s+is\s+quote)\b/i.test(
+        ctx.message,
+      );
+    const hasCaseContext = nextCases.length > 0 || Boolean(ctx.memory.activeReviewId);
+
+    if (
+      ctx.attachmentIds.length === 0 &&
+      hasCaseContext &&
+      !isFreshNewQuoteCreation &&
+      parsed.task !== 'greeting' &&
+      parsed.task !== 'platform_help' &&
+      parsed.task !== 'schedule_action' &&
+      parsed.task !== 'schedule_read'
+    ) {
+      // Ensure legacy single-review threads participate seamlessly in multi-case routing
+      const routingCases: ThreadCasePointer[] =
+        nextCases.length > 0
+          ? nextCases
+          : ctx.memory.activeReviewId
+            ? [
+                {
+                  caseId: ctx.memory.activeCaseId ?? `case_${ctx.memory.activeReviewId}`,
+                  workflowId: ctx.memory.activeWorkflowId ?? `wf_${ctx.memory.activeReviewId}`,
+                  reviewId: ctx.memory.activeReviewId,
+                  label: 'Active quotation',
+                  status: 'review_ready',
+                  openedAt: ctx.memory.activeReviewSourceAt ?? anchorNowIso,
+                  expiresAt: computeWorkingFactExpiry(
+                    new Date(ctx.memory.activeReviewSourceAt ?? anchorNowIso),
+                  ).toISOString(),
+                },
+              ]
+            : [];
+
+      const routed = resolveTargetCase(ctx.message, routingCases, nextFocusedCaseId, anchorNowUtc);
+      if (routed.matchKind === 'expired' && routed.explicitlyNamed && routed.casePointer) {
+        preHandledDirectText =
+          `The 24-hour working window for **${routed.casePointer.label}** has expired, so it can no longer be resumed or modified implicitly. ` +
+          `Any saved quotation record remains viewable in history, or you can send a fresh request to start a new quotation.`;
+      } else if (
+        (routed.matchKind === 'explicit_live' || routed.matchKind === 'focused_live') &&
+        routed.casePointer?.reviewId &&
+        scope.actorId
+      ) {
+        const targetCase = routed.casePointer;
+        const targetRev =
+          prefetchedActiveReview && prefetchedActiveReview.id === targetCase.reviewId
+            ? prefetchedActiveReview
+            : await this.quotations
+                .getReview(ws, targetCase.reviewId!, scope.effectiveAudience, preActorScope)
+                .catch(() => null);
+        if (targetRev && targetRev.status !== 'CANCELLED') {
+          const activeUnexcluded = targetRev.lines.filter((l) => !l.excluded);
+          const missingQtyLines = activeUnexcluded.filter((l) => !l.quotedQuantity || Number(l.quotedQuantity) <= 0);
+          const scopedPlan = parseScopedCaseCommand(ctx.message, targetRev, targetCase.lastEditedLineId ?? null);
+
+          if (scopedPlan.kind === 'status_query') {
+            // Read-only status or net-total query: ZERO DB writes, ZERO focus steal!
+            const cur = targetRev.totals?.currency ?? 'INR';
+            const netAmt = targetRev.totals?.grandTotal ?? targetRev.totals?.subtotal ?? null;
+            const label = targetCase.buyerName ?? targetCase.label;
+            if (missingQtyLines.length > 0) {
+              const missingNames = missingQtyLines.map((l) => l.itemTitle || l.requirementText).join(', ');
+              preHandledDirectText =
+                `In **${label}**, **${activeUnexcluded.length - missingQtyLines.length} of ${activeUnexcluded.length}** lines have quantities saved. ` +
+                `Still pending quantities for **${missingQtyLines.length}** item(s): ${missingNames}.`;
+            } else {
+              const discPart =
+                targetRev.totals?.discountTotal && Number(targetRev.totals.discountTotal) > 0
+                  ? ` (after ${formatBriefMoney(targetRev.totals.discountTotal, cur)} discount)`
+                  : '';
+              preHandledDirectText =
+                `**${label}** (${activeUnexcluded.length} line(s)) net total is **${formatBriefMoney(netAmt, cur)}**` +
+                `${targetRev.totals?.taxConfirmed ? ' incl. tax' : ' before tax'}${discPart}.`;
+            }
+          } else if (
+            scopedPlan.kind === 'hypothetical_simulate' &&
+            scopedPlan.hypotheticalLineId &&
+            scopedPlan.hypotheticalQty
+          ) {
+            // Strictly read-only simulation: ZERO DB writes, draft stays unchanged!
+            const sim = simulateLineQuantityChange(targetRev, scopedPlan.hypotheticalLineId, scopedPlan.hypotheticalQty);
+            if (sim) {
+              const sign = Number(sim.netDelta) >= 0 ? '+' : '';
+              preHandledDirectText =
+                `If **${sim.lineLabel}** were **${sim.simulatedQty}** (instead of ${sim.previousQty}), ` +
+                `subtotal would be **${formatBriefMoney(sim.simulatedSubtotal, sim.currency)}**, ` +
+                `discount **${formatBriefMoney(sim.simulatedDiscount, sim.currency)}**, and net **${formatBriefMoney(sim.simulatedNet, sim.currency)}** ` +
+                `(${sign}${formatBriefMoney(sim.netDelta, sim.currency)}). Your saved draft remains unchanged at **${sim.previousQty}**.`;
+            }
+          } else if (scopedPlan.kind === 'undo_last_change' && scope.capabilities.includes('quotes.review')) {
+            const stack = nextUndoSnapshots[targetRev.id] ?? [];
+            const prevSnap = stack[stack.length - 1] ?? null;
+            if (!prevSnap) {
+              preHandledDirectText = `There is no previous edit snapshot to undo on **${targetCase.label}**.`;
+            } else {
+              nextUndoSnapshots[targetRev.id] = stack.slice(0, -1);
+              const restored = await this.quotations.patchReview(ws, scope.actorId, scope.effectiveAudience, targetRev.id, {
+                expectedRevision: targetRev.revision,
+                audience: scope.effectiveAudience,
+                ...(prevSnap.buyerName !== null ? { buyerName: prevSnap.buyerName } : {}),
+                ...(prevSnap.buyerDetails
+                  ? {
+                      buyerDetails: {
+                        address: (prevSnap.buyerDetails.address as string | null | undefined) ?? null,
+                        shipToAddress: (prevSnap.buyerDetails.shipToAddress as string | null | undefined) ?? null,
+                        contactName: (prevSnap.buyerDetails.contactName as string | null | undefined) ?? null,
+                        phone: (prevSnap.buyerDetails.phone as string | null | undefined) ?? null,
+                        email: (prevSnap.buyerDetails.email as string | null | undefined) ?? null,
+                      },
+                    }
+                  : {}),
+                lineUpdates: prevSnap.lines.map((l) => ({
+                  lineId: l.lineId,
+                  quotedQuantity: l.quotedQuantity,
+                  discountPct: l.discountPct,
+                  excluded: l.excluded,
+                  excludedAcknowledged: l.excluded,
+                })),
+              });
+              preHandledActiveReviewId = restored.id;
+              const restoredBd = (restored.buyerDetails ?? {}) as Record<string, string | null | undefined>;
+              upsertThreadCase({
+                caseId: targetCase.caseId,
+                workflowId: targetCase.workflowId,
+                reviewId: restored.id,
+                billingAddress: restoredBd.address ?? targetCase.billingAddress ?? null,
+                deliveryAddress: restoredBd.shipToAddress ?? targetCase.deliveryAddress ?? null,
+                status: deriveQuoteGapModel(restored).canGenerate ? 'draft_created' : 'awaiting_input',
+                focus: true,
+              });
+              const directDraftRes = await tryAuthorizeDirectDraftForTurn(restored, 'undo_last_change', targetCase.workflowId);
+              if (directDraftRes) {
+                preHandledWorkflow = directDraftRes.workflow;
+                preHandledDirectText = `Undid the last change on **${targetCase.label}** (revision r${restored.revision}). ${directDraftRes.summaryText}`;
+              } else {
+                const cur = restored.totals?.currency ?? 'INR';
+                preHandledDirectText = `Undid the last change on **${targetCase.label}** (revision r${restored.revision}; active lines: **${restored.lines.filter((l) => !l.excluded).length}**, net: **${formatBriefMoney(restored.totals?.grandTotal ?? restored.totals?.subtotal, cur)}**).`;
+              }
+            }
+          } else if (
+            scopedPlan.kind === 'drop_unresolved_and_finalize' &&
+            scope.capabilities.includes('quotes.review')
+          ) {
+            const skipIds = new Set(scopedPlan.skipTargetLineIds ?? []);
+            const unresolvedToDrop = activeUnexcluded.filter((l) =>
+              skipIds.size > 0
+                ? skipIds.has(l.id)
+                : (!l.entityId && !l.unitPrice) ||
+                  !l.quotedQuantity ||
+                  !Number.isFinite(Number(l.quotedQuantity)) ||
+                  Number(l.quotedQuantity) <= 0,
+            );
+            let workingRev = targetRev;
+            const droppedLabels: string[] = [];
+            if (unresolvedToDrop.length > 0) {
+              captureUndoSnapshot(targetRev);
+              for (const ul of unresolvedToDrop) {
+                droppedLabels.push(ul.itemTitle ?? ul.itemCode ?? ul.requirementText ?? `Line #${ul.ordinal}`);
+              }
+              workingRev = await this.quotations.patchReview(ws, scope.actorId, scope.effectiveAudience, targetRev.id, {
+                expectedRevision: targetRev.revision,
+                audience: scope.effectiveAudience,
+                lineUpdates: unresolvedToDrop.map((ul) => ({
+                  lineId: ul.id,
+                  excluded: true,
+                  excludedAcknowledged: true,
+                })),
+              });
+            }
+            nextPendingMissingCatalogItems = null;
+            preHandledActiveReviewId = workingRev.id;
+            const remainingActive = workingRev.lines.filter((l) => !l.excluded);
+            if (remainingActive.length === 0) {
+              preHandledDirectText =
+                'There are no verified items left in this quotation. Share the products or catalog codes with quantities to prepare a quote.';
+            } else {
+              const updGap = deriveQuoteGapModel(workingRev);
+              const directDraftRes = updGap.canGenerate
+                ? await tryAuthorizeDirectDraftForTurn(workingRev, 'finalize_quotation', targetCase.workflowId)
+                : null;
+              if (directDraftRes) {
+                preHandledWorkflow = directDraftRes.workflow;
+                upsertThreadCase({
+                  caseId: targetCase.caseId,
+                  workflowId: directDraftRes.workflow.workflowId,
+                  reviewId: workingRev.id,
+                  draftCode: directDraftRes.artifact.draftCode,
+                  status: 'draft_created',
+                  focus: true,
+                });
+                preHandledDirectText =
+                  droppedLabels.length > 0
+                    ? `Skipped the unresolved item(s) (${droppedLabels.join(', ')}) and generated your quotation.\n\n${directDraftRes.summaryText}`
+                    : directDraftRes.summaryText;
+              } else {
+                preHandledWorkflow = await this.workflows.computeContractForReview(
+                  ws,
+                  ctx.threadId,
+                  workingRev.id,
+                  scope.effectiveAudience,
+                  scope.capabilities,
+                  { turnId: ctx.turnId, prefetchedReview: workingRev },
+                );
+                upsertThreadCase({
+                  caseId: targetCase.caseId,
+                  workflowId: preHandledWorkflow.workflowId,
+                  reviewId: workingRev.id,
+                  draftCode: null,
+                  status: updGap.canGenerate ? 'review_ready' : 'awaiting_input',
+                  focus: true,
+                });
+                const cur = workingRev.totals?.currency ?? 'INR';
+                const totalAmt = workingRev.totals?.grandTotal ?? workingRev.totals?.subtotal ?? null;
+                if (updGap.canGenerate) {
+                  preHandledDirectText =
+                    `${droppedLabels.length > 0 ? `Skipped **${droppedLabels.join(', ')}**. ` : ''}` +
+                    `Your draft quotation preview for **${workingRev.buyerName ?? targetCase.label}** is ready with **${remainingActive.length} verified item(s)**` +
+                    `${totalAmt && Number(totalAmt) > 0 ? ` — **${formatBriefMoney(totalAmt, cur)}**${workingRev.totals?.taxConfirmed ? ' incl. tax' : ' before tax'}` : ''}. ` +
+                    `Click **Open** below to preview or edit any field, send changes in chat, or click **Confirm** to generate your downloadable PDF.`;
+                } else {
+                  const blockerLineIds = new Set(updGap.commercialBlockers.map((b) => b.lineId).filter(Boolean));
+                  const reasons = [
+                    ...updGap.commercialBlockers.map((b) => b.message),
+                    ...updGap.missingQuantityRows
+                      .filter((r) => !blockerLineIds.has(r.lineId))
+                      .map((r) => `quantity for ${r.displayName}`),
+                    ...updGap.unresolvedMatches
+                      .filter((r) => !blockerLineIds.has(r.lineId))
+                      .map((r) => `catalog match for ${r.displayName}`),
+                  ];
+                  preHandledDirectText =
+                    `${droppedLabels.length > 0 ? `Skipped **${droppedLabels.join(', ')}**. ` : ''}` +
+                    `Remaining item(s) still needing attention:\n${reasons.map((r) => `- ${r}`).join('\n')}\n\n` +
+                    `Reply with the missing details or say **"skip"** to exclude them as well.`;
+                }
+              }
+            }
+          } else if (scopedPlan.kind === 'confirm_preview' && scope.capabilities.includes('quotes.generate_draft')) {
+            const directDraftRes = await tryAuthorizeDirectDraftForTurn(targetRev, 'confirm_preview', targetCase.workflowId);
+            if (directDraftRes) {
+              preHandledActiveReviewId = targetRev.id;
+              preHandledWorkflow = directDraftRes.workflow;
+              upsertThreadCase({
+                caseId: targetCase.caseId,
+                workflowId: directDraftRes.workflow.workflowId,
+                reviewId: targetRev.id,
+                draftCode: directDraftRes.artifact.draftCode,
+                status: 'draft_created',
+                focus: true,
+              });
+              preHandledDirectText = directDraftRes.summaryText;
+            } else {
+              preHandledActiveReviewId = targetRev.id;
+              preHandledWorkflow = await this.workflows.computeContractForReview(
+                ws,
+                ctx.threadId,
+                targetRev.id,
+                scope.effectiveAudience,
+                scope.capabilities,
+                { turnId: ctx.turnId, prefetchedReview: targetRev },
+              );
+              const unresolvedNames = activeUnexcluded
+                .filter((l) => (!l.entityId && !l.unitPrice) || !l.quotedQuantity || Number(l.quotedQuantity) <= 0)
+                .map((l) => l.itemTitle ?? l.requirementText);
+              const verifiedCount = activeUnexcluded.length - unresolvedNames.length;
+              preHandledDirectText =
+                unresolvedNames.length > 0
+                  ? `Before generating the PDF for **${targetCase.label}** (${verifiedCount} verified item(s) ready), **${unresolvedNames.join(', ')}** still needs confirmation. Reply with its **unit price & description** to include it, or say **"skip"** to proceed with the ${verifiedCount} verified item(s).`
+                  : `Your draft quotation for **${targetCase.label}** still has items that need attention before generating the PDF.`;
+            }
+          } else if (scopedPlan.kind === 'scoped_edit' && scope.capabilities.includes('quotes.review')) {
+            captureUndoSnapshot(targetRev);
+            const prevNet = new Decimal(targetRev.totals?.grandTotal ?? targetRev.totals?.subtotal ?? '0');
+            const lineUpdates: Array<{
+              lineId: string;
+              quotedQuantity?: string | null;
+              unitPriceOverride?: string | null;
+              discountPct?: number;
+              excluded?: boolean;
+              excludedAcknowledged?: boolean;
+            }> = [];
+            let editedLineId: string | null = null;
+            const changeNotes: string[] = [];
+
+            for (const qe of scopedPlan.quantityEdits) {
+              const baseQty = new Decimal(qe.previousQty ?? '0');
+              const finalQty =
+                qe.mode === 'delta'
+                  ? Decimal.max(new Decimal(0), baseQty.plus(new Decimal(qe.value))).toFixed()
+                  : qe.value;
+              const matchedLine = activeUnexcluded.find((l) => l.id === qe.lineId);
+              const codeSuffix =
+                matchedLine?.itemCode && !qe.label.includes(matchedLine.itemCode)
+                  ? ` (\`${matchedLine.itemCode}\`)`
+                  : '';
+              const isNoop =
+                matchedLine?.quotedQuantity !== null &&
+                matchedLine?.quotedQuantity !== undefined &&
+                new Decimal(matchedLine.quotedQuantity).eq(new Decimal(finalQty));
+              if (!isNoop) {
+                lineUpdates.push({ lineId: qe.lineId, quotedQuantity: finalQty });
+              }
+              editedLineId = qe.lineId;
+              changeNotes.push(
+                isNoop
+                  ? `**${qe.label}**${codeSuffix} is already **${finalQty}**`
+                  : `**${qe.label}**${codeSuffix} (${qe.previousQty ?? '—'} → **${finalQty}**)`,
+              );
+            }
+            for (const pe of scopedPlan.priceEdits ?? []) {
+              const ex = lineUpdates.find((u) => u.lineId === pe.lineId);
+              if (ex) ex.unitPriceOverride = pe.unitPrice;
+              else lineUpdates.push({ lineId: pe.lineId, unitPriceOverride: pe.unitPrice });
+              editedLineId = pe.lineId;
+              changeNotes.push(
+                `unit price of **${pe.label}** → **${formatBriefMoney(pe.unitPrice, targetRev.totals?.currency ?? 'INR')}**`,
+              );
+            }
+            for (const rm of scopedPlan.removals) {
+              lineUpdates.push({ lineId: rm.lineId, excluded: true, excludedAcknowledged: true });
+              changeNotes.push(`removed **${rm.label}**`);
+            }
+            let orderDiscountPatch:
+              | { mode: 'none' | 'percent' | 'fixed'; value: string }
+              | undefined;
+            if (scopedPlan.discountScope === 'order_total' && typeof scopedPlan.discountPct === 'number') {
+              // Remove per-line discounts so each product displays its full gross amount without a DISC. column,
+              // and apply the percentage discount once on the overall total sum!
+              for (const l of activeUnexcluded) {
+                const ex = lineUpdates.find((u) => u.lineId === l.id);
+                if (ex) ex.discountPct = 0;
+                else lineUpdates.push({ lineId: l.id, discountPct: 0 });
+              }
+              orderDiscountPatch = { mode: 'percent', value: String(scopedPlan.discountPct) };
+              changeNotes.push(
+                `removed per-line discounts and applied **${scopedPlan.discountPct}% discount on total sum only**`,
+              );
+            } else if (scopedPlan.discountScope === 'remove') {
+              for (const l of activeUnexcluded) {
+                const ex = lineUpdates.find((u) => u.lineId === l.id);
+                if (ex) ex.discountPct = 0;
+                else lineUpdates.push({ lineId: l.id, discountPct: 0 });
+              }
+              orderDiscountPatch = { mode: 'none', value: '0' };
+              changeNotes.push('removed discount');
+            } else if (typeof scopedPlan.discountPct === 'number') {
+              for (const l of activeUnexcluded) {
+                const ex = lineUpdates.find((u) => u.lineId === l.id);
+                if (ex) ex.discountPct = scopedPlan.discountPct;
+                else lineUpdates.push({ lineId: l.id, discountPct: scopedPlan.discountPct });
+              }
+              orderDiscountPatch = { mode: 'none', value: '0' };
+              changeNotes.push(`discount set to **${scopedPlan.discountPct}%** per item`);
+            }
+            for (const ldo of scopedPlan.lineDiscountOverrides ?? []) {
+              const ex = lineUpdates.find((u) => u.lineId === ldo.lineId);
+              if (ex) ex.discountPct = ldo.discountPct;
+              else lineUpdates.push({ lineId: ldo.lineId, discountPct: ldo.discountPct });
+              changeNotes.push(`line #${ldo.ordinal} discount overridden to **${ldo.discountPct}%** (non-stacking)`);
+            }
+
+            const buyerDetailsPatch: Record<string, string | null> = {};
+            if (scopedPlan.deliveryAddress) {
+              buyerDetailsPatch.shipToAddress = scopedPlan.deliveryAddress;
+              changeNotes.push(`delivery address → **${scopedPlan.deliveryAddress}** (billing address preserved)`);
+            }
+            if (scopedPlan.billingAddress) {
+              buyerDetailsPatch.address = scopedPlan.billingAddress;
+              changeNotes.push(`billing address → **${scopedPlan.billingAddress}**`);
+            }
+            if (scopedPlan.buyerContactName) {
+              buyerDetailsPatch.contactName = scopedPlan.buyerContactName;
+              changeNotes.push(`contact → **${scopedPlan.buyerContactName}**`);
+            }
+            if (scopedPlan.buyerPhone) {
+              buyerDetailsPatch.phone = scopedPlan.buyerPhone;
+              changeNotes.push(`phone → **${scopedPlan.buyerPhone}**`);
+            }
+            if (scopedPlan.buyerEmail) {
+              buyerDetailsPatch.email = scopedPlan.buyerEmail;
+              changeNotes.push(`email → **${scopedPlan.buyerEmail}**`);
+            }
+            if (scopedPlan.buyerTaxId) {
+              buyerDetailsPatch.taxId = scopedPlan.buyerTaxId;
+              changeNotes.push(`tax ID → **${scopedPlan.buyerTaxId}**`);
+            }
+            if (scopedPlan.buyerName) {
+              changeNotes.push(`buyer name → **${scopedPlan.buyerName}**`);
+            }
+
+            const termsPatch: Record<string, unknown> = {};
+            if (scopedPlan.paymentTerms) {
+              termsPatch.paymentTerms = scopedPlan.paymentTerms;
+              changeNotes.push(`payment terms → **${scopedPlan.paymentTerms}**`);
+            }
+            if (typeof scopedPlan.validityDays === 'number' && scopedPlan.validityDays >= 1) {
+              termsPatch.validityDays = scopedPlan.validityDays;
+              changeNotes.push(`validity → **${scopedPlan.validityDays} days**`);
+            }
+            if (scopedPlan.deliveryTerms) {
+              termsPatch.deliveryTerms = scopedPlan.deliveryTerms;
+              changeNotes.push(`delivery terms → **${scopedPlan.deliveryTerms}**`);
+            }
+            if (scopedPlan.warrantyTerms) {
+              termsPatch.warrantyTerms = scopedPlan.warrantyTerms;
+              changeNotes.push(`warranty → **${scopedPlan.warrantyTerms}**`);
+            }
+            if (scopedPlan.notes) {
+              termsPatch.notes = scopedPlan.notes;
+              changeNotes.push(`notes updated`);
+            }
+
+            const existingDocCfg =
+              ((targetRev.terms as { documentConfig?: Record<string, unknown> } | null)?.documentConfig ?? {}) as {
+                customFields?: Array<{ id: string; label: string; value: string; placement: 'header' | 'buyer' | 'summary' | 'footer' }>;
+              };
+            const docConfigPatch: Record<string, unknown> = {};
+            if (scopedPlan.documentTitle) {
+              docConfigPatch.documentTitle = scopedPlan.documentTitle;
+              changeNotes.push(`document title → **${scopedPlan.documentTitle}**`);
+            }
+            if (scopedPlan.greetingText) {
+              docConfigPatch.greetingText = scopedPlan.greetingText;
+              changeNotes.push(`greeting updated`);
+            }
+            if (scopedPlan.taxOverride) {
+              docConfigPatch.taxOverride = scopedPlan.taxOverride;
+              changeNotes.push(
+                scopedPlan.taxOverride.enabled
+                  ? `tax set to **${scopedPlan.taxOverride.label || `${scopedPlan.taxOverride.ratePct}%`}**`
+                  : `removed tax/GST`,
+              );
+            }
+            if (scopedPlan.customFieldsToAdd?.length) {
+              docConfigPatch.customFields = [
+                ...(existingDocCfg.customFields ?? []),
+                ...scopedPlan.customFieldsToAdd,
+              ];
+              changeNotes.push(
+                `added field(s): ${scopedPlan.customFieldsToAdd.map((f) => `**${f.label}: ${f.value}**`).join(', ')}`,
+              );
+            }
+            if (scopedPlan.hiddenSectionsPatch && Object.keys(scopedPlan.hiddenSectionsPatch).length > 0) {
+              docConfigPatch.hiddenSections = scopedPlan.hiddenSectionsPatch;
+              changeNotes.push(`updated visible PDF sections`);
+            }
+
+            const freightPatch = scopedPlan.freightCharge
+              ? {
+                  mode: scopedPlan.freightCharge.mode,
+                  amount: scopedPlan.freightCharge.amount ?? '0',
+                  currency: targetRev.totals?.currency ?? 'INR',
+                  taxable: true,
+                  payer: 'buyer' as const,
+                }
+              : undefined;
+            if (scopedPlan.freightCharge) {
+              changeNotes.push(
+                scopedPlan.freightCharge.mode === 'chargeable'
+                  ? `shipping → **${formatBriefMoney(scopedPlan.freightCharge.amount ?? '0', targetRev.totals?.currency ?? 'INR')}**`
+                  : `shipping → **${scopedPlan.freightCharge.mode}**`,
+              );
+            }
+
+            const addLines = scopedPlan.quoteOnlyCustomLine
+              ? [
+                  {
+                    requirementText: `${scopedPlan.quoteOnlyCustomLine.title}${scopedPlan.quoteOnlyCustomLine.note ? ` (${scopedPlan.quoteOnlyCustomLine.note})` : ''}`,
+                    entityId: null,
+                    itemCode: 'QUOTE-ONLY',
+                    itemTitle: scopedPlan.quoteOnlyCustomLine.title,
+                    itemKind: 'custom_item' as const,
+                    requestedQuantity: scopedPlan.quoteOnlyCustomLine.quantity,
+                    quotedQuantity: scopedPlan.quoteOnlyCustomLine.quantity,
+                    unit: 'pcs',
+                    location: 'default',
+                    discountPct: 0,
+                    unitPriceOverride: scopedPlan.quoteOnlyCustomLine.unitPrice,
+                    currencyOverride: scopedPlan.quoteOnlyCustomLine.currency,
+                    excluded: false,
+                    excludedAcknowledged: false,
+                    overrideReason: scopedPlan.quoteOnlyCustomLine.note
+                      ? `Quote-only custom line (${scopedPlan.quoteOnlyCustomLine.note})`
+                      : 'Quote-only custom line',
+                  },
+                ]
+              : undefined;
+            if (scopedPlan.quoteOnlyCustomLine) {
+              changeNotes.push(
+                `added quote-only item **${scopedPlan.quoteOnlyCustomLine.quantity} × ${scopedPlan.quoteOnlyCustomLine.title}** at ${formatBriefMoney(scopedPlan.quoteOnlyCustomLine.unitPrice, scopedPlan.quoteOnlyCustomLine.currency)} each (this quote only — not published to catalog)`,
+              );
+            }
+
+            const hasActualMutation =
+              lineUpdates.length > 0 ||
+              Boolean(orderDiscountPatch) ||
+              Boolean(addLines?.length) ||
+              Boolean(scopedPlan.buyerName) ||
+              Object.keys(buyerDetailsPatch).length > 0 ||
+              Object.keys(termsPatch).length > 0 ||
+              Object.keys(docConfigPatch).length > 0 ||
+              Boolean(freightPatch);
+
+            const updated = hasActualMutation
+              ? await this.quotations.patchReview(ws, scope.actorId, scope.effectiveAudience, targetRev.id, {
+                  expectedRevision: targetRev.revision,
+                  audience: scope.effectiveAudience,
+                  ...(scopedPlan.buyerName ? { buyerName: scopedPlan.buyerName } : {}),
+                  ...(lineUpdates.length > 0 ? { lineUpdates } : {}),
+                  ...(orderDiscountPatch ? { orderDiscount: orderDiscountPatch } : {}),
+                  ...(freightPatch ? { freightCharge: freightPatch } : {}),
+                  ...(addLines ? { addLines } : {}),
+                  ...(Object.keys(buyerDetailsPatch).length > 0 ? { buyerDetails: buyerDetailsPatch } : {}),
+                  ...(Object.keys(termsPatch).length > 0 ? { terms: termsPatch as never } : {}),
+                  ...(Object.keys(docConfigPatch).length > 0 ? { documentConfig: docConfigPatch as never } : {}),
+                })
+              : targetRev;
+            preHandledActiveReviewId = updated.id;
+            const updGap = deriveQuoteGapModel(updated);
+            const cur = updated.totals?.currency ?? 'INR';
+            const nextNet = new Decimal(updated.totals?.grandTotal ?? updated.totals?.subtotal ?? '0');
+            const delta = nextNet.minus(prevNet);
+            const deltaSign = delta.gte(0) ? '+' : '';
+
+            let nextDraftCode = targetCase.draftCode ?? null;
+            if (hasActualMutation && updGap.canGenerate) {
+              const directDraftRes = await tryAuthorizeDirectDraftForTurn(updated, 'scoped_edit', targetCase.workflowId);
+              if (directDraftRes) {
+                preHandledWorkflow = directDraftRes.workflow;
+                nextDraftCode = directDraftRes.artifact.draftCode;
+              } else {
+                // Preview-first mode: surface updated live Draft Preview Card with Open & Confirm buttons!
+                preHandledWorkflow = await this.workflows.computeContractForReview(
+                  ws,
+                  ctx.threadId,
+                  updated.id,
+                  scope.effectiveAudience,
+                  scope.capabilities,
+                  { turnId: ctx.turnId, prefetchedReview: updated },
+                );
+                nextDraftCode = null;
+              }
+            } else if (!hasActualMutation) {
+              preHandledWorkflow = await this.workflows.computeContractForReview(
+                ws,
+                ctx.threadId,
+                updated.id,
+                scope.effectiveAudience,
+                scope.capabilities,
+                { turnId: ctx.turnId, prefetchedReview: updated, readOnly: true },
+              );
+            }
+            upsertThreadCase({
+              caseId: targetCase.caseId,
+              workflowId: targetCase.workflowId,
+              reviewId: updated.id,
+              draftCode: nextDraftCode,
+              buyerName: scopedPlan.buyerName ?? targetCase.buyerName ?? null,
+              billingAddress: scopedPlan.billingAddress ?? targetCase.billingAddress ?? null,
+              deliveryAddress: scopedPlan.deliveryAddress ?? targetCase.deliveryAddress ?? null,
+              status: nextDraftCode ? 'draft_created' : updGap.canGenerate ? 'review_ready' : 'awaiting_input',
+              lastEditedLineId: editedLineId ?? targetCase.lastEditedLineId ?? null,
+              focus: true,
+            });
+            preHandledDirectText = hasActualMutation
+              ? `Updated **${scopedPlan.buyerName ?? targetCase.label}** (r${targetRev.revision} → r${updated.revision}): ${changeNotes.join('; ')}. ` +
+                `Net total: **${formatBriefMoney(prevNet.toFixed(2), cur)} → ${formatBriefMoney(nextNet.toFixed(2), cur)}** (${deltaSign}${formatBriefMoney(delta.toFixed(2), cur)})` +
+                `${updated.totals?.taxConfirmed ? ' incl. tax' : ' before tax'}.` +
+                `${nextDraftCode ? ` Draft **${nextDraftCode}** updated.` : ' Open the preview to edit any field, send more changes in chat, or click **Confirm** to generate the PDF.'}`
+              : `No change needed on **${targetCase.label}** (r${updated.revision}): ${changeNotes.join('; ')}. Net total remains **${formatBriefMoney(nextNet.toFixed(2), cur)}**${updated.totals?.taxConfirmed ? ' incl. tax' : ' before tax'}.`;
+          } else if (missingQtyLines.length > 0 && scope.capabilities.includes('quotes.review')) {
+            // Shared Missing-Field Resolver (5-of-10 ordered list, named partial replies, OR "baaki N each"!)
+            const parsedMissing = parseMissingQuantityReply(ctx.message, missingQtyLines);
+            if (parsedMissing.kind === 'count_mismatch') {
+              const missingNames = missingQtyLines.map((l) => l.itemTitle || l.requirementText).join(', ');
+              preHandledDirectText =
+                `You sent **${parsedMissing.suppliedCount}** quantity value(s), but **${parsedMissing.expectedCount}** items still need quantities (${missingNames}). ` +
+                `Please send all ${parsedMissing.expectedCount} numbers in order, or name each item with its quantity.`;
+            } else if (parsedMissing.updates.length > 0) {
+              captureUndoSnapshot(targetRev);
+              const updated = await this.quotations.patchReview(ws, scope.actorId, scope.effectiveAudience, targetRev.id, {
+                expectedRevision: targetRev.revision,
+                audience: scope.effectiveAudience,
+                lineUpdates: parsedMissing.updates.map((u) => ({ lineId: u.lineId, quotedQuantity: u.quantity })),
+              });
+              preHandledActiveReviewId = updated.id;
+              const remainingMissing = updated.lines.filter(
+                (l) => !l.excluded && (!l.quotedQuantity || Number(l.quotedQuantity) <= 0),
+              );
+              const updGap = deriveQuoteGapModel(updated);
+
+              if (remainingMissing.length === 0 && updGap.canGenerate) {
+                const directDraftRes = await tryAuthorizeDirectDraftForTurn(
+                  updated,
+                  'complete_missing_quantities',
+                  targetCase.workflowId,
+                );
+                upsertThreadCase({
+                  caseId: targetCase.caseId,
+                  workflowId: targetCase.workflowId,
+                  reviewId: updated.id,
+                  draftCode: directDraftRes?.artifact.draftCode ?? targetCase.draftCode ?? null,
+                  status: directDraftRes ? 'draft_created' : 'review_ready',
+                  focus: true,
+                });
+                if (directDraftRes) {
+                  preHandledWorkflow = directDraftRes.workflow;
+                  preHandledDirectText = directDraftRes.summaryText;
+                } else {
+                  preHandledWorkflow = await this.workflows.computeContractForReview(
+                    ws,
+                    ctx.threadId,
+                    updated.id,
+                    scope.effectiveAudience,
+                    scope.capabilities,
+                    { turnId: ctx.turnId, prefetchedReview: updated },
+                  );
+                  const cur = updated.totals?.currency ?? 'INR';
+                  preHandledDirectText =
+                    `Saved all remaining quantities for **${targetCase.label}** — draft preview ready. ` +
+                    `Total: **${formatBriefMoney(updated.totals?.grandTotal ?? updated.totals?.subtotal, cur)}**` +
+                    `${updated.totals?.taxConfirmed ? ' incl. tax' : ' before tax'}. Open the preview to edit any field, send changes in chat, or click **Confirm** to generate the PDF.`;
+                }
+              } else {
+                upsertThreadCase({
+                  caseId: targetCase.caseId,
+                  workflowId: targetCase.workflowId,
+                  reviewId: updated.id,
+                  status: 'awaiting_input',
+                  focus: true,
+                });
+                const savedPart = parsedMissing.updates.map((u) => `${u.label} (${u.quantity})`).join(', ');
+                const remNames = remainingMissing.map((l) => l.itemTitle || l.requirementText).join(', ');
+                preHandledDirectText =
+                  `Saved ${savedPart} on **${targetCase.label}**. ` +
+                  (remainingMissing.length > 0
+                    ? `What quantities do you need for the remaining **${remainingMissing.length}** item(s): ${remNames}?`
+                    : `All quantities are saved; resolve any remaining item gap to finalize the draft.`);
+              }
+            } else if (scopedPlan.kind === 'resume_only') {
+              preHandledActiveReviewId = targetRev.id;
+              upsertThreadCase({
+                caseId: targetCase.caseId,
+                workflowId: targetCase.workflowId,
+                reviewId: targetRev.id,
+                status: 'awaiting_input',
+                focus: true,
+              });
+              const remNames = missingQtyLines.map((l) => l.itemTitle || l.requirementText).join(', ');
+              preHandledDirectText = `Resumed **${targetCase.label}**. Still waiting for quantities on **${missingQtyLines.length}** item(s): ${remNames}.`;
+            }
+          } else if (scopedPlan.kind === 'resume_only') {
+            preHandledActiveReviewId = targetRev.id;
+            preHandledWorkflow = await this.workflows.computeContractForReview(
+              ws,
+              ctx.threadId,
+              targetRev.id,
+              scope.effectiveAudience,
+              scope.capabilities,
+              { turnId: ctx.turnId, prefetchedReview: targetRev },
+            );
+            upsertThreadCase({
+              caseId: targetCase.caseId,
+              workflowId: preHandledWorkflow.workflowId,
+              reviewId: targetRev.id,
+              status:
+                preHandledWorkflow.state === 'needs_decision' || preHandledWorkflow.state === 'needs_quantities'
+                  ? 'awaiting_input'
+                  : targetCase.status,
+              focus: true,
+            });
+            const cur = targetRev.totals?.currency ?? 'INR';
+            const blockers =
+              preHandledWorkflow.state === 'needs_decision'
+                ? ((preHandledWorkflow.nextAction?.payload?.blockingDecisions as Array<{ message: string }> | undefined) ?? [])
+                : [];
+            preHandledDirectText =
+              blockers.length > 0
+                ? `Resumed **${targetCase.label}** (${activeUnexcluded.length} line(s)). Please resolve: ${blockers.map((b) => b.message).join(' ')}`
+                : `Resumed **${targetCase.label}** (${activeUnexcluded.length} line(s), net **${formatBriefMoney(targetRev.totals?.grandTotal ?? targetRev.totals?.subtotal, cur)}**). What would you like to change?`;
+          }
+        }
+      }
+    }
+
+    // 1e) Conversational Catalog Learning into pgvector (for genuinely missing products):
+    //     When an active review has unmatched lines OR the previous turn recorded unmatched items
+    //     and the user replies with a unit price + description/specs (+ optional SKU), save the
+    //     product into the workspace's catalog & pgvector index (for authorized Admins/Owners when
+    //     not explicitly "quote only") and immediately patch/create the quotation!
+    if (
+      preHandledDirectText === null &&
+      ctx.attachmentIds.length === 0 &&
+      scope.actorId &&
+      scope.capabilities.includes('quotes.review') &&
+      parsed.task !== 'greeting' &&
+      parsed.task !== 'platform_help' &&
+      parsed.task !== 'schedule_action' &&
+      parsed.task !== 'schedule_read'
+    ) {
+      const candidateReviewId =
+        preHandledActiveReviewId ??
+        nextCases.find((c) => c.caseId === nextFocusedCaseId)?.reviewId ??
+        ctx.memory.activeReviewId ??
+        null;
+      const openReviewForIntake = candidateReviewId
+        ? await this.quotations
+            .getReview(ws, candidateReviewId, scope.effectiveAudience, preActorScope)
+            .catch(() => null)
+        : null;
+      const unmatchedReviewLines =
+        openReviewForIntake && openReviewForIntake.status !== 'CANCELLED'
+          ? openReviewForIntake.lines.filter((l) => !l.excluded && !l.entityId && !l.unitPrice)
+          : [];
+      const intakeCandidates: UnresolvedCatalogCandidate[] =
+        unmatchedReviewLines.length > 0
+          ? unmatchedReviewLines.map((l) => ({
+              lineId: l.id,
+              ordinal: l.ordinal,
+              title: l.itemTitle ?? l.requirementText,
+              quantity: l.quotedQuantity ?? l.requestedQuantity ?? null,
+              unit: l.unit ?? null,
+            }))
+          : (nextPendingMissingCatalogItems ?? []).map((item, idx) => ({
+              lineId: null,
+              ordinal: idx + 1,
+              title: item.title,
+              quantity: item.quantity,
+              unit: item.unit,
+            }));
+
+      const intake =
+        intakeCandidates.length > 0
+          ? parseConversationalCatalogIntake(ctx.message, intakeCandidates, ws)
+          : null;
+
+      if (intake) {
+        const canSaveToCatalog =
+          scope.capabilities.includes('knowledge.import') &&
+          scope.capabilities.includes('knowledge.publish') &&
+          Boolean(this.knowledgePublication);
+
+        let savedEntityId: string | null = null;
+        let savedSku = intake.sku;
+        let persistedToCatalog = false;
+        let vectorIndexed = false;
+        let catalogSaveNote = '';
+
+        if (intake.saveToCatalog && canSaveToCatalog && this.knowledgePublication) {
+          const idemKey = `chat-intake:${ctx.turnId}:${createHash('sha256')
+            .update(`${intake.sku}|${intake.productName}|${intake.unitPrice}`)
+            .digest('hex')
+            .slice(0, 16)}`;
+          try {
+            const created = await this.knowledgePublication.submitManual(
+              ws,
+              scope.actorId,
+              {
+                kind: 'product',
+                sku: intake.sku,
+                productName: intake.productName,
+                variant: intake.variant,
+                unit: intake.unit,
+                specsAndConditions: intake.description,
+                priceAmount: Number(intake.unitPrice),
+                currency: intake.currency,
+                onHandQty: intake.onHandQty,
+                visibility: 'buyer_facing',
+              },
+              true,
+              idemKey,
+              ctx.requestId,
+            );
+            savedEntityId = created.entityId ?? null;
+            savedSku = created.entityKey || intake.sku;
+            persistedToCatalog = Boolean(created.published || created.replayed);
+            if (created.sourceId && this.knowledgeIndex) {
+              const idxRes = await this.knowledgeIndex.indexSourceNow(ws, created.sourceId).catch(() => null);
+              vectorIndexed = Boolean(idxRes?.indexed && idxRes.activated);
+            }
+            this.retrieval.invalidateWorkspaceCache?.(ws);
+            catalogSaveNote = vectorIndexed
+              ? `Saved **${intake.productName}** (\`${savedSku}\`, ${formatBriefMoney(intake.unitPrice, intake.currency)}/${intake.unit}) to your **Product Catalog & AI search index (pgvector)** for future quotes and searches.`
+              : `Saved **${intake.productName}** (\`${savedSku}\`, ${formatBriefMoney(intake.unitPrice, intake.currency)}/${intake.unit}) to your **Product Catalog** (vector indexing queued).`;
+          } catch (err) {
+            this.logger.warn(
+              { err: err instanceof Error ? err.message : 'unknown' },
+              'Conversational catalog persistence failed; falling back to quote-only line',
+            );
+            catalogSaveNote = `Could not persist **${intake.productName}** to the shared catalog right now, so I added it at ${formatBriefMoney(intake.unitPrice, intake.currency)}/${intake.unit} for this quotation.`;
+          }
+        } else if (!intake.saveToCatalog) {
+          catalogSaveNote = `Added **${intake.productName}** at ${formatBriefMoney(intake.unitPrice, intake.currency)}/${intake.unit} for **this quotation only** (not saved to your catalog).`;
+        } else {
+          catalogSaveNote = `Added **${intake.productName}** at ${formatBriefMoney(intake.unitPrice, intake.currency)}/${intake.unit} for **this quotation only** (permanent catalog additions require Admin/Owner permissions).`;
+        }
+
+        if (openReviewForIntake && intake.targetLineId) {
+          captureUndoSnapshot(openReviewForIntake);
+          const origLine = openReviewForIntake.lines.find((l) => l.id === intake.targetLineId);
+          const updated = await this.quotations.patchReview(
+            ws,
+            scope.actorId,
+            scope.effectiveAudience,
+            openReviewForIntake.id,
+            savedEntityId
+              ? {
+                  expectedRevision: openReviewForIntake.revision,
+                  audience: scope.effectiveAudience,
+                  lineUpdates: [
+                    {
+                      lineId: intake.targetLineId,
+                      entityId: savedEntityId,
+                      unit: intake.unit,
+                      overrideReason: `Added to workspace catalog (${savedSku}) via chat`,
+                    },
+                  ],
+                }
+              : {
+                  expectedRevision: openReviewForIntake.revision,
+                  audience: scope.effectiveAudience,
+                  lineUpdates: [
+                    {
+                      lineId: intake.targetLineId,
+                      excluded: true,
+                      excludedAcknowledged: true,
+                      overrideReason: 'Replaced with quote-only custom item',
+                    },
+                  ],
+                  addLines: [
+                    {
+                      requirementText: origLine?.requirementText ?? intake.productName,
+                      entityId: null,
+                      itemCode: 'QUOTE-ONLY',
+                      itemTitle: intake.productName,
+                      itemKind: 'custom_item',
+                      requestedQuantity: origLine?.requestedQuantity ?? intake.quantity ?? '1',
+                      quotedQuantity: origLine?.quotedQuantity ?? intake.quantity ?? '1',
+                      unit: intake.unit,
+                      location: origLine?.location ?? 'default',
+                      discountPct: Number(origLine?.discountPct ?? 0),
+                      unitPriceOverride: intake.unitPrice,
+                      currencyOverride: intake.currency,
+                      excluded: false,
+                      excludedAcknowledged: false,
+                      overrideReason: `Quote-only custom item (${intake.description.slice(0, 120)})`,
+                    },
+                  ],
+                },
+          );
+          preHandledActiveReviewId = updated.id;
+          nextPendingMissingCatalogItems = null;
+          const updGap = deriveQuoteGapModel(updated);
+          const targetCase =
+            nextCases.find((c) => c.reviewId === updated.id) ??
+            nextCases.find((c) => c.caseId === nextFocusedCaseId) ??
+            null;
+          const wfId = targetCase?.workflowId ?? this.workflows.newWorkflowId();
+
+          if (updGap.canGenerate) {
+            const directDraftRes = await tryAuthorizeDirectDraftForTurn(updated, 'catalog_intake_complete', wfId);
+            if (directDraftRes) {
+              preHandledWorkflow = directDraftRes.workflow;
+              upsertThreadCase({
+                caseId: targetCase?.caseId,
+                workflowId: directDraftRes.workflow.workflowId,
+                reviewId: updated.id,
+                draftCode: directDraftRes.artifact.draftCode,
+                status: 'draft_created',
+                focus: true,
+              });
+              preHandledDirectText = `${catalogSaveNote}\n\n${directDraftRes.summaryText}`;
+            } else {
+              preHandledWorkflow = await this.workflows.computeContractForReview(
+                ws,
+                ctx.threadId,
+                updated.id,
+                scope.effectiveAudience,
+                scope.capabilities,
+                { turnId: ctx.turnId, prefetchedReview: updated },
+              );
+              upsertThreadCase({
+                caseId: targetCase?.caseId,
+                workflowId: preHandledWorkflow.workflowId,
+                reviewId: updated.id,
+                status: 'review_ready',
+                focus: true,
+              });
+              preHandledDirectText = `${catalogSaveNote}\n\nYour draft quotation preview is ready below — click **Open** to inspect or edit any field, or click **Confirm** to generate the PDF.`;
+            }
+          } else {
+            const remUnmatched = updated.lines.filter((l) => !l.excluded && !l.entityId && !l.unitPrice);
+            const remQty = updated.lines.filter((l) => !l.excluded && (!l.quotedQuantity || Number(l.quotedQuantity) <= 0));
+            const followParts: string[] = [catalogSaveNote];
+            if (remUnmatched.length > 0) {
+              followParts.push(
+                `Still missing catalog details for **${remUnmatched.length}** item(s): ${remUnmatched.map((l) => `**${l.itemTitle ?? l.requirementText}**`).join(', ')}. Share their unit price & short description (or say *"skip"* to generate the quotation now).`,
+              );
+            }
+            if (remQty.length > 0) {
+              followParts.push(
+                `What quantities do you need for: ${remQty.map((l) => l.itemTitle ?? l.requirementText).join(', ')}?`,
+              );
+            }
+            preHandledDirectText = followParts.join('\n\n');
+          }
+        } else if (nextPendingMissingCatalogItems && nextPendingMissingCatalogItems.length > 0) {
+          const matchedPending = nextPendingMissingCatalogItems.find(
+            (p) => p.title.toLowerCase() === intake.productName.toLowerCase(),
+          ) ?? nextPendingMissingCatalogItems[0];
+          const remainingPending = nextPendingMissingCatalogItems.filter((p) => p !== matchedPending);
+          nextPendingMissingCatalogItems = remainingPending.length > 0 ? remainingPending : null;
+
+          const createdRev = await this.quotations.createReview(
+            ws,
+            scope.actorId,
+            scope.effectiveAudience,
+            {
+              threadId: ctx.threadId,
+              audience: scope.effectiveAudience,
+              buyerName: matchedPending.buyerName ?? null,
+              lines: [
+                {
+                  requirementText: matchedPending.title,
+                  requestedCode: persistedToCatalog ? savedSku : null,
+                  entityId: savedEntityId,
+                  itemCode: persistedToCatalog ? savedSku : 'QUOTE-ONLY',
+                  itemTitle: intake.productName,
+                  itemKind: persistedToCatalog ? 'product_variant' : 'custom_item',
+                  requestedQuantity: matchedPending.quantity ?? '1',
+                  quotedQuantity: matchedPending.quantity ?? '1',
+                  unit: intake.unit,
+                  location: 'default',
+                  discountPct: matchedPending.discountPct ?? 0,
+                  unitPriceOverride: savedEntityId ? null : intake.unitPrice,
+                  currencyOverride: savedEntityId ? null : intake.currency,
+                  excluded: false,
+                  excludedAcknowledged: false,
+                  overrideReason: persistedToCatalog
+                    ? `Added to workspace catalog (${savedSku}) via chat`
+                    : `Quote-only custom item (${intake.description.slice(0, 120)})`,
+                },
+              ],
+            },
+            false,
+            { skipThreadAccessCheck: true },
+          );
+          preHandledActiveReviewId = createdRev.id;
+          const updGap = deriveQuoteGapModel(createdRev);
+          const wfId = this.workflows.newWorkflowId();
+          const directDraftRes = updGap.canGenerate
+            ? await tryAuthorizeDirectDraftForTurn(createdRev, 'catalog_intake_complete', wfId)
+            : null;
+          upsertThreadCase({
+            workflowId: directDraftRes?.workflow.workflowId ?? wfId,
+            reviewId: createdRev.id,
+            draftCode: directDraftRes?.artifact.draftCode ?? null,
+            buyerName: matchedPending.buyerName ?? null,
+            status: directDraftRes ? 'draft_created' : 'review_ready',
+            focus: true,
+          });
+          if (directDraftRes) {
+            preHandledWorkflow = directDraftRes.workflow;
+            preHandledDirectText = `${catalogSaveNote}\n\n${directDraftRes.summaryText}`;
+          } else {
+            preHandledWorkflow = await this.workflows.computeContractForReview(
+              ws,
+              ctx.threadId,
+              createdRev.id,
+              scope.effectiveAudience,
+              scope.capabilities,
+              { turnId: ctx.turnId, prefetchedReview: createdRev },
+            );
+            preHandledDirectText = `${catalogSaveNote}\n\nYour draft quotation preview with **${intake.productName}** is ready below — click **Open** to edit any field, or click **Confirm** to generate the PDF.`;
+          }
+        }
+      }
+    }
 
     // 2) For slow/multi-step/RFQ turns, persist requirement slots BEFORE dispatch so live SSE/poll sees them immediately.
     //    For fast single-pass deterministic/exact turns with no attachments, defer slot INSERT into the atomic final commit (saves 1 full DB transaction!).
@@ -1580,20 +2765,22 @@ export class ConversationService {
     };
 
     const MAX_REQ_CONCURRENCY = 8;
-    const settled = new Array<RequirementExecutionResult>(requirements.length);
-    let nextReqIdx = 0;
-    const workerCount = Math.min(MAX_REQ_CONCURRENCY, Math.max(1, requirements.length));
-    await Promise.all(
-      Array.from({ length: workerCount }, async () => {
-        while (true) {
-          const i = nextReqIdx;
-          nextReqIdx += 1;
-          if (i >= requirements.length) break;
-          settled[i] = await runRequirement(requirements[i], i);
-        }
-      }),
-    );
-    reqResults.push(...settled);
+    if (preHandledDirectText === null) {
+      const settled = new Array<RequirementExecutionResult>(requirements.length);
+      let nextReqIdx = 0;
+      const workerCount = Math.min(MAX_REQ_CONCURRENCY, Math.max(1, requirements.length));
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (true) {
+            const i = nextReqIdx;
+            nextReqIdx += 1;
+            if (i >= requirements.length) break;
+            settled[i] = await runRequirement(requirements[i], i);
+          }
+        }),
+      );
+      reqResults.push(...settled);
+    }
 
     // Check cancellation before expensive rendering when turn has been running long or isn't fast single-pass
     // (Atomic CAS `WHERE cancelled_at IS NULL` in final commit always protects against late races!)
@@ -1616,9 +2803,9 @@ export class ConversationService {
     const allSourceVersions = new Set<string>();
     const rawDisplayed: Array<Omit<DisplayedItemMemory, 'ordinal' | 'turnId'>> = [];
     let clarification: string | null = null;
-    let directResponseText: string | null = null;
-    let workflowContract: WorkflowInteractionContract | null = null;
-    let nextActiveReviewId: string | null = ctx.memory.activeReviewId ?? null;
+    let directResponseText: string | null = preHandledDirectText;
+    let workflowContract: WorkflowInteractionContract | null = preHandledWorkflow;
+    let nextActiveReviewId: string | null = preHandledActiveReviewId ?? ctx.memory.activeReviewId ?? null;
     let nextExplicitSelected = ctx.memory.explicitSelectedItems;
 
     for (const r of reqResults) {
@@ -1648,10 +2835,14 @@ export class ConversationService {
       requirements[0].intent === 'quote_workflow' &&
       requirements[0].queryMode === 'no_retrieval';
     const isQuoteDiscovery =
+      preHandledDirectText === null &&
       requirements.length >= 1 &&
-      requirements.every((r) => r.intent === 'quote_workflow' && r.queryMode === 'discovery');
+      requirements.every((r) => r.intent === 'quote_workflow') &&
+      requirements.some((r) => r.queryMode === 'discovery');
     const isStructuredQuoteLines =
-      requirements.length > 0 && requirements.every((r) => r.intent === 'quote_workflow' && r.structuredSelection);
+      preHandledDirectText === null &&
+      requirements.length > 0 &&
+      requirements.every((r) => r.intent === 'quote_workflow' && r.structuredSelection);
 
     const actorScope: ConversationActorScope | undefined = scope.actorId
       ? { userId: scope.actorId, canViewAll: scope.capabilities.includes('conversations.view_all') }
@@ -1668,7 +2859,9 @@ export class ConversationService {
       }
     };
 
-    if (isMetaClarify) {
+    if (preHandledDirectText !== null) {
+      // Already handled cleanly by Pre-Handler Multi-Case Router (0 discovery/embedding/OCR calls!)
+    } else if (isMetaClarify) {
       const currentWf = await this.workflows.getThreadWorkflow(ws, ctx.threadId, scope.effectiveAudience, scope.capabilities);
       directResponseText = this.workflows.explainActiveWorkflowField(
         currentWf.workflow?.nextAction ?? null,
@@ -1981,6 +3174,12 @@ export class ConversationService {
       if (buyerPhone) initialBuyerDetails.phone = buyerPhone;
       if (buyerEmail) initialBuyerDetails.email = buyerEmail;
       if (buyerAddress) initialBuyerDetails.address = buyerAddress;
+      if (commercialFacts?.buyerShipToAddress) {
+        initialBuyerDetails.shipToAddress = commercialFacts.buyerShipToAddress;
+      }
+      if (commercialFacts?.buyerShipToName) {
+        initialBuyerDetails.shipToName = commercialFacts.buyerShipToName;
+      }
       if (buyerTaxId) initialBuyerDetails.taxId = buyerTaxId; // NEVER stores placeholder like XXXXXXXX as verified!
 
       if (hasExistingThreadContext) {
@@ -2097,12 +3296,39 @@ export class ConversationService {
       if (directDraftRes) {
         workflowContract = directDraftRes.workflow;
         directResponseText = directDraftRes.summaryText;
-      } else if (workflowContract.nextAction?.kind === 'enter_quantities' && !combinedTotal) {
+      }
+      upsertThreadCase({
+        workflowId: workflowContract?.workflowId ?? `wf_${review.id}`,
+        reviewId: review.id,
+        draftCode: directDraftRes?.artifact.draftCode ?? null,
+        buyerName,
+        billingAddress: buyerAddress,
+        deliveryAddress: commercialFacts?.buyerShipToAddress ?? null,
+        status: directDraftRes ? 'draft_created' : gapModel.canGenerate ? 'review_ready' : 'awaiting_input',
+        focus: true,
+      });
+      await this.workingContext?.openCase(ws, {
+        threadId: ctx.threadId,
+        originTurnId: ctx.turnId,
+        workflowId: workflowContract?.workflowId ?? `wf_${review.id}`,
+        actorUserId: scope.actorId,
+        effectiveAudience: scope.effectiveAudience,
+        reviewId: review.id,
+        requestedOperation: 'create_quotation',
+        directDraftAuthorized: Boolean(directDraftRes),
+        authorizationMethod: directDraftRes ? 'chat_requested_draft' : 'manual_confirm',
+        state: directDraftRes ? 'draft_created' : gapModel.canGenerate ? 'review_ready' : 'awaiting_input',
+        sourceAt: anchorNowUtc,
+      });
+      if (directDraftRes) {
+        // Direct draft already created and summarized above
+      } else if (workflowContract.state === 'needs_quantities' && !combinedTotal) {
+        // Keep chat-only flow without mounting manual quantity forms
         directResponseText = `${formatMissingQuantitiesPrompt(review, gapModel, parsed.language)}${placeholderNote}`.trim();
       } else {
         const nextStepQuestion = hasCommercialBlockers
           ? `Before generating a PDF, please resolve: ${blockingDecisions.map((b) => b.message).join(' ')}`
-          : workflowContract.nextAction?.kind === 'enter_quantities'
+          : workflowContract.state === 'needs_quantities'
             ? combinedTotal
               ? `You asked for ${combinedTotal.total}${combinedTotal.unit ? ` ${combinedTotal.unit}` : ''} total across ${combinedTotal.skus.join(' and ')}. How many of each would you like to quote?`
               : 'Please enter the missing quantity for the line(s) below.'
@@ -2164,29 +3390,89 @@ export class ConversationService {
         }
       }
     } else if (isQuoteDiscovery) {
-      // Evidence-first named quote resolution (single OR multiple plain-name offerings):
-      // - If EVERY requested offering uniquely resolves to 1 verified catalog match -> create the Quote Review DIRECTLY
-      //   (no 6-model selection list, no unrelated alternatives, exact subtotal, ask ONLY for missing client field!).
-      // - Otherwise -> present ONLY plausible variants for the ambiguous offering(s) and preserve full commercial facts.
+      // Unified Conversational Zero-Picker Quotation Engine (Sections 1, 3, 5 & 6):
+      //  - Resolves every requested line deterministically via `resolveVariantForDemand`
+      //    (exact -> unique proven -> preference -> tenant default -> standard verified match).
+      //  - NEVER emits `select_items`, `enter_quantities`, or `provide_quote_details` pickers/forms.
+      //  - Preserves ALL lines in exact source order (both resolved and gap/compatibility-pending lines),
+      //    both billing & delivery addresses, discount, freight, and payment terms.
+      //  - When all lines are verified & complete -> IMMEDIATELY commits one private draft + PDF!
+      //  - When quantities are partially missing (e.g. 5 of 10) -> saves all lines & known quantities,
+      //    asks ONE short natural-language question naming ONLY the missing quantities in order!
+      //  - When zero candidates pass for ALL items -> returns zero alternatives, zero prices, one clear statement!
       const req0 = requirements[0];
       const commercialFacts = requirements.find((r) => r.commercialFacts)?.commercialFacts ?? null;
-      const perReqMatches = requirements.map((req, idx) => {
+
+      const resolvedEntries = requirements.map((req, idx) => {
         const exec = reqResults[idx];
-        const selectable = (exec?.displayedItems ?? []).filter(
-          (d) => !d.entityKind || isSelectableCatalogKind(d.entityKind),
-        );
         const hasSearchError = Boolean(
           exec?.status === 'failed' ||
             exec?.gaps.some((g) => g.kind === 'branch_error' || g.kind === 'incomplete_search'),
         );
-        return { req, exec, selectable, hasSearchError };
+        const compatGap = exec?.gaps.find((g) => g.kind === 'compatibility_unverified') ?? null;
+
+        // Build verifiable candidates from allEligibleCandidates (preferred) or displayedItems
+        const pool =
+          exec?.allEligibleCandidates && exec.allEligibleCandidates.length > 0
+            ? exec.allEligibleCandidates
+                .filter((c) => isSelectableCatalogKind(c.entityKind))
+                .map((c) => ({
+                  entityId: c.entityId,
+                  entityKind: c.entityKind,
+                  code: c.code,
+                  title: c.title,
+                  score: c.score,
+                  observations: c.priceAmount
+                    ? [{ kind: 'price', amount: c.priceAmount, valueState: 'value' }]
+                    : [],
+                }))
+            : (exec?.displayedItems ?? [])
+                .filter((d) => !d.entityKind || isSelectableCatalogKind(d.entityKind))
+                .map((d) => ({
+                  entityId: d.entityId,
+                  entityKind: d.entityKind ?? 'product_variant',
+                  code: d.code,
+                  title: d.title,
+                  score: 1,
+                  observations: d.priceAmount
+                    ? [{ kind: 'price', amount: d.priceAmount, valueState: 'value' }]
+                    : [],
+                }));
+
+        const demand = analyzeRequestedDemand(req.normalizedQuery ?? req.rawText);
+        const resolution = resolveVariantForDemand({ demand, verifiedCandidates: pool });
+        return { req, exec, hasSearchError, compatGap, resolution };
       });
 
-      const allUniquelyMatched =
-        perReqMatches.length > 0 &&
-        perReqMatches.every((m) => m.selectable.length === 1 && !m.hasSearchError);
+      const resolvedCount = resolvedEntries.filter((e) => e.resolution.status === 'resolved').length;
+      const hasSearchError = resolvedEntries.some((e) => e.hasSearchError);
 
-      if (allUniquelyMatched && scope.actorId && scope.capabilities.includes('quotes.review')) {
+      if (resolvedCount === 0 && hasSearchError) {
+        directResponseText =
+          'I could not complete the catalog search right now due to a temporary lookup error. Please retry in a moment or share the exact catalog code(s).';
+      } else if (resolvedCount === 0) {
+        const compatNotes = resolvedEntries.map((e) => e.compatGap?.message).filter(Boolean);
+        const canSaveToCatalog =
+          scope.capabilities.includes('knowledge.import') &&
+          scope.capabilities.includes('knowledge.publish');
+        if (compatNotes.length === 0) {
+          nextPendingMissingCatalogItems = requirements.map((r) => ({
+            title: (r.normalizedQuery ?? r.rawText).trim(),
+            quantity: r.quantity ?? null,
+            unit: r.unit ?? null,
+            buyerName: commercialFacts?.buyerName ?? req0.buyerName ?? null,
+            discountPct: commercialFacts?.discountPct ?? null,
+            requestedAt: anchorNowIso,
+          }));
+        }
+        directResponseText =
+          compatNotes.length > 0
+            ? compatNotes.join(' ')
+            : `I did not find any verified catalog items matching ${requirements.map((r) => `"${r.normalizedQuery ?? r.rawText}"`).join(', ')}. ` +
+              (canSaveToCatalog
+                ? `Please share the **unit price** and a short **description/specs** (plus optional SKU) — I’ll save it to your **Product Catalog & AI search index (pgvector)** for future quotes and prepare your quotation right away (or say *"quote only"* to use it just for this quote).`
+                : `Share an exact catalog code, or tell me the unit price if you want to add it as a quote-only custom item.`);
+      } else if (scope.actorId && scope.capabilities.includes('quotes.review')) {
         const shippingCharge = requirements.find((r) => r.shippingCharges)?.shippingCharges ?? null;
         const freightCharge =
           commercialFacts?.freightMode
@@ -2218,19 +3504,42 @@ export class ConversationService {
         if (buyerPhone) initialBuyerDetails.phone = buyerPhone;
         if (buyerEmail) initialBuyerDetails.email = buyerEmail;
         if (buyerAddress) initialBuyerDetails.address = buyerAddress;
+        if (commercialFacts?.buyerShipToAddress) {
+          initialBuyerDetails.shipToAddress = commercialFacts.buyerShipToAddress;
+        }
+        if (commercialFacts?.buyerShipToName) {
+          initialBuyerDetails.shipToName = commercialFacts.buyerShipToName;
+        }
         if (buyerTaxId) initialBuyerDetails.taxId = buyerTaxId;
 
-        const reviewLines = perReqMatches.map(({ req, selectable }) => {
-          const hit = selectable[0];
+        const reviewLines = resolvedEntries.map(({ req, resolution }) => {
+          if (resolution.status === 'resolved') {
+            const hit = resolution.chosen;
+            return {
+              requirementText: req.rawText,
+              requestedCode: hit.code,
+              entityId: hit.entityId,
+              itemCode: hit.code,
+              itemTitle: hit.title,
+              itemKind: (hit.entityKind === 'service_offering' ? 'service_offering' : 'product_variant') as
+                | 'product_variant'
+                | 'service_offering',
+              requestedQuantity: req.quantity ?? null,
+              quotedQuantity: req.quantity ?? null,
+              unit: req.unit ?? null,
+              location: 'default',
+              discountPct: commercialFacts?.discountPct ?? 0,
+              excluded: false,
+              excludedAcknowledged: false,
+            };
+          }
           return {
             requirementText: req.rawText,
-            requestedCode: hit.code,
-            entityId: hit.entityId,
-            itemCode: hit.code,
-            itemTitle: hit.title,
-            itemKind: (hit.entityKind === 'service_offering' ? 'service_offering' : 'product_variant') as
-              | 'product_variant'
-              | 'service_offering',
+            requestedCode: req.entityRefs[0]?.raw ?? null,
+            entityId: null,
+            itemCode: null,
+            itemTitle: req.normalizedQuery ?? req.rawText,
+            itemKind: 'product_variant' as const,
             requestedQuantity: req.quantity ?? null,
             quotedQuantity: req.quantity ?? null,
             unit: req.unit ?? null,
@@ -2274,146 +3583,118 @@ export class ConversationService {
             quantity: l.quotedQuantity,
             unit: l.unit,
           }));
-        workflowContract = await this.workflows.computeContractForReview(
-          ws,
-          ctx.threadId,
-          review.id,
-          scope.effectiveAudience,
-          scope.capabilities,
-          { turnId: ctx.turnId, prefetchedReview: review },
+
+        const gapModel = deriveQuoteGapModel(review);
+        const wfId = this.workflows.newWorkflowId();
+        const directDraftRes = gapModel.canGenerate
+          ? await tryAuthorizeDirectDraftForTurn(review, 'create_quotation', wfId)
+          : null;
+
+        // Infer buyer city cleanly from billing/delivery address for conversational case addressing ("Pune wali", "Bengaluru")
+        const cityMatch = /\b([A-Z][a-z]{3,24}),\s*(?:Maharashtra|Karnataka|Tamil\s+Nadu|Gujarat|Telangana|Delhi|West\s+Bengal|Kerala|Uttar\s+Pradesh|Rajasthan|Haryana)\b/.exec(
+          `${buyerAddress ?? ''} ${commercialFacts?.buyerShipToAddress ?? ''}`,
         );
+        const openedCase = upsertThreadCase({
+          workflowId: directDraftRes?.workflow.workflowId ?? wfId,
+          reviewId: review.id,
+          draftCode: directDraftRes?.artifact.draftCode ?? null,
+          buyerName,
+          buyerCity: cityMatch?.[1] ?? null,
+          billingAddress: buyerAddress,
+          deliveryAddress: commercialFacts?.buyerShipToAddress ?? null,
+          status: directDraftRes ? 'draft_created' : gapModel.canGenerate ? 'review_ready' : 'awaiting_input',
+          focus: true,
+        });
+        await this.workingContext?.openCase(ws, {
+          threadId: ctx.threadId,
+          originTurnId: ctx.turnId,
+          workflowId: openedCase.workflowId,
+          actorUserId: scope.actorId,
+          effectiveAudience: scope.effectiveAudience,
+          reviewId: review.id,
+          requestedOperation: 'create_quotation',
+          directDraftAuthorized: Boolean(directDraftRes),
+          authorizationMethod: directDraftRes ? 'chat_requested_draft' : 'manual_confirm',
+          state: directDraftRes ? 'draft_created' : gapModel.canGenerate ? 'review_ready' : 'awaiting_input',
+          sourceAt: anchorNowUtc,
+        });
 
-        const curCode = review.totals?.currency ?? freightCharge?.currency ?? 'INR';
-        const totalAmt = review.totals?.grandTotal ?? review.totals?.subtotal ?? null;
-        const taxSuffix = review.totals?.taxConfirmed ? ' incl. tax' : ' before tax';
-        const missingBuyer =
-          workflowContract.nextAction?.kind === 'provide_quote_details'
-            ? ((workflowContract.nextAction.payload?.missingFields as string[] | undefined) ?? [])
-            : [];
-        const hasMissingQty = review.lines.some((l) => !l.excluded && (!l.quotedQuantity || Number(l.quotedQuantity) <= 0));
-        const nextQ =
-          workflowContract.nextAction?.kind === 'enter_quantities'
-            ? 'What quantity would you like to quote?'
-            : missingBuyer.length === 1 && missingBuyer[0] === 'phone'
-              ? 'What phone number should I put on the quotation?'
-              : missingBuyer.length === 1 && missingBuyer[0] === 'buyerName'
-                ? "What's the client's name?"
-                : missingBuyer.length >= 2
-                  ? "What's the client's name and phone number?"
-                  : workflowContract.state === 'review_ready'
-                    ? 'Review the details below and select **Generate Quotation PDF** when you’re ready.'
-                    : 'Please review the highlighted item below.';
-
-        if (review.lines.length === 1) {
-          const l0 = review.lines[0];
-          const qtyPrefix = l0.quotedQuantity ? `${l0.quotedQuantity}${l0.unit ? ` ${l0.unit}` : ''} × ` : '';
-          const subtotalPart =
-            totalAmt && Number(totalAmt) > 0 && !hasMissingQty
-              ? ` The subtotal is **${formatBriefMoney(totalAmt, curCode)}**${taxSuffix}.`
-              : '';
-          directResponseText = `I’ve added ${qtyPrefix}**${l0.itemTitle ?? l0.itemCode}**${buyerName ? ` for **${buyerName}**` : ''}.${subtotalPart} ${nextQ}`;
-        } else {
-          const summaryRows = review.lines
+        if (directDraftRes) {
+          workflowContract = directDraftRes.workflow;
+          directResponseText = directDraftRes.summaryText;
+        } else if (gapModel.canGenerate) {
+          workflowContract = await this.workflows.computeContractForReview(
+            ws,
+            ctx.threadId,
+            review.id,
+            scope.effectiveAudience,
+            scope.capabilities,
+            { turnId: ctx.turnId, prefetchedReview: review },
+          );
+          const cur = review.totals?.currency ?? freightCharge?.currency ?? 'INR';
+          const totalAmt = review.totals?.grandTotal ?? review.totals?.subtotal ?? null;
+          const taxSuffix = review.totals?.taxConfirmed ? ' incl. tax' : ' before tax';
+          const lineSummary = review.lines
             .map(
               (l) =>
-                `- **${l.itemTitle ?? l.itemCode}** (\`${l.itemCode ?? '—'}\`) · Qty: ${l.quotedQuantity ?? 'missing'}${l.unit ? ` ${l.unit}` : ''}${l.lineSubtotal && Number(l.lineSubtotal) > 0 ? ` · ${formatBriefMoney(l.lineSubtotal, l.currency ?? curCode)}` : ''}`,
+                `- **${l.itemTitle ?? l.itemCode ?? l.requirementText}** (\`${l.itemCode ?? '—'}\`) · Qty: ${l.quotedQuantity ?? '—'}${l.unit ? ` ${l.unit}` : ''}${l.lineSubtotal && Number(l.lineSubtotal) > 0 ? ` · ${formatBriefMoney(l.lineSubtotal, l.currency ?? cur)}` : ''}`,
             )
             .join('\n');
-          const subtotalPart =
-            totalAmt && Number(totalAmt) > 0 && !hasMissingQty
-              ? `\n\nSubtotal: **${formatBriefMoney(totalAmt, curCode)}**${taxSuffix}.`
-              : '';
-          directResponseText = `I’ve added **${review.lines.length} items**${buyerName ? ` for **${buyerName}**` : ''}:\n\n${summaryRows}${subtotalPart}\n\n${nextQ}`;
-        }
-      } else {
-        const hasSearchError = perReqMatches.some((m) => m.hasSearchError);
-        const matches = rawDisplayed.filter((d) => !d.entityKind || isSelectableCatalogKind(d.entityKind));
-        if (hasSearchError && matches.length === 0) {
           directResponseText =
-            'I could not complete the catalog search right now due to a temporary lookup error. Please retry in a moment or share the exact catalog code(s).';
-        } else if (matches.length === 0) {
-          directResponseText = `I kept your quotation request${req0.quantity ? ` (Qty: **${req0.quantity}${req0.unit ? ` ${req0.unit}` : ''}**)` : ''}, but I did not find verified catalog items matching all requested specifications. Please confirm the exact model code or relax a filter.`;
+            `I’ve prepared the draft quotation${buyerName ? ` for **${buyerName}**` : ''} with **${review.lines.length} line(s)**` +
+            `${totalAmt && Number(totalAmt) > 0 ? ` — **${formatBriefMoney(totalAmt, cur)}**${taxSuffix}` : ''}.\n\n${lineSummary}` +
+            `\n\nClick **Open** below to preview or edit any field, send changes here in chat, or click **Confirm** to generate your downloadable PDF.`;
         } else {
-          await this.workflows.retireOpenSelectionActions(ws, ctx.threadId);
-          nextPendingQuoteContext = {
-            rawMessage: ctx.message,
-            normalizedQuery: req0.normalizedQuery ?? req0.rawText,
-            quantity: req0.quantity ?? null,
-            unit: req0.unit ?? null,
-            commercialFacts: commercialFacts ?? null,
-            hardPredicates: req0.hardPredicates,
-            turnId: ctx.turnId,
-          };
-          const emittedSlice = matches.slice(0, 10);
-          quoteDiscoveryEmittedItems = emittedSlice.map((d, i) => ({
-            ...d,
-            ordinal: i + 1,
-            turnId: ctx.turnId,
-          }));
-          const wfId = this.workflows.newWorkflowId();
-          const selectAction = await this.workflows.proposeAction(ws, {
-            threadId: ctx.threadId,
-            turnId: ctx.turnId,
-            reviewId: null,
-            workflowId: wfId,
-            kind: 'select_items',
-            effectiveAudience: scope.effectiveAudience,
-            revision: 1,
-            dependencyVersion: 'v1',
-            payload: {
-              reason: 'quote_discovery_needs_model_selection',
-              lineIds: [],
-              allowedChoices: ['start_quote'],
-              canSkip: true,
-              requestedQuantity: req0.quantity ?? null,
-              requestedUnit: req0.unit ?? null,
-              quantityDistribution: req0.quantityDistribution ?? 'single_model',
-              commercialFacts: commercialFacts ?? null,
-              items: emittedSlice.map((d) => ({
-                entityId: d.entityId,
-                code: d.code,
-                title: d.title,
-                priceAmount: d.priceAmount ?? null,
-                currency: d.currency ?? null,
-                basis: d.basis ?? null,
-                defaultQuantity: req0.quantity ?? null,
-                unit: req0.unit ?? null,
-              })),
-            },
-          });
-          // Authoritative selection pointer for Quote B — takes precedence over older activeReviewId (Quote A)!
-          if (ctx.memory.activeReviewId) {
-            pushPriorReview(ctx.memory.activeReviewId, null);
+          // Conversational-only gap handling: ZERO manual quantity forms or product pickers!
+          workflowContract = null;
+          const activeLines = review.lines.filter((l) => !l.excluded);
+          const knownQtyLines = activeLines.filter((l) => l.quotedQuantity && Number(l.quotedQuantity) > 0);
+          const missingQtyLines = activeLines.filter((l) => !l.quotedQuantity || Number(l.quotedQuantity) <= 0);
+          const unresolvedItemEntries = resolvedEntries.filter((e) => e.resolution.status !== 'resolved');
+
+          const parts: string[] = [];
+          if (knownQtyLines.length > 0) {
+            const savedList = knownQtyLines
+              .map((l) => `${l.quotedQuantity} × ${l.itemTitle ?? l.requirementText}`)
+              .join(', ');
+            parts.push(
+              `I’ve saved **${activeLines.length} line(s)**${buyerName ? ` for **${buyerName}**` : ''}` +
+                `${commercialFacts?.discountPct ? ` (${commercialFacts.discountPct}% discount)` : ''}` +
+                ` with **${knownQtyLines.length}** known quantities (${savedList}).`,
+            );
+          } else {
+            parts.push(`I’ve saved **${activeLines.length} line(s)**${buyerName ? ` for **${buyerName}**` : ''}.`);
           }
-          nextActiveSelection = {
-            workflowId: wfId,
-            actionId: selectAction.id,
-            actionRevision: 1,
-            sourceTurnId: ctx.turnId,
-            categoryLabel: req0.normalizedQuery ?? req0.rawText,
-            queryLabel: req0.normalizedQuery ?? req0.rawText,
-            resultSessionId: null,
-            pageNumber: 1,
-            items: quoteDiscoveryEmittedItems,
-            commercialFacts: commercialFacts ?? null,
-            requestedQuantity: req0.quantity ?? null,
-            requestedUnit: req0.unit ?? null,
-          };
-          nextSelectionHistory = [...nextSelectionHistory.slice(-2), nextActiveSelection];
-          workflowContract = {
-            workflowId: wfId,
-            reviewId: null,
-            revision: 1,
-            state: 'needs_selection',
-            actionState: 'proposed',
-            nextAction: selectAction,
-          };
-          const listLines = emittedSlice
-            .map((m, i) => `${i + 1}. **${m.title}** (\`${m.code}\`)${m.priceAmount ? ` — ${formatBriefMoney(m.priceAmount, m.currency)}` : ''}`)
-            .join('\n');
-          directResponseText =
-            `I found **${emittedSlice.length}** matching option(s) for this quotation` +
-            `${req0.quantity ? ` (quantity: **${req0.quantity}${req0.unit ? ` ${req0.unit}` : ''}**)` : ''}. Select which model(s) to include below:\n\n${listLines}`;
+
+          if (unresolvedItemEntries.length > 0) {
+            const canSaveToCatalog =
+              scope.capabilities.includes('knowledge.import') &&
+              scope.capabilities.includes('knowledge.publish');
+            const gapMsgs = unresolvedItemEntries.map((e) => {
+              if (e.compatGap) return `**${e.req.normalizedQuery ?? e.req.rawText}**: ${e.compatGap.message}`;
+              return `**${e.req.normalizedQuery ?? e.req.rawText}**: not found in your uploaded catalog (left unpriced)`;
+            });
+            parts.push(
+              `Needs confirmation:\n${gapMsgs.map((m) => `- ${m}`).join('\n')}` +
+                (unresolvedItemEntries.some((e) => !e.compatGap)
+                  ? canSaveToCatalog
+                    ? `\n\nTo add the missing item(s) to your **Product Catalog & AI search index (pgvector)** for future quotes, reply with the **unit price** and a short **description/specs** (plus optional SKU). Say *"quote only"* to use it only for this quotation, or *"skip"* to generate the quotation with the verified items.`
+                    : `\n\nShare an exact catalog code or quote-only unit price (or say *"skip"* to generate the quotation with the verified items).`
+                  : ''),
+            );
+          }
+
+          if (missingQtyLines.length > 0) {
+            const missingNames = missingQtyLines
+              .map((l) => l.requirementText || l.itemTitle || `Line #${l.ordinal}`)
+              .join(', ');
+            parts.push(
+              `What quantities do you need for the remaining **${missingQtyLines.length}** item(s): ${missingNames}? ` +
+                `(You can reply with the numbers in order or name each item.)`,
+            );
+          }
+
+          directResponseText = parts.join('\n\n');
         }
       }
     } else if (isPureQuoteStart) {
@@ -2900,7 +4181,7 @@ export class ConversationService {
                   }
                 }
                 if (!directResponseText) {
-                  if (workflowContract.nextAction?.kind === 'enter_quantities') {
+                  if (workflowContract.state === 'needs_quantities' && updGap.missingQuantityRows.length > 0) {
                     directResponseText = formatMissingQuantitiesPrompt(updated, updGap, parsed.language);
                   } else {
                     const updTotal = formatBriefMoney(updated.totals?.grandTotal ?? updated.totals?.subtotal, updated.totals?.currency);
@@ -2996,7 +4277,7 @@ export class ConversationService {
                   { turnId: ctx.turnId },
                 );
                 const updGap = deriveQuoteGapModel(updated);
-                if (workflowContract.nextAction?.kind === 'enter_quantities' && updGap.missingQuantityRows.length > 0) {
+                if (workflowContract.state === 'needs_quantities' && updGap.missingQuantityRows.length > 0) {
                   const codeLabel = targetLine.itemCode ?? targetLine.itemTitle ?? `Line #${targetLine.ordinal}`;
                   directResponseText = `Saved **#${targetLine.ordinal}** (${codeLabel}) as **${cmd.newQuantity}**.\n\n${formatMissingQuantitiesPrompt(updated, updGap, parsed.language)}`;
                 } else {
@@ -3193,6 +4474,76 @@ export class ConversationService {
             } else {
               directResponseText = 'That item is not in the active quotation review.';
             }
+          } else if (cmd.kind === 'drop_unresolved_and_finalize' || cmd.kind === 'finalize_active_quote') {
+            let workingRev = activeRev;
+            const droppedLabels: string[] = [];
+            if (cmd.kind === 'drop_unresolved_and_finalize') {
+              const unresolvedLines = activeRev.lines.filter(
+                (l) =>
+                  !l.excluded &&
+                  ((!l.entityId && !l.unitPrice) ||
+                    !l.quotedQuantity ||
+                    !Number.isFinite(Number(l.quotedQuantity)) ||
+                    Number(l.quotedQuantity) <= 0),
+              );
+              if (unresolvedLines.length > 0) {
+                for (const ul of unresolvedLines) {
+                  droppedLabels.push(ul.itemTitle ?? ul.itemCode ?? ul.requirementText ?? `Line #${ul.ordinal}`);
+                }
+                workingRev = await this.quotations.patchReview(ws, scope.actorId, scope.effectiveAudience, activeRev.id, {
+                  expectedRevision: activeRev.revision,
+                  audience: scope.effectiveAudience,
+                  lineUpdates: unresolvedLines.map((ul) => ({
+                    lineId: ul.id,
+                    excluded: true,
+                    excludedAcknowledged: true,
+                  })),
+                });
+              }
+            }
+            const remainingActive = workingRev.lines.filter((l) => !l.excluded);
+            if (remainingActive.length === 0) {
+              directResponseText =
+                'There are no verified items left in this quotation. Share the products or catalog codes with quantities to prepare a quote.';
+            } else {
+              const committed = await tryAuthorizeDirectDraftForTurn(
+                workingRev,
+                'finalize_quotation',
+                ctx.memory.activeWorkflowId ?? `wf_${workingRev.id}`,
+              );
+              if (committed) {
+                workflowContract = committed.workflow;
+                nextActiveReviewId = workingRev.id;
+                directResponseText =
+                  droppedLabels.length > 0
+                    ? `Skipped the unresolved item(s) (${droppedLabels.join(', ')}) and generated your quotation.\n\n${committed.summaryText}`
+                    : committed.summaryText;
+              } else {
+                workflowContract = await this.workflows.computeContractForReview(
+                  ws,
+                  ctx.threadId,
+                  workingRev.id,
+                  scope.effectiveAudience,
+                  scope.capabilities,
+                  { turnId: ctx.turnId },
+                );
+                const gap = deriveQuoteGapModel(workingRev);
+                const blockerLineIds = new Set(gap.commercialBlockers.map((b) => b.lineId).filter(Boolean));
+                const reasons = [
+                  ...gap.commercialBlockers.map((b) => b.message),
+                  ...gap.missingQuantityRows
+                    .filter((r) => !blockerLineIds.has(r.lineId))
+                    .map((r) => `quantity for ${r.displayName}`),
+                  ...gap.unresolvedMatches
+                    .filter((r) => !blockerLineIds.has(r.lineId))
+                    .map((r) => `catalog match for ${r.displayName}`),
+                ];
+                directResponseText =
+                  reasons.length > 0
+                    ? `Before generating the quotation PDF, please confirm:\n${reasons.map((r) => `- ${r}`).join('\n')}\n\nShare each missing item's **unit price & description** (to save it to your catalog and quote it), or reply **"skip and create quotation"** to generate the PDF with the verified items.`
+                    : `${droppedLabels.length > 0 ? `Skipped ${droppedLabels.join(', ')}. ` : ''}Draft quotation preview is ready for **${workingRev.buyerName ?? 'your quotation'}** (${remainingActive.length} item(s), total **${formatBriefMoney(workingRev.totals?.grandTotal ?? workingRev.totals?.subtotal, workingRev.totals?.currency ?? 'INR')}**${workingRev.totals?.taxConfirmed ? ' incl. tax' : ' before tax'}). Click **Open** to preview or edit any field, reply in chat with changes, or click **Confirm** to generate the PDF.`;
+              }
+            }
           }
         }
       } else if (req0.ordinalEdit && ctx.memory.activeReviewId && scope.actorId && scope.capabilities.includes('quotes.review')) {
@@ -3240,48 +4591,9 @@ export class ConversationService {
       }
 
       if (!directResponseText) {
-        const recentDisplayed = ctx.memory.displayedLists?.at(-1)?.items ?? [];
-        if (recentDisplayed.length > 0) {
-          const wfId = this.workflows.newWorkflowId();
-          const selectAction = await this.workflows.proposeAction(ws, {
-            threadId: ctx.threadId,
-            turnId: ctx.turnId,
-            reviewId: null,
-            workflowId: wfId,
-            kind: 'select_items',
-            effectiveAudience: scope.effectiveAudience,
-            revision: 1,
-            dependencyVersion: 'v1',
-            payload: {
-              reason: 'quote_requires_item_selection',
-              lineIds: [],
-              allowedChoices: ['start_quote', 'upload_rfq'],
-              canSkip: true,
-              items: recentDisplayed.map((d) => ({
-                entityId: d.entityId,
-                code: d.code,
-                title: d.title,
-                priceAmount: d.priceAmount ?? null,
-                currency: d.currency ?? null,
-                basis: d.basis ?? null,
-              })),
-            },
-          });
-          workflowContract = {
-            workflowId: wfId,
-            reviewId: null,
-            revision: 1,
-            state: 'needs_selection',
-            actionState: 'proposed',
-            nextAction: selectAction,
-          };
-          directResponseText =
-            'Yes — I can prepare a quotation. Select which of your recent options below you want to include (with quantities), or upload an RFQ file.';
-        } else {
-          nextPendingQuoteStart = true;
-          directResponseText =
-            'Yes. What would you like to quote? Send the products or services with quantities, or attach an RFQ.';
-        }
+        nextPendingQuoteStart = true;
+        directResponseText =
+          'Yes. What would you like to quote? Send the products or services with quantities, or attach an RFQ.';
       }
     }
 
@@ -3500,19 +4812,25 @@ export class ConversationService {
     const degraded = allBranches.some((b) => b.status === 'error' || b.status === 'degraded');
 
     const turnStatus: TurnResult['status'] =
-      failedCount === reqResults.length
-        ? 'failed'
-        : failedCount > 0 || partialCount > 0 || degraded
-          ? 'partial'
-          : 'completed';
+      preHandledDirectText !== null
+        ? 'completed'
+        : reqResults.length > 0 && failedCount === reqResults.length
+          ? 'failed'
+          : failedCount > 0 || partialCount > 0 || degraded
+            ? 'partial'
+            : 'completed';
 
-    // Core invariant: expose interactive browseItems ONLY when presentation explicitly enables select_for_quote
-    // (or conservative legacy mode without presentation) and no active workflow step owns the selector.
+    // Core invariant: expose read-only browseItems only when presentation enables catalog listing
+    // with an explicit catalog_reference block (or no presentation) and no active workflow owns the turn.
     const catalogMode = rendered.presentation?.catalogMode;
+    const hasCatalogReferenceBlock =
+      !rendered.presentation ||
+      rendered.presentation.blocks.some((b) => b.type === 'catalog_reference');
     const visibleBrowseItems =
       !workflowContract &&
       preliminaryBrowseItems.length > 0 &&
-      (catalogMode === undefined || catalogMode === 'select_for_quote')
+      hasCatalogReferenceBlock &&
+      (catalogMode === undefined || catalogMode === 'read_only' || catalogMode === 'select_for_quote')
         ? preliminaryBrowseItems.filter((item) => isSelectableCatalogKind(item.entityKind))
         : [];
 
@@ -3636,13 +4954,21 @@ export class ConversationService {
       };
     }
 
+    const summarizeAnswerForMemory = (raw: string): string => {
+      const cleaned = raw.trim();
+      if (cleaned.length <= 800) return cleaned;
+      // Preserve BOTH the opening summary AND the closing question / CTA so follow-up turns
+      // (e.g. "skip", "yes", "10 each") always know exactly what the assistant just asked!
+      return `${cleaned.slice(0, 300)}\n...\n${cleaned.slice(-480)}`;
+    };
+
     const nextRecentTurns = [
       ...(ctx.memory.recentTurns ?? []).slice(-3),
       {
         turnId: ctx.turnId,
         task: turnResult.task,
         messageText: ctx.message.slice(0, 300),
-        answerSummary: rendered.answerText.slice(0, 350),
+        answerSummary: summarizeAnswerForMemory(rendered.answerText),
         language: parsed.language,
         sourceAt: anchorNowIso,
       },
@@ -3698,6 +5024,9 @@ export class ConversationService {
       : ctx.memory.activeConstraints;
 
     const nextMemory: ThreadMemoryState = {
+      cases: nextCases,
+      focusedCaseId: nextFocusedCaseId,
+      undoSnapshots: nextUndoSnapshots,
       displayedLists: shouldAppendDisplayedList
         ? [
             ...(ctx.memory.displayedLists ?? []).slice(-3),
@@ -3726,6 +5055,7 @@ export class ConversationService {
       activeReviewSourceAt: nextActiveReviewSourceAt,
       pendingQuoteStart: nextPendingQuoteStart,
       pendingQuoteStartSourceAt: nextPendingQuoteStartSourceAt,
+      pendingMissingCatalogItems: nextPendingMissingCatalogItems,
       pendingQuoteContext: stampedPendingQuoteContext,
       lastPendingActionId: workflowContract?.nextAction?.id ?? ctx.memory.lastPendingActionId ?? null,
       lastPendingActionKind: workflowContract?.nextAction?.kind ?? ctx.memory.lastPendingActionKind ?? null,

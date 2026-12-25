@@ -16,6 +16,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Decimal } from 'decimal.js';
 import {
   BUILTIN_MEASURES,
+  convertUnit,
   evaluateMeasureFact,
   type MeasurePredicate,
 } from '../../knowledge/domain/measure-registry.js';
@@ -26,6 +27,11 @@ import {
   priceSubject,
 } from '../../knowledge/services/knowledge-retrieval.service.js';
 import { inferOfferingRole } from '../../knowledge/services/knowledge-capability.service.js';
+import {
+  analyzeRequestedDemand,
+  expandQuerySynonymsForSearch,
+  verifyCandidateRelevance,
+} from '../../knowledge/domain/relevance-verifier.js';
 import {
   formatStockShortfallPrompt,
   type PriceObservationCandidate,
@@ -262,6 +268,39 @@ export class ClaimVerifierService {
               return await this.verifyMeasureAndDiscovery(scope, req, onProgress, options);
             }
             return await this.verifyDiscovery(scope, req, onProgress, options);
+          }
+          // A price_lookup with zero entity references must NEVER be reported as 'verified' without retrieval!
+          if (req.intent === 'price_lookup') {
+            return {
+              requirement: req,
+              status: 'unverified',
+              branchOutcomes: [
+                {
+                  requirementId: req.id,
+                  route: 'no_retrieval',
+                  status: 'empty',
+                  candidates: 0,
+                  coverage: 'partial',
+                  duration: 0,
+                  safeError: null,
+                },
+              ],
+              supportedClaims: [],
+              conditionalClaims: [],
+              gaps: [
+                {
+                  requirementId: req.id,
+                  kind: 'ambiguous_reference',
+                  message: 'No product or service identifier was resolved for this price request.',
+                  retryable: false,
+                },
+              ],
+              clarification: 'Which product or service would you like the price for?',
+              actions: [],
+              displayedItems: [],
+              sourceVersions: [],
+              recoveryReason: null,
+            };
           }
           return {
             requirement: req,
@@ -1430,10 +1469,20 @@ export class ClaimVerifierService {
       .replace(/\s+/g, ' ')
       .trim();
     const searchQuery = strippedBudget.length >= 2 ? strippedBudget : baseQuery;
-    const extraSemanticQueries =
-      searchQuery.toLowerCase() !== req.rawText.trim().toLowerCase()
-        ? [req.rawText]
-        : undefined;
+    const semanticQuerySet = new Set<string>();
+    for (const q of req.catalogSearchQueries ?? []) {
+      const clean = q.trim();
+      if (clean.length >= 2 && clean.toLowerCase() !== searchQuery.toLowerCase()) {
+        semanticQuerySet.add(clean);
+      }
+    }
+    for (const syn of expandQuerySynonymsForSearch(searchQuery, 2)) {
+      if (syn.toLowerCase() !== searchQuery.toLowerCase()) semanticQuerySet.add(syn);
+    }
+    if (searchQuery.toLowerCase() !== req.rawText.trim().toLowerCase()) {
+      semanticQuerySet.add(req.rawText.trim());
+    }
+    const extraSemanticQueries = semanticQuerySet.size > 0 ? [...semanticQuerySet].slice(0, 3) : undefined;
 
     const discovery = await this.retrieval.discover(scope.workspaceId, {
       query: searchQuery,
@@ -1457,8 +1506,84 @@ export class ClaimVerifierService {
     }
 
     // Evaluate every measure predicate deterministically via the measure registry
+    // AND verify canonical measurements printed directly in catalog titles/descriptions
+    // (e.g., "Manual ABS Soap Dispenser Black 1000ML" where Excel put 1000ML in Product Name).
     const verifiedEntityIdsByPred: Array<Set<string>> = [];
     const allEvaluated: Map<string, ReturnType<typeof Object.assign>> = new Map();
+    const analyzedDemand = analyzeRequestedDemand(searchQuery);
+
+    const compareMeasureValue = (
+      candVal: Decimal,
+      operator: MeasurePredicate['operator'],
+      targetVal: Decimal,
+      maxVal: Decimal | null,
+    ): boolean => {
+      const tol = targetVal.abs().mul('0.01');
+      switch (operator) {
+        case '=':
+          return candVal.minus(targetVal).abs().lte(tol);
+        case '>=':
+          return candVal.gte(targetVal);
+        case '>':
+          return candVal.gt(targetVal);
+        case '<=':
+          return candVal.lte(targetVal);
+        case '<':
+          return candVal.lt(targetVal);
+        case 'between':
+          return maxVal ? candVal.gte(targetVal) && candVal.lte(maxVal) : candVal.gte(targetVal);
+        default:
+          return false;
+      }
+    };
+
+    const matchCandidateTitleMeasure = (
+      cand: DiscoveryCandidate,
+      mPred: MeasurePredicate,
+    ): { rawValue: string; canonicalValue: string; canonicalUnit: string } | null => {
+      const spec = BUILTIN_MEASURES[mPred.measureKey];
+      if (!spec) return null;
+      const targetCanonical = convertUnit(String(mPred.value), mPred.unit, spec.dimension);
+      if (!targetCanonical) return null;
+      const maxCanonical =
+        mPred.maxValue != null
+          ? convertUnit(String(mPred.maxValue), mPred.unit, spec.dimension)
+          : null;
+      const hay = [
+        cand.title ?? '',
+        ...(cand.facts ?? []).map((f) => `${f.valueText ?? ''} ${f.valueNumeric ?? ''}`),
+        ...(cand.contentSnippets ?? []),
+      ].join(' ');
+      const pat =
+        spec.dimension === 'volume'
+          ? /(\d+(?:\.\d+)?)\s*(ml|milliliters?|millilitres?|cc|ltrs?|liters?|litres?|l|gal|gallons?|fl\s*oz|oz)\b(?!-[A-Za-z])/gi
+          : spec.dimension === 'length'
+            ? /(\d+(?:\.\d+)?)\s*(mm|cm|m|mtr|mtrs|meters?|metres?|ft|feet|foot|inch|inches)\b/gi
+            : spec.dimension === 'sound'
+              ? /(\d+(?:\.\d+)?)\s*(db|dba|db\(a\))\b/gi
+              : null;
+      if (!pat) return null;
+      for (const m of hay.matchAll(pat)) {
+        const rawVal = m[1];
+        const rawUnit = m[2];
+        if (
+          rawUnit === 'l' &&
+          /\s/.test(m[0].slice(m[0].indexOf(rawVal) + rawVal.length, m[0].lastIndexOf(rawUnit)))
+        ) {
+          continue;
+        }
+        const candCanonical = convertUnit(rawVal, rawUnit, spec.dimension);
+        if (!candCanonical) continue;
+        if (compareMeasureValue(candCanonical.value, mPred.operator, targetCanonical.value, maxCanonical?.value ?? null)) {
+          return {
+            rawValue: m[0].trim(),
+            canonicalValue: candCanonical.value.toString(),
+            canonicalUnit: candCanonical.canonicalUnit,
+          };
+        }
+      }
+      return null;
+    };
 
     for (const mp of measurePreds) {
       const mPred: MeasurePredicate = {
@@ -1488,6 +1613,32 @@ export class ClaimVerifierService {
         if (this.isExcluded(v.entityId, v.code, v.title, req.exclusions)) continue;
         okSet.add(v.entityId);
         allEvaluated.set(`${v.entityId}|${mp.field}`, v);
+      }
+
+      // Also verify discovery candidates whose title/specs explicitly state the canonical measurement
+      // (only for verified-relevant sellable offerings; never relaxes strict duration/guarantee predicates).
+      if (mp.field === 'capacity' || mp.field === 'opening_width' || mp.field === 'noise_level') {
+        for (const cand of discovery.candidates) {
+          if (!cand.entityId || okSet.has(cand.entityId) || !isSelectableCatalogKind(cand.entityKind)) continue;
+          if (this.isExcluded(cand.entityId, cand.code ?? '', cand.title ?? '', req.exclusions)) continue;
+          const relVerdict = verifyCandidateRelevance(analyzedDemand, cand);
+          if (!relVerdict.accepted) continue;
+          const titleHit = matchCandidateTitleMeasure(cand, mPred);
+          if (titleHit) {
+            okSet.add(cand.entityId);
+            allEvaluated.set(`${cand.entityId}|${mp.field}`, {
+              entityId: cand.entityId,
+              code: cand.code ?? '',
+              title: cand.title ?? '',
+              fieldKey: mp.field,
+              rawValue: titleHit.rawValue,
+              canonicalValue: titleHit.canonicalValue,
+              canonicalUnit: titleHit.canonicalUnit,
+              reason: `Verified ${mp.field} (${titleHit.rawValue}) from catalog title/specification.`,
+              evidenceId: cand.evidenceIds[0] ?? cand.entityId,
+            });
+          }
+        }
       }
       verifiedEntityIdsByPred.push(okSet);
 
@@ -1541,12 +1692,37 @@ export class ClaimVerifierService {
       }
     }
 
-    // Apply explicit price ceiling & price range if present
+    // Apply explicit price ceiling & price range if present, and enforce relevance proof on quote_workflow
     const priceCeiling = req.hardPredicates.find((p) => p.kind === 'price_ceiling');
     const priceRange = req.hardPredicates.find((p) => p.kind === 'price_range');
+    const allEligibleCandidates: StoredResultCandidate[] = [];
     for (const entityId of survivingIds) {
       const snap = await this.retrieval.getEntitySnapshot(scope.workspaceId, entityId, scope.effectiveAudience);
       if (!snap) continue;
+      if (req.intent === 'quote_workflow' && isSelectableCatalogKind(snap.entity.entity_kind)) {
+        const discCand = discovery.candidates.find((c) => c.entityId === entityId);
+        const relCheck = verifyCandidateRelevance(
+          analyzedDemand,
+          discCand ?? {
+            entityId: snap.entity.id,
+            entityKind: snap.entity.entity_kind,
+            code: snap.entity.entity_key,
+            title: snap.entity.title,
+            facts: snap.facts.map((f) => ({
+              fieldKey: f.fieldKey,
+              valueText: f.valueText,
+              valueNumeric: f.valueNumeric,
+              valueState: f.valueState,
+            })),
+            observations: snap.observations.map((o) => ({
+              kind: o.kind,
+              amount: o.amount,
+              valueState: o.valueState,
+            })),
+          },
+        );
+        if (!relCheck.accepted) continue;
+      }
       const priceObs = snap.observations.find((o) => o.kind === 'price' && (o.valueState === 'value' || o.valueState === 'zero' || o.valueState === 'known'));
       if (priceCeiling) {
         if (!priceObs?.amount) continue;
@@ -1604,6 +1780,22 @@ export class ClaimVerifierService {
         basis: priceObs?.basis ?? null,
         sourceVersionId: snap.entity.source_version_id,
       });
+      if (isSelectableCatalogKind(snap.entity.entity_kind)) {
+        allEligibleCandidates.push({
+          entityId: snap.entity.id,
+          code: snap.entity.entity_key,
+          title: snap.entity.title,
+          entityKind: snap.entity.entity_kind,
+          verified: true,
+          reason: 'Verified measurement and catalog match',
+          score: discovery.candidates.find((c) => c.entityId === entityId)?.score ?? 1,
+          priceAmount: priceObs?.amount ?? null,
+          currency: priceObs?.currency ?? null,
+          basis: priceObs?.basis ?? null,
+          evidenceId: priceObs?.evidenceId ?? snap.entity.id,
+          sourceVersionId: snap.entity.source_version_id,
+        });
+      }
     }
 
     if (supportedClaims.length === 0) {
@@ -1628,6 +1820,7 @@ export class ClaimVerifierService {
       clarification: null,
       actions: [],
       displayedItems,
+      allEligibleCandidates,
       sourceVersions: discovery.sourceVersions,
       recoveryReason: discovery.recoveryReason,
     };
@@ -1661,10 +1854,20 @@ export class ClaimVerifierService {
       .replace(/\s+/g, ' ')
       .trim();
     const searchQuery = strippedBudget.length >= 2 ? strippedBudget : baseQuery;
-    const extraSemanticQueries =
-      searchQuery.toLowerCase() !== req.rawText.trim().toLowerCase()
-        ? [req.rawText]
-        : undefined;
+    const semanticQuerySet = new Set<string>();
+    for (const q of req.catalogSearchQueries ?? []) {
+      const clean = q.trim();
+      if (clean.length >= 2 && clean.toLowerCase() !== searchQuery.toLowerCase()) {
+        semanticQuerySet.add(clean);
+      }
+    }
+    for (const syn of expandQuerySynonymsForSearch(searchQuery, 2)) {
+      if (syn.toLowerCase() !== searchQuery.toLowerCase()) semanticQuerySet.add(syn);
+    }
+    if (searchQuery.toLowerCase() !== req.rawText.trim().toLowerCase()) {
+      semanticQuerySet.add(req.rawText.trim());
+    }
+    const extraSemanticQueries = semanticQuerySet.size > 0 ? [...semanticQuerySet].slice(0, 3) : undefined;
 
     const wantsSpareOrAccessory = /\b(spare|replacement\s*part|refill|cartridge|gasket|o-?ring|seal\s*kit|accessory|accessories|bracket|component)\b/i.test(req.rawText);
 
@@ -1730,8 +1933,30 @@ export class ClaimVerifierService {
         return true;
       });
 
+      const isOfferingSearch =
+        req.intent === 'quote_workflow' ||
+        req.intent === 'general_lookup' ||
+        req.intent === 'compare_options' ||
+        req.intent === 'measure_filter' ||
+        req.intent === 'offer_eligibility';
+      const analyzedDemand = isOfferingSearch ? analyzeRequestedDemand(searchQuery) : null;
+      const compatibilityNotes: string[] = [];
+
       let filtered = nonExcluded.filter((c) => {
-        // Never recommend a spare part / component as a complete product unless explicitly requested (A04)!
+        // Strict shared relevance proof for offering searches: verifies head-item, inventory role,
+        // mandatory qualifiers, standalone vs 3-in-1 panel, concealed body, closet vs basin, toilet vs towel,
+        // mounting-kit compatibility, and accounting-row exclusion!
+        if (analyzedDemand && isSelectableCatalogKind(c.entityKind)) {
+          const verdict = verifyCandidateRelevance(analyzedDemand, c);
+          if (!verdict.accepted) {
+            if (verdict.needsCompatibilityClarification) {
+              compatibilityNotes.push(verdict.reason);
+            }
+            return false;
+          }
+          return true;
+        }
+        // Fallback role guard for capability_discovery / non-offering searches
         if (!wantsSpareOrAccessory) {
           const capRoles = c.capabilities.map((cap) => cap.role);
           const inferredRole = inferOfferingRole(c.entityKind ?? 'product_variant', `${c.title ?? ''} ${c.contentSnippets.join(' ')}`);
@@ -1744,7 +1969,7 @@ export class ClaimVerifierService {
       });
       // If the user explicitly asked to quote a named consumable/refill (e.g. "liquid soap" -> "Liquid Soap 5L Refill")
       // and the spare-part heuristic filtered out EVERY candidate, preserve candidates whose title matches all query tokens.
-      if (filtered.length === 0 && nonExcluded.length > 0 && req.intent === 'quote_workflow') {
+      if (filtered.length === 0 && nonExcluded.length > 0 && req.intent === 'quote_workflow' && compatibilityNotes.length === 0) {
         const qToks = searchQuery
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, ' ')
@@ -1798,10 +2023,10 @@ export class ClaimVerifierService {
         return (a.cand.entityId ?? '').localeCompare(b.cand.entityId ?? '');
       });
 
-      return { discovery, evaluatedAll };
+      return { discovery, evaluatedAll, compatibilityNotes };
     };
 
-    let { discovery, evaluatedAll } = await runDiscoveryAndFilter(pass1Budget, req.categoryHint ?? null);
+    let { discovery, evaluatedAll, compatibilityNotes } = await runDiscoveryAndFilter(pass1Budget, req.categoryHint ?? null);
     let recoveryReason = discovery.recoveryReason;
 
     // Widened recovery pass: if pass 1 returned weak verified coverage (e.g. hard filters eliminated candidates or fewer than requestedCount), widen candidate depth & relax inferred category without ever relaxing hard constraints!
@@ -1814,7 +2039,10 @@ export class ClaimVerifierService {
       if (widened.evaluatedAll.length > evaluatedAll.length || widened.evaluatedAll.filter((e) => e.verified).length > verifiedCount1) {
         discovery = widened.discovery;
         evaluatedAll = widened.evaluatedAll;
+        compatibilityNotes = widened.compatibilityNotes;
         recoveryReason = 'widened_after_constraint_filtering';
+      } else if (compatibilityNotes.length === 0 && widened.compatibilityNotes.length > 0) {
+        compatibilityNotes = widened.compatibilityNotes;
       }
     }
 
@@ -1911,19 +2139,30 @@ export class ClaimVerifierService {
       });
     }
 
+    let explicitClarification: string | null = null;
     if (supportedClaims.length === 0) {
-      const noCapReason =
-        req.intent === 'capability_discovery' && discovery.capabilityStatus === 'unmapped'
-          ? 'No approved capability link established suitability for this requirement; any listed items are unverified conditional matches only.'
-          : conditionalClaims.length > 0
-            ? `No fully verified record matched "${req.rawText}"; only conditional candidates were found.`
-            : `No verified record matched "${req.rawText}" in the ${scope.effectiveAudience} view.`;
-      gaps.push({
-        requirementId: req.id,
-        kind: req.intent === 'capability_discovery' && discovery.capabilityStatus === 'unmapped' ? 'missing_application_knowledge' : 'no_verified_fit',
-        message: noCapReason,
-        retryable: discovery.degraded,
-      });
+      if (compatibilityNotes.length > 0) {
+        explicitClarification = `Please confirm model compatibility for "${req.rawText}" — only model-specific mounting accessories were found in the catalog.`;
+        gaps.push({
+          requirementId: req.id,
+          kind: 'compatibility_unverified',
+          message: compatibilityNotes[0],
+          retryable: false,
+        });
+      } else {
+        const noCapReason =
+          req.intent === 'capability_discovery' && discovery.capabilityStatus === 'unmapped'
+            ? 'No approved capability link established suitability for this requirement; any listed items are unverified conditional matches only.'
+            : conditionalClaims.length > 0
+              ? `No fully verified record matched "${req.rawText}"; only conditional candidates were found.`
+              : `No verified record matched "${req.rawText}" in the ${scope.effectiveAudience} view.`;
+        gaps.push({
+          requirementId: req.id,
+          kind: req.intent === 'capability_discovery' && discovery.capabilityStatus === 'unmapped' ? 'missing_application_knowledge' : 'no_verified_fit',
+          message: noCapReason,
+          retryable: discovery.degraded,
+        });
+      }
     }
 
     return {
@@ -1933,7 +2172,7 @@ export class ClaimVerifierService {
       supportedClaims,
       conditionalClaims,
       gaps,
-      clarification: null,
+      clarification: explicitClarification,
       actions: discovery.degraded ? [{ kind: 'retry_requirement', label: 'Retry semantic search', targetId: req.id }] : [],
       displayedItems,
       allEligibleCandidates,

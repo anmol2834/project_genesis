@@ -218,6 +218,30 @@ export class RfqParserService {
             // Skip pure boilerplate headings, document metadata lines, and repeated street/postal address headers
             if (p.kind === 'heading' && rawLines.length === 1) return;
             if (isAddressLikeLine(rawLine) || isDocumentBoilerplateLine(rawLine)) return;
+            const sharedCoordinated = this.detectCoordinatedSharedQty(rawLine);
+            if (sharedCoordinated) {
+              sharedCoordinated.parts.forEach((part, subIdx) => {
+                pushLine({
+                  lineKey: `p${p.page ?? 0}:o${p.ordinal}:l${idx + 1}:${subIdx + 1}`,
+                  sheetName: null,
+                  pageNumber: p.page,
+                  rowOrdinal: p.ordinal * 100 + idx + 1,
+                  rawText: rawLine,
+                  extractedCode: null,
+                  extractedDescription: part,
+                  quantity: null,
+                  unit: null,
+                  requestedTier: null,
+                  sharedHeading,
+                  conditions: {
+                    sharedRowQuantity: sharedCoordinated.sharedQty,
+                    needsAllocation: true,
+                    needsHumanReview: true,
+                  },
+                });
+              });
+              return;
+            }
             const subParts = this.splitMultiDemandLine(rawLine);
             subParts.forEach((part, subIdx) => {
               const skus = extractSkuRefs(part);
@@ -344,7 +368,9 @@ export class RfqParserService {
     const findCol = (re: RegExp) => cols.find((c) => re.test(c.headerPath.join(' ')) || re.test(c.display))?.ordinal ?? null;
 
     const codeCol = findCol(CODE_HEADER_RE);
-    const descCol = findCol(DESC_HEADER_RE);
+    const descCol =
+      findCol(/\b(description|desc|particulars|specification|spec|product[\s_-]?name|item[\s_-]?name|material[\s_-]?description)\b/i) ??
+      findCol(DESC_HEADER_RE);
     const qtyCol = findCol(QTY_HEADER_RE);
     const unitCol = findCol(UNIT_HEADER_RE);
     const tierCol = findCol(TIER_HEADER_RE);
@@ -454,6 +480,34 @@ export class RfqParserService {
         continue;
       }
 
+      // 1b) Coordinated shared-quantity detection ("12 hand dryers and sensor faucets" or "hand dryers and sensor faucets" + Qty column)
+      const sharedCoordinatedCell = !rawCode ? this.detectCoordinatedSharedQty(fallbackDesc, rowQtyNumeric) : null;
+      if (sharedCoordinatedCell) {
+        sharedCoordinatedCell.parts.forEach((part, subIdx) => {
+          const conditions: Record<string, unknown> = {
+            sharedRowQuantity: rowQtyNumeric ?? sharedCoordinatedCell.sharedQty,
+            needsAllocation: true,
+            needsHumanReview: true,
+          };
+          if (rawNotes) conditions.notes = rawNotes;
+          pushLine({
+            lineKey: `${region.sheetName ?? region.key}:r${row.sourceRow}:${subIdx + 1}`,
+            sheetName: region.sheetName,
+            pageNumber: null,
+            rowOrdinal: row.sourceRow,
+            rawText,
+            extractedCode: null,
+            extractedDescription: part,
+            quantity: null,
+            unit: rawUnit || parsedRowQty?.unit || null,
+            requestedTier: rawTier || null,
+            sharedHeading: currentSharedHeading,
+            conditions,
+          });
+        });
+        continue;
+      }
+
       // 2) Fallback multi-demand row split when a single cell contains " + " or " ; " separating plain-text items
       const demandParts = !rawCode ? this.splitMultiDemandLine(fallbackDesc) : [fallbackDesc];
 
@@ -498,6 +552,45 @@ export class RfqParserService {
       });
     }
     return { hiddenRowsSkipped, subtotalRowsSkipped, addressRowsSkipped };
+  }
+
+  /**
+   * Detects coordinated multi-item demand sharing a single leading or row-column quantity without "each",
+   * e.g. "12 hand dryers and sensor faucets" or Description="hand dryers and sensor faucets", Qty=12
+   * -> splits into two lines with needsAllocation = true so the quantity is NEVER silently duplicated!
+   */
+  private detectCoordinatedSharedQty(
+    text: string,
+    externalRowQty?: string | null,
+  ): { sharedQty: string; parts: string[] } | null {
+    const trimmed = text.trim();
+    if (/\b(?:each|apiece|per\s+item|sabki|har\s+ek)\b/i.test(trimmed)) return null;
+    if (/\b(?:supply\s+and\s+install|hot\s+and\s+cold|black\s+and\s+white|lock\s+and\s+key|plug\s+and\s+play|wash\s+and\s+dry)\b/i.test(trimmed)) {
+      return null;
+    }
+    const leadQtyMatch =
+      /^(\d+(?:\.\d+)?)\s+(?:(?:pcs|pieces?|units?|nos?\.?|sets?)\s+(?:of\s+)?)?([A-Za-z][A-Za-z0-9\s-]{2,60}?)\s+\band\b\s+([A-Za-z][A-Za-z0-9\s-]{2,60})$/i.exec(
+        trimmed,
+      );
+    if (leadQtyMatch) {
+      const left = leadQtyMatch[2].trim();
+      const right = leadQtyMatch[3].trim();
+      if (!/^\d/.test(right) && left.length >= 3 && right.length >= 3) {
+        return { sharedQty: leadQtyMatch[1], parts: [left, right] };
+      }
+    }
+    if (externalRowQty) {
+      const bareCoordMatch =
+        /^([A-Za-z][A-Za-z0-9\s-]{2,60}?)\s+\band\b\s+([A-Za-z][A-Za-z0-9\s-]{2,60})$/i.exec(trimmed);
+      if (bareCoordMatch) {
+        const left = bareCoordMatch[1].trim();
+        const right = bareCoordMatch[2].trim();
+        if (!/^\d/.test(right) && left.length >= 3 && right.length >= 3) {
+          return { sharedQty: externalRowQty, parts: [left, right] };
+        }
+      }
+    }
+    return null;
   }
 
   /** Splits explicit multi-demand lines like "SKU-101 (10 pcs) + SKU-102 (20 pcs)" while leaving single descriptions intact. */

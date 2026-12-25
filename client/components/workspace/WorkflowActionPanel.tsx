@@ -4,10 +4,8 @@ import * as React from "react";
 import {
   AlertTriangle,
   ArrowRight,
-  Check,
   Loader2,
   PackageCheck,
-  RotateCcw,
   SkipForward,
 } from "lucide-react";
 import type {
@@ -19,13 +17,13 @@ import type {
 import {
   commitWorkflowAction,
   getDraftPdfStatus,
-  startQuoteFromSelection,
   type DraftPdfStatusView,
   type QuoteReviewDetail,
 } from "@/lib/commercial/api";
 import { describeApiError } from "@/lib/api/errors";
 import { useCan } from "./WorkspaceAccessContext";
 import { WorkspaceQuoteCard } from "./WorkspaceQuoteCard";
+import { QuoteDraftPreviewCard } from "./QuoteDraftPreviewCard";
 import { TurnArtifactCard } from "./TurnArtifactCard";
 
 interface WorkflowActionPanelProps {
@@ -46,15 +44,11 @@ interface WorkflowActionPanelProps {
 }
 
 /**
- * Backend-driven conditional interaction panel (Sections 3, 4 & 7).
+ * Backend-driven conditional interaction panel (conversational-only flow).
  *
- * Mounts ONLY what `workflow.nextAction` explicitly asks for:
- *  - `select_items`      -> choose recent options & optional quantities -> startQuoteFromSelection
- *  - `enter_quantities`  -> fill missing quantities / resolve unit conflict -> Continue to review
- *  - `verify_stock`      -> preloaded bulk stock (0 extra GETs!) -> Save stock / Skip for now
- *  - `resolve_shortfall` -> shortfall choices (partial / other_location / alternative / lead_time / defer)
- *  - `review_quote`      -> inline editable WorkspaceQuoteCard with 20 templates, conditional logo & Verify & Generate Quote PDF
- *  - `download_draft_pdf`-> automatic in-chat DRAFT PDF status, Download PDF & Retry rendering
+ * Manual product pickers, quantity forms, and client-detail forms are retired.
+ * Renders read-only guidance for historical steps, stock/shortfall decisions
+ * when explicitly required, inline quote review summary, and draft PDF cards.
  */
 export function WorkflowActionPanel({
   userId,
@@ -63,10 +57,7 @@ export function WorkflowActionPanel({
   audience,
   readOnly = false,
   workflow,
-  settledReceipts: _settledReceipts,
-  legacyRecoveryPreview,
   onWorkflowUpdated,
-  onDismissLegacyRecovery,
   onInspectEvidence,
   onToast,
   onPendingAction,
@@ -80,14 +71,10 @@ export function WorkflowActionPanel({
 
   // Per-action local form state (reset whenever action.id changes using render-time key tracking)
   const [trackedActionId, setTrackedActionId] = React.useState<string | null>(null);
-  const [selectedMap, setSelectedMap] = React.useState<Record<string, { selected: boolean; qty: string }>>({});
-  const [qtyEdits, setQtyEdits] = React.useState<Record<string, { qty: string; unit: string; excluded: boolean }>>({});
   const [stockEdits, setStockEdits] = React.useState<Record<string, string>>({});
   const [shortfallChoiceMap, setShortfallChoiceMap] = React.useState<
     Record<string, { choice: "partial" | "alternative" | "other_location" | "lead_time" | "defer"; partialQty: string; location: string }>
   >({});
-  const [clientNameInput, setClientNameInput] = React.useState("");
-  const [clientPhoneInput, setClientPhoneInput] = React.useState("");
   const [pdfStatus, setPdfStatus] = React.useState<DraftPdfStatusView | null>(null);
 
   const currentActionKey = action ? `${action.id}:${workflow?.revision ?? 0}` : null;
@@ -95,39 +82,7 @@ export function WorkflowActionPanel({
     setTrackedActionId(currentActionKey);
     setErrorMsg(null);
     if (action) {
-      if (action.kind === "select_items") {
-        const items =
-          (action.payload.items as Array<{
-            entityId: string;
-            defaultQuantity?: string | null;
-            unit?: string | null;
-          }>) ?? [];
-        const distMode =
-          action.payload.quantityDistribution === "each_selected" ? "each_selected" : "single_model";
-        const defaultQty =
-          typeof action.payload.requestedQuantity === "string" && action.payload.requestedQuantity.trim()
-            ? action.payload.requestedQuantity.trim()
-            : "";
-        const init: Record<string, { selected: boolean; qty: string }> = {};
-        for (const it of items) {
-          const itemQty =
-            typeof it.defaultQuantity === "string" && it.defaultQuantity.trim()
-              ? it.defaultQuantity.trim()
-              : distMode === "each_selected"
-                ? defaultQty
-                : "";
-          init[it.entityId] = {
-            selected: false,
-            qty: distMode === "each_selected" || items.length === 1 ? itemQty : "",
-          };
-        }
-        setSelectedMap(init);
-      } else if (action.kind === "enter_quantities") {
-        const lines = (action.payload.lines as Array<{ lineId: string; quotedQuantity?: string | null; unit?: string | null }>) ?? [];
-        const init: Record<string, { qty: string; unit: string; excluded: boolean }> = {};
-        for (const l of lines) init[l.lineId] = { qty: l.quotedQuantity ?? "", unit: l.unit ?? "", excluded: false };
-        setQtyEdits(init);
-      } else if (action.kind === "verify_stock") {
+      if (action.kind === "verify_stock") {
         const lines = (action.payload.lines as Array<{ entityId: string; availableQuantity?: string | null }>) ?? [];
         const init: Record<string, string> = {};
         for (const l of lines) {
@@ -139,9 +94,6 @@ export function WorkflowActionPanel({
         const init: Record<string, { choice: "partial" | "alternative" | "other_location" | "lead_time" | "defer"; partialQty: string; location: string }> = {};
         for (const l of lines) init[l.lineId] = { choice: "partial", partialQty: l.quotedQuantity ?? "", location: "" };
         setShortfallChoiceMap(init);
-      } else if (action.kind === "provide_quote_details") {
-        setClientNameInput(String(action.payload.buyerName ?? ""));
-        setClientPhoneInput(String(action.payload.buyerPhone ?? ""));
       } else if (action.kind === "download_draft_pdf") {
         const draftId = String(action.payload.draftId ?? "");
         if (draftId) {
@@ -221,32 +173,7 @@ export function WorkflowActionPanel({
     }
   };
 
-  const handleRestoreLegacy = async () => {
-    if (!legacyRecoveryPreview || busy) return;
-    setBusy(true);
-    setErrorMsg(null);
-    onPendingAction?.({ label: "Restoring earlier selection…", sublabel: "Rebuilding all items into quotation review" });
-    try {
-      const res = await commitWorkflowAction(workspaceId, threadId, legacyRecoveryPreview.turnId, {
-        expectedRevision: 1,
-        audience,
-        decision: "restore_legacy_selection",
-        legacyTurnId: legacyRecoveryPreview.turnId,
-      });
-      onDismissLegacyRecovery();
-      onWorkflowUpdated(res.workflow, res.review);
-      onToast(res.receipt?.summary || "Restored all historical lines into quote review.");
-    } catch (err) {
-      const msg = describeApiError(err, "Could not restore legacy selection.");
-      setErrorMsg(msg);
-      onToast(msg);
-    } finally {
-      setBusy(false);
-      onPendingAction?.(null);
-    }
-  };
-
-  if (!action && !legacyRecoveryPreview) return null;
+  if (!action) return null;
 
   return (
     <div ref={panelRootRef} className="mt-3 flex w-full min-w-0 max-w-full flex-col gap-2.5" data-testid="workflow-action-panel">
@@ -261,371 +188,14 @@ export function WorkflowActionPanel({
         </div>
       ) : null}
 
-      {/* Read-Only Legacy Six-Line Recovery Preview (explicit opt-in only) */}
-      {legacyRecoveryPreview && !action ? (
+      {/* Legacy manual pickers & quantity forms are retired: show read-only chat guidance only */}
+      {action && (action.kind === "select_items" || action.kind === "enter_quantities" || action.kind === "provide_quote_details") ? (
         <div
-          data-testid="legacy-recovery-preview"
-          className="rounded-2xl border border-amber-300/70 bg-amber-50/70 p-3.5 text-xs dark:border-amber-700/60 dark:bg-amber-950/30"
+          data-testid="workflow-retired-notice"
+          className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card-subtle)] px-3.5 py-2.5 text-xs text-[var(--text-secondary)]"
         >
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <div className="font-semibold text-amber-900 dark:text-amber-200">
-                Earlier {legacyRecoveryPreview.parsedLines.length}-line selection detected in this thread
-              </div>
-              <p className="mt-1 text-[11px] text-amber-800/90 dark:text-amber-300/90">
-                {legacyRecoveryPreview.laterSelectionNote ||
-                  "Restore all lines cleanly into an editable quotation review without re-running search:"}
-              </p>
-              <div className="mt-2 flex flex-wrap gap-1.5">
-                {legacyRecoveryPreview.parsedLines.map((pl, idx) => (
-                  <span
-                    key={`${pl.sku}-${idx}`}
-                    className="rounded-md border border-amber-300/60 bg-white/80 px-2 py-0.5 font-mono text-[10.5px] text-slate-800 dark:border-[var(--border-default)] dark:bg-[var(--surface-tile)] dark:text-[var(--text-primary)]"
-                  >
-                    {pl.sku} · Qty {pl.quantity ?? "?"}
-                    {pl.unit ? ` ${pl.unit}` : ""}
-                  </span>
-                ))}
-              </div>
-            </div>
-          </div>
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={isMutatingLocked}
-              onClick={() => void handleRestoreLegacy()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-amber-900 px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
-            >
-              {busy ? <Loader2 size={12} className="animate-spin" /> : <RotateCcw size={12} />}
-              <span>Restore {legacyRecoveryPreview.parsedLines.length} lines to quote review</span>
-            </button>
-            <button
-              type="button"
-              onClick={onDismissLegacyRecovery}
-              className="rounded-xl border border-amber-300/80 px-3 py-1.5 text-xs font-medium text-amber-900 dark:text-amber-200"
-            >
-              Keep as read-only
-            </button>
-          </div>
+          This earlier step is now read-only. Reply directly in chat with your quantities or updates to prepare your quotation draft.
         </div>
-      ) : null}
-
-      {/* 1) SELECT ITEMS FOR QUOTE */}
-      {action?.kind === "select_items" ? (
-        <section
-          data-testid="workflow-select-items"
-          className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)] shadow-[var(--shadow-xs)]"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-card-subtle)] px-3.5 py-2.5">
-            <span className="text-xs font-semibold text-[var(--text-primary)]">
-              Select items &amp; quantities for your quote
-            </span>
-            <div className="flex items-center gap-2">
-              {((action.payload.items as Array<{ entityId: string }>) ?? []).length > 1 ? (
-                <button
-                  type="button"
-                  disabled={isMutatingLocked}
-                  onClick={() => {
-                    const items =
-                      (action.payload.items as Array<{
-                        entityId: string;
-                        defaultQuantity?: string | null;
-                      }>) ?? [];
-                    const distMode =
-                      action.payload.quantityDistribution === "each_selected" ? "each_selected" : "single_model";
-                    const reqQty =
-                      typeof action.payload.requestedQuantity === "string" && action.payload.requestedQuantity.trim()
-                        ? action.payload.requestedQuantity.trim()
-                        : "";
-                    const allChecked = items.every((i) => selectedMap[i.entityId]?.selected);
-                    setSelectedMap((prev) => {
-                      const next = { ...prev };
-                      for (const it of items) {
-                        const prevRow = next[it.entityId] ?? { selected: false, qty: "" };
-                        const fallbackQty =
-                          distMode === "each_selected" || items.length === 1
-                            ? (it.defaultQuantity ?? reqQty) || ""
-                            : "";
-                        next[it.entityId] = allChecked
-                          ? { selected: false, qty: prevRow.qty }
-                          : { selected: true, qty: prevRow.qty || fallbackQty };
-                      }
-                      return next;
-                    });
-                  }}
-                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] hover:border-indigo-400 hover:text-[var(--text-primary)]"
-                >
-                  {((action.payload.items as Array<{ entityId: string }>) ?? []).every(
-                    (i) => selectedMap[i.entityId]?.selected,
-                  )
-                    ? "Deselect all"
-                    : "Select visible options"}
-                </button>
-              ) : null}
-              {action.canSkip ? (
-                <button
-                  type="button"
-                  disabled={isMutatingLocked}
-                  onClick={() => void handleSkip()}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
-                >
-                  <SkipForward size={12} />
-                  <span>Skip for now</span>
-                </button>
-              ) : null}
-            </div>
-          </div>
-          <div className="divide-y divide-[var(--border-subtle)]">
-            {((action.payload.items as Array<{ entityId: string; code: string; title: string; priceAmount?: string | null; currency?: string | null; defaultQuantity?: string | null; unit?: string | null }>) ?? []).map(
-              (item) => {
-                const st = selectedMap[item.entityId] ?? { selected: false, qty: "" };
-                const reqQty =
-                  typeof action.payload.requestedQuantity === "string" && action.payload.requestedQuantity.trim()
-                    ? action.payload.requestedQuantity.trim()
-                    : "";
-                const distMode =
-                  action.payload.quantityDistribution === "each_selected" ? "each_selected" : "single_model";
-                const toggleRow = () =>
-                  setSelectedMap((prev) => {
-                    const nextSelected = !st.selected;
-                    let defaultForRow = st.qty;
-                    if (nextSelected && !defaultForRow) {
-                      const selectedCount = Object.values(prev).filter((v) => v.selected).length;
-                      if (distMode === "each_selected" || selectedCount === 0) {
-                        defaultForRow = item.defaultQuantity?.trim() || reqQty || "";
-                      } else {
-                        defaultForRow = "";
-                      }
-                    }
-                    return {
-                      ...prev,
-                      [item.entityId]: { selected: nextSelected, qty: defaultForRow },
-                    };
-                  });
-                return (
-                  <div
-                    key={item.entityId}
-                    onClick={toggleRow}
-                    className={`flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 transition-colors ${
-                      st.selected ? "bg-indigo-500/[0.06]" : "hover:bg-[var(--surface-card-subtle)]"
-                    }`}
-                  >
-                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleRow();
-                        }}
-                        className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
-                          st.selected
-                            ? "border-indigo-500 bg-indigo-600 text-white"
-                            : "border-[var(--border-strong)] bg-[var(--surface-input)] text-transparent"
-                        }`}
-                      >
-                        <Check size={10} strokeWidth={3} />
-                      </button>
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-medium text-[var(--text-primary)]">{item.title}</div>
-                        <div className="font-mono text-[10px] text-[var(--text-tertiary)]">
-                          {item.code}
-                          {item.priceAmount
-                            ? (() => {
-                                const n = Number(String(item.priceAmount).replace(/,/g, ""));
-                                const cur = (item.currency ?? "").toUpperCase();
-                                const formatted = Number.isFinite(n)
-                                  ? new Intl.NumberFormat(cur === "INR" ? "en-IN" : "en-US", {
-                                      minimumFractionDigits: Math.abs(n - Math.round(n)) < 1e-6 ? 0 : 2,
-                                      maximumFractionDigits: 2,
-                                    }).format(n)
-                                  : String(item.priceAmount).replace(/\.0{2,4}$/, "");
-                                return ` · ${cur === "INR" ? "₹" : cur ? `${cur} ` : ""}${formatted}`;
-                              })()
-                            : ""}
-                        </div>
-                      </div>
-                    </div>
-                    <input
-                      type="text"
-                      inputMode="decimal"
-                      placeholder="Qty"
-                      value={st.qty}
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={(e) => {
-                        const v = e.target.value;
-                        setSelectedMap((prev) => ({
-                          ...prev,
-                          [item.entityId]: { selected: v.trim() !== "" && Number(v) > 0, qty: v },
-                        }));
-                      }}
-                      className="h-8 w-20 rounded-lg border border-[var(--border-default)] bg-[var(--surface-input)] px-2 text-center font-mono text-xs text-[var(--text-primary)]"
-                    />
-                  </div>
-                );
-              },
-            )}
-          </div>
-          {errorMsg ? <div className="px-3.5 py-2 text-xs text-red-600">{errorMsg}</div> : null}
-          <div className="flex justify-end gap-2 border-t border-[var(--border-subtle)] bg-[var(--surface-card-subtle)] px-3.5 py-2.5">
-            <button
-              type="button"
-              disabled={isMutatingLocked || !Object.values(selectedMap).some((s) => s.selected)}
-              onClick={async () => {
-                const rawItems =
-                  (action.payload.items as Array<{ entityId: string; code: string; title: string; unit?: string | null }>) ??
-                  [];
-                const requestedUnit =
-                  typeof action.payload.requestedUnit === "string" && action.payload.requestedUnit.trim()
-                    ? action.payload.requestedUnit.trim()
-                    : null;
-                const picked = rawItems
-                  .filter((i) => selectedMap[i.entityId]?.selected)
-                  .map((i) => ({
-                    entityId: i.entityId,
-                    code: i.code,
-                    title: i.title,
-                    quantity: selectedMap[i.entityId]?.qty.trim() || null,
-                    unit: i.unit ?? requestedUnit ?? null,
-                  }));
-                if (picked.length === 0) return;
-                setBusy(true);
-                setErrorMsg(null);
-                onPendingAction?.({ label: "Setting up your quotation…", sublabel: "Validating prices & stock availability" });
-                try {
-                  const res = await startQuoteFromSelection(workspaceId, threadId, {
-                    audience,
-                    actionId: action.id,
-                    expectedRevision: workflow?.revision,
-                    items: picked,
-                  });
-                  onWorkflowUpdated(res.workflow, res.review);
-                } catch (err) {
-                  const msg = describeApiError(err, "Could not start quotation review.");
-                  setErrorMsg(msg);
-                  onToast(msg);
-                } finally {
-                  setBusy(false);
-                  onPendingAction?.(null);
-                }
-              }}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--text-primary,#111827)] px-3.5 py-1.5 text-xs font-semibold text-[var(--surface-card,#ffffff)] disabled:opacity-40"
-            >
-              {busy ? <Loader2 size={12} className="animate-spin" /> : null}
-              <span>Continue to review</span>
-              <ArrowRight size={12} />
-            </button>
-          </div>
-        </section>
-      ) : null}
-
-      {/* 2) ENTER QUANTITIES / RESOLVE UNIT CONFLICTS */}
-      {action?.kind === "enter_quantities" && workflow ? (
-        <section
-          data-testid="workflow-enter-quantities"
-          className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)] shadow-[var(--shadow-xs)]"
-        >
-          <div className="border-b border-[var(--border-subtle)] bg-[var(--surface-card-subtle)] px-3.5 py-2.5">
-            <div className="text-xs font-semibold text-[var(--text-primary)]">Enter requested quantities</div>
-            <div className="text-[11px] text-[var(--text-tertiary)]">
-              Specify the customer order quantity (and unit where flagged) for the selected lines below.
-            </div>
-          </div>
-          <div className="divide-y divide-[var(--border-subtle)]">
-            {((action.payload.lines as Array<{ lineId: string; itemCode?: string; itemTitle: string; unit?: string | null; unitConflictReason?: string | null }>) ?? []).map(
-              (line) => {
-                const ed = qtyEdits[line.lineId] ?? { qty: "", unit: line.unit ?? "", excluded: false };
-                return (
-                  <div key={line.lineId} className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5">
-                    <div className="min-w-0 flex-1">
-                      <div className="text-xs font-medium text-[var(--text-primary)]">{line.itemTitle}</div>
-                      {line.itemCode ? <div className="font-mono text-[10px] text-[var(--text-tertiary)]">{line.itemCode}</div> : null}
-                      {line.unitConflictReason ? (
-                        <div className="mt-1 flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-400">
-                          <AlertTriangle size={11} />
-                          <span>{line.unitConflictReason}</span>
-                        </div>
-                      ) : null}
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        inputMode="decimal"
-                        aria-label={`Quantity for ${line.itemCode || line.itemTitle}`}
-                        placeholder="Qty"
-                        value={ed.qty}
-                        onChange={(e) =>
-                          setQtyEdits((prev) => ({
-                            ...prev,
-                            [line.lineId]: { ...ed, qty: e.target.value },
-                          }))
-                        }
-                        className="h-8 w-20 rounded-lg border border-[var(--border-default)] bg-[var(--surface-input)] px-2 text-center font-mono text-xs text-[var(--text-primary)]"
-                      />
-                      {line.unitConflictReason ? (
-                        <input
-                          type="text"
-                          aria-label={`Billing unit for ${line.itemCode || line.itemTitle}`}
-                          placeholder="Unit (e.g. RFT)"
-                          value={ed.unit}
-                          onChange={(e) =>
-                            setQtyEdits((prev) => ({
-                              ...prev,
-                              [line.lineId]: { ...ed, unit: e.target.value },
-                            }))
-                          }
-                          className="h-8 w-24 rounded-lg border border-amber-400 bg-[var(--surface-card)] px-2 text-xs"
-                        />
-                      ) : null}
-                    </div>
-                  </div>
-                );
-              },
-            )}
-          </div>
-          {errorMsg ? <div className="px-3.5 py-2 text-xs text-red-600">{errorMsg}</div> : null}
-          <div className="flex justify-end border-t border-[var(--border-subtle)] bg-[var(--surface-card-subtle)] px-3.5 py-2.5">
-            <button
-              type="button"
-              disabled={isMutatingLocked || !Object.values(qtyEdits).some((e) => /^\d+(\.\d+)?$/.test(e.qty.trim()) && Number(e.qty) > 0)}
-              onClick={async () => {
-                const payload = Object.entries(qtyEdits)
-                  .filter(([, v]) => v.qty.trim() !== "")
-                  .map(([lineId, v]) => ({
-                    lineId,
-                    quotedQuantity: v.qty.trim(),
-                    unit: v.unit.trim() || null,
-                    excluded: v.excluded,
-                  }));
-                if (payload.length === 0) return;
-                setBusy(true);
-                setErrorMsg(null);
-                onPendingAction?.({ label: "Saving quantities & checking stock…", sublabel: "Calculating line totals from verified prices" });
-                try {
-                  const res = await commitWorkflowAction(workspaceId, threadId, action.id, {
-                    expectedRevision: workflow.revision,
-                    audience,
-                    decision: "submit_quantities",
-                    lineQuantities: payload,
-                  });
-                  onWorkflowUpdated(res.workflow);
-                  onToast(res.receipt?.summary || "Quantities saved.");
-                } catch (err) {
-                  const msg = describeApiError(err, "Could not save quantities.");
-                  setErrorMsg(msg);
-                  onToast(msg);
-                } finally {
-                  setBusy(false);
-                  onPendingAction?.(null);
-                }
-              }}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--text-primary,#111827)] px-3.5 py-1.5 text-xs font-semibold text-[var(--surface-card,#ffffff)] disabled:opacity-40"
-            >
-              {busy ? <Loader2 size={12} className="animate-spin" /> : null}
-              <span>Continue to review</span>
-              <ArrowRight size={12} />
-            </button>
-          </div>
-        </section>
       ) : null}
 
       {/* 3) VERIFY STOCK (ONLY for selected quote lines needing verification — 0 extra GETs!) */}
@@ -893,202 +463,124 @@ export function WorkflowActionPanel({
         </section>
       ) : null}
 
-      {/* 4b) MINIMAL CLIENT DETAILS (1-field phone OR 2-field client name + phone) */}
-      {action?.kind === "provide_quote_details" && workflow ? (
-        (() => {
-          const missingFields = (action.payload.missingFields as string[] | undefined) ?? ["buyerName", "phone"];
-          const needsName = missingFields.includes("buyerName");
-          const needsPhone = missingFields.includes("phone");
-          const lines =
-            (action.payload.lines as Array<{
-              lineId: string;
-              itemCode?: string | null;
-              itemTitle?: string | null;
-              quotedQuantity?: string | null;
-              unit?: string | null;
-              lineSubtotal?: string | null;
-              currency?: string | null;
-            }>) ?? [];
-          const advisories =
-            (action.payload.stockAdvisories as Array<{ lineId: string; itemCode?: string | null; note: string }>) ?? [];
-          const totals = action.payload.totals as
-            | {
-                currency?: string | null;
-                subtotal?: string | null;
-                freightMode?: string | null;
-                freightAmount?: string | null;
-                grandTotal?: string | null;
-                taxConfirmed?: boolean;
-              }
-            | undefined;
-          const canSubmitDetails =
-            (!needsName || clientNameInput.trim().length >= 2) &&
-            (!needsPhone || clientPhoneInput.replace(/\D/g, "").length >= 7);
-
-          const submitDetails = async (e: React.FormEvent) => {
-            e.preventDefault();
-            if (!canSubmitDetails || isMutatingLocked) return;
-            setBusy(true);
-            setErrorMsg(null);
-            try {
-              const res = await commitWorkflowAction(workspaceId, threadId, action.id, {
-                expectedRevision: workflow.revision,
-                audience,
-                decision: "update_quote_details",
-                quoteDetails: {
-                  ...(needsName ? { buyerName: clientNameInput.trim() } : {}),
-                  ...(needsPhone ? { phone: clientPhoneInput.trim() } : {}),
+      {/* 5) CLEAN DRAFT PREVIEW CARD (Open Preview/Editor Modal + 1-Click Confirm) or Blocking Review Card */}
+      {action?.kind === "review_quote" && workflow?.reviewId ? (
+        Number(action.payload.blockingCount ?? 0) === 0 ? (
+          <QuoteDraftPreviewCard
+            workspaceId={workspaceId}
+            reviewId={workflow.reviewId}
+            audience={audience}
+            revision={Number(action.payload.revision ?? workflow.revision ?? 1)}
+            buyerName={(action.payload.buyerName as string | null | undefined) ?? null}
+            lineCount={
+              typeof action.payload.lineCount === "number"
+                ? action.payload.lineCount
+                : action.lineIds.length
+            }
+            totalUnits={typeof action.payload.totalUnits === "number" ? action.payload.totalUnits : undefined}
+            currency={(action.payload.currency as string | null | undefined) ?? undefined}
+            totalDisplay={
+              ((action.payload.totals as { grandTotal?: string | null; subtotal?: string | null } | undefined)
+                ?.grandTotal ??
+                (action.payload.totals as { subtotal?: string | null } | undefined)?.subtotal) ??
+              null
+            }
+            readOnly={readOnly}
+            onReviewUpdated={(saved) => {
+              onWorkflowUpdated(
+                {
+                  ...workflow,
+                  revision: saved.revision,
+                  nextAction: {
+                    ...action,
+                    payload: {
+                      ...action.payload,
+                      revision: saved.revision,
+                      buyerName: saved.buyerName,
+                      totals: saved.totals,
+                    },
+                  },
+                },
+                saved,
+              );
+            }}
+            onDraftCreated={(draft) => {
+              onWorkflowUpdated({
+                workflowId: workflow.workflowId,
+                ownerTurnId: workflow.ownerTurnId,
+                caseId: workflow.caseId,
+                reviewId: workflow.reviewId,
+                draftId: draft.id,
+                revision: workflow.revision,
+                state: "draft_ready",
+                actionState: "proposed",
+                nextAction: {
+                  id: `draft_${draft.id}`,
+                  kind: "download_draft_pdf",
+                  reason: "draft_pdf_generated",
+                  lineIds: [],
+                  allowedChoices: ["download_pdf", "retry_pdf"],
+                  canSkip: false,
+                  dependencyVersion: `draft:${draft.id}`,
+                  payload: {
+                    draftId: draft.id,
+                    draftCode: draft.draftCode,
+                    versionNumber: draft.versionNumber,
+                    templateId: draft.templateId,
+                    approvalStatus: draft.approvalStatus,
+                    pdfStatus: draft.pdfStatus ?? "ready",
+                    pdfPageCount: draft.pdfPageCount ?? null,
+                    pdfSizeBytes: draft.pdfSizeBytes ?? null,
+                    pdfError: draft.pdfError ?? null,
+                  },
                 },
               });
-              onWorkflowUpdated(res.workflow);
-              onToast("Client details saved — ready to generate quotation PDF.");
-            } catch (err) {
-              const msg = describeApiError(err, "Could not save client details.");
-              setErrorMsg(msg);
-              onToast(msg);
-            } finally {
-              setBusy(false);
-            }
-          };
-
-          return (
-            <form
-              onSubmit={(e) => void submitDetails(e)}
-              data-testid="workflow-provide-quote-details"
-              className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)] shadow-[var(--shadow-xs)]"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-card-subtle)] px-3.5 py-2.5">
-                <div className="text-xs font-semibold text-[var(--text-primary)]">
-                  {needsName && needsPhone
-                    ? "Client details for your quotation"
-                    : needsPhone
-                      ? "Client phone number"
-                      : "Client name"}
-                </div>
-                {totals?.grandTotal ? (
-                  <span className="font-mono text-[11px] font-semibold text-[var(--text-secondary)]">
-                    {totals.currency === "INR" ? "₹" : `${totals.currency ?? ""} `}
-                    {Number(totals.grandTotal).toLocaleString(totals.currency === "INR" ? "en-IN" : "en-US")}
-                    {totals.taxConfirmed ? "" : " before tax"}
-                  </span>
-                ) : null}
-              </div>
-
-              {lines.length > 0 ? (
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-[var(--border-subtle)] bg-[var(--surface-sheet-muted)] px-3.5 py-2 text-[11px] text-[var(--text-secondary)]">
-                  {lines.slice(0, 3).map((l) => (
-                    <span key={l.lineId}>
-                      <strong className="text-[var(--text-primary)]">{l.quotedQuantity ?? "—"}</strong> ×{" "}
-                      <span className="font-mono">{l.itemCode || l.itemTitle}</span>
-                    </span>
-                  ))}
-                  {lines.length > 3 ? <span>+{lines.length - 3} more</span> : null}
-                  {totals?.freightMode === "chargeable" && totals.freightAmount ? (
-                    <span>
-                      · Shipping: {totals.currency === "INR" ? "₹" : `${totals.currency ?? ""} `}
-                      {totals.freightAmount}
-                    </span>
-                  ) : null}
-                </div>
-              ) : null}
-
-              <div className="flex flex-wrap items-end gap-2.5 px-3.5 py-3">
-                {needsName ? (
-                  <label className="flex min-w-[180px] flex-1 flex-col gap-1">
-                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">Client name</span>
-                    <input
-                      type="text"
-                      required
-                      disabled={isMutatingLocked}
-                      value={clientNameInput}
-                      onChange={(e) => setClientNameInput(e.target.value)}
-                      placeholder="e.g. Acme Corporation"
-                      data-testid="inline-client-name-input"
-                      className="h-9 w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-input)] px-3 text-xs text-[var(--text-primary)] outline-none focus:border-indigo-500"
-                    />
-                  </label>
-                ) : null}
-
-                {needsPhone ? (
-                  <label className="flex min-w-[180px] flex-1 flex-col gap-1">
-                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">Client phone</span>
-                    <input
-                      type="tel"
-                      required
-                      disabled={isMutatingLocked}
-                      value={clientPhoneInput}
-                      onChange={(e) => setClientPhoneInput(e.target.value)}
-                      placeholder="e.g. +91 98765 43210"
-                      data-testid="inline-client-phone-input"
-                      className="h-9 w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-input)] px-3 text-xs text-[var(--text-primary)] outline-none focus:border-indigo-500"
-                    />
-                  </label>
-                ) : null}
-
-                <button
-                  type="submit"
-                  disabled={isMutatingLocked || !canSubmitDetails}
-                  data-testid="inline-client-details-submit"
-                  className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[var(--text-primary,#111827)] px-4 text-xs font-semibold text-[var(--surface-card,#ffffff)] disabled:opacity-40"
-                >
-                  {busy ? <Loader2 size={12} className="animate-spin" /> : null}
-                  <span>Continue</span>
-                  <ArrowRight size={12} />
-                </button>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 pb-2.5 text-[10.5px] text-[var(--text-tertiary)]">
-                <span>You can also reply directly in chat.</span>
-                {advisories.length > 0 ? <span>Availability subject to confirmation.</span> : null}
-              </div>
-
-              {errorMsg ? <div className="px-3.5 pb-2.5 text-xs text-red-600">{errorMsg}</div> : null}
-            </form>
-          );
-        })()
-      ) : null}
-
-      {/* 5) INLINE COLLABORATIVE QUOTE REVIEW (Compact Summary + 1-Click Generate Draft PDF) */}
-      {action?.kind === "review_quote" && workflow?.reviewId ? (
-        <WorkspaceQuoteCard
-          userId={userId}
-          workspaceId={workspaceId}
-          reviewId={workflow.reviewId}
-          audience={audience}
-          readOnly={readOnly}
-          onInspectEvidence={onInspectEvidence}
-          onDraftCreated={(draft) => {
-            onWorkflowUpdated({
-              workflowId: workflow.workflowId,
-              reviewId: workflow.reviewId,
-              draftId: draft.id,
-              revision: workflow.revision,
-              state: "draft_ready",
-              actionState: "proposed",
-              nextAction: {
-                id: `draft_${draft.id}`,
-                kind: "download_draft_pdf",
-                reason: "draft_pdf_generated",
-                lineIds: [],
-                allowedChoices: ["download_pdf", "retry_pdf"],
-                canSkip: false,
-                dependencyVersion: `draft:${draft.id}`,
-                payload: {
-                  draftId: draft.id,
-                  draftCode: draft.draftCode,
-                  versionNumber: draft.versionNumber,
-                  templateId: draft.templateId,
-                  approvalStatus: draft.approvalStatus,
-                  pdfStatus: draft.pdfStatus ?? "ready",
-                  pdfPageCount: draft.pdfPageCount ?? null,
-                  pdfSizeBytes: draft.pdfSizeBytes ?? null,
-                  pdfError: draft.pdfError ?? null,
+            }}
+            onToast={onToast}
+          />
+        ) : (
+          <WorkspaceQuoteCard
+            userId={userId}
+            workspaceId={workspaceId}
+            reviewId={workflow.reviewId}
+            audience={audience}
+            readOnly={readOnly}
+            onInspectEvidence={onInspectEvidence}
+            onDraftCreated={(draft) => {
+              onWorkflowUpdated({
+                workflowId: workflow.workflowId,
+                ownerTurnId: workflow.ownerTurnId,
+                caseId: workflow.caseId,
+                reviewId: workflow.reviewId,
+                draftId: draft.id,
+                revision: workflow.revision,
+                state: "draft_ready",
+                actionState: "proposed",
+                nextAction: {
+                  id: `draft_${draft.id}`,
+                  kind: "download_draft_pdf",
+                  reason: "draft_pdf_generated",
+                  lineIds: [],
+                  allowedChoices: ["download_pdf", "retry_pdf"],
+                  canSkip: false,
+                  dependencyVersion: `draft:${draft.id}`,
+                  payload: {
+                    draftId: draft.id,
+                    draftCode: draft.draftCode,
+                    versionNumber: draft.versionNumber,
+                    templateId: draft.templateId,
+                    approvalStatus: draft.approvalStatus,
+                    pdfStatus: draft.pdfStatus ?? "ready",
+                    pdfPageCount: draft.pdfPageCount ?? null,
+                    pdfSizeBytes: draft.pdfSizeBytes ?? null,
+                    pdfError: draft.pdfError ?? null,
+                  },
                 },
-              },
-            });
-          }}
-          onToast={onToast}
-        />
+              });
+            }}
+            onToast={onToast}
+          />
+        )
       ) : null}
 
       {/* 6) ISOLATED SINGLE-COLUMN DRAFT PDF FILE CARD (Direct attachment download, zero internal template slug) */}
@@ -1112,7 +604,7 @@ export function WorkflowActionPanel({
             pdfPageCount: pdfStatus.pageCount ?? null,
             pdfSizeBytes: pdfStatus.sizeBytes ?? null,
             pdfError: pdfStatus.error ?? null,
-            createdAt: new Date().toISOString(),
+            createdAt: pdfStatus.renderedAt ?? "",
           }}
         />
       ) : null}

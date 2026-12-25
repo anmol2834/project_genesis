@@ -14,6 +14,7 @@ import {
   type TargetField,
   fieldByKey,
   inferInventoryClassification,
+  isAccountingNonSellableRow,
   isSensitiveHeader,
   rowCatalogKind,
 } from './field-schema.js';
@@ -329,9 +330,11 @@ export function buildRow(unit: StagedRowUnit, ctx: BuildContext): RowResult {
 
   switch (ctx.categorySlug) {
     case 'products-services': {
-      const explicitRowKind = rowCatalogKind(values.get('catalog.item_type')?.value.text ?? '');
+      const rawItemTypeCell = values.get('catalog.item_type')?.cell;
+      const rawItemTypeDisplay = (rawItemTypeCell?.display || rawItemTypeCell?.raw || values.get('catalog.item_type')?.value.text || '').trim();
+      const explicitRowKind = rowCatalogKind(rawItemTypeDisplay);
       const classification =
-        inferInventoryClassification(values.get('catalog.item_type')?.value.text) ??
+        inferInventoryClassification(rawItemTypeDisplay) ??
         inferInventoryClassification(values.get('product.category')?.value.text);
       if (ctx.businessType === 'product') {
         catalogKind = 'product';
@@ -591,9 +594,88 @@ export function buildRow(unit: StagedRowUnit, ctx: BuildContext): RowResult {
     : cellEvidence(unit, undefined, ctx.columns[0], title, 'Row identity');
   const language = detectLanguage(`${title} ${summaryField}`);
 
-  const classificationMeta =
-    inferInventoryClassification(values.get('catalog.item_type')?.value.text) ??
-    inferInventoryClassification(values.get('product.category')?.value.text);
+  const rawItemTypeEntry = values.get('catalog.item_type');
+  const attrItemTypeFact = attributes.find((a) =>
+    /^attr\.(?:product_type|item_type|inventory_type|goods_type|material_type|classification)$/i.test(a.fieldKey),
+  );
+  const rawItemTypeStr =
+    (rawItemTypeEntry?.cell?.display || rawItemTypeEntry?.cell?.raw || rawItemTypeEntry?.value.text || '').trim() ||
+    (attrItemTypeFact?.value.text ?? '').trim() ||
+    null;
+  const rawCatStr = (values.get('product.category')?.cell?.display ?? values.get('product.category')?.value.text ?? '').trim() || null;
+  const hasPriceObs = observations.some((o) => o.kind === 'price' && o.state !== 'unknown' && o.amount !== null);
+  const accountingRow = ctx.categorySlug === 'products-services' && isAccountingNonSellableRow(title, key, hasPriceObs);
+
+  const typeClass = inferInventoryClassification(rawItemTypeStr);
+  const catClass = inferInventoryClassification(rawCatStr);
+  const titleLooksSpareOrRaw = /\b(?:spare\s*parts?|replacement\s*(?:part|motor|pcb|sensor|board|kit|valve|coil|element|body)|white\s+body\s+for|body\s+for\s+[a-z0-9-]+|full\s+body|only\s+body|binding\s+wire|raw\s+material|concealed\s+body|suitable\s+(?:only\s+)?for\s+(?:model\s+)?[a-z0-9-]+|for\s+model\s+[a-z0-9-]+|\b(?:motor|pcb|controller|cartridge|gasket|o-?ring|seal|belt|hinge|clamp|hook|bracket|screw|bolt|nut|cable|wire|diode|switch|capacitor|resistor|transistor|relay|solenoid|sensor\s+kit|transformer|adapter)\b)\b/i.test(
+    title,
+  );
+  // Protect finished catalog products when an ERP export stamps a default
+  // "Spare Parts" product type onto non-spare categories & titles (e.g., a
+  // complete "Hand Dryer" or "Automatic Sensor Tap"). Emit a warning instead
+  // of locking the item out as non-quotable.
+  const spareTypeConflictsWithFinishedProduct =
+    !accountingRow &&
+    typeClass === 'spare_parts' &&
+    catClass === null &&
+    !titleLooksSpareOrRaw &&
+    Boolean(rawCatStr) &&
+    !/\b(?:raw|spare|component|part|tool|wire|cable|hardware|consumable|packing|packaging)\b/i.test(rawCatStr ?? '');
+
+  const classificationMeta = accountingRow
+    ? 'non_sellable'
+    : spareTypeConflictsWithFinishedProduct
+      ? null
+      : typeClass === 'finished_goods' && catClass === 'spare_parts'
+        ? 'spare_parts'
+        : typeClass === 'finished_goods' && catClass === 'raw_material'
+          ? 'raw_material'
+          : (typeClass ?? catClass);
+
+  // Preserve raw inventory role string (e.g. "Finish Goods", "Spare Parts", "Raw Material", "Service Item")
+  // as additive facts so downstream retrieval and relevance verification ALWAYS see source truth!
+  if (rawItemTypeEntry && rawItemTypeStr) {
+    const rawVal = parseText(rawItemTypeStr);
+    facts.push({
+      fieldKey: 'item_type',
+      type: 'text',
+      value: rawVal,
+      evidence: cellEvidence(unit, rawItemTypeEntry.cell, rawItemTypeEntry.col, rawItemTypeStr, 'Preserved raw inventory type'),
+    });
+  }
+  if (classificationMeta) {
+    facts.push({
+      fieldKey: 'inventory_role',
+      type: 'text',
+      value: parseText(classificationMeta),
+      evidence: primaryEvidence,
+    });
+  }
+
+  // Expose type/category/title conflicts and non-sellable accounting rows in preview & approval warnings
+  if (accountingRow) {
+    issues.push({
+      severity: 'warning',
+      code: 'non_sellable_accounting_row',
+      message: `Row ${unit.sourceRow} ("${title}") looks like an accounting/adjustment row and is flagged non-sellable.`,
+    });
+  } else if (ctx.categorySlug === 'products-services') {
+    if (classificationMeta === 'finished_goods' && titleLooksSpareOrRaw) {
+      issues.push({
+        severity: 'warning',
+        code: 'inventory_role_conflict',
+        message: `Row ${unit.sourceRow} ("${title}") is labeled "${rawItemTypeStr ?? rawCatStr}" (finished goods) but its title indicates a spare part or raw material.`,
+      });
+    } else if (spareTypeConflictsWithFinishedProduct) {
+      issues.push({
+        severity: 'warning',
+        code: 'inventory_role_conflict',
+        message: `Row ${unit.sourceRow} ("${title}") is labeled "${rawItemTypeStr}" but sits in category "${rawCatStr}" with no spare-part indicator.`,
+      });
+    }
+  }
+
   const entity: EntityDraft = {
     kind,
     key,
@@ -606,7 +688,8 @@ export function buildRow(unit: StagedRowUnit, ctx: BuildContext): RowResult {
     attributes: {
       sourceRow: unit.sourceRow,
       sheet: unit.sheetName,
-      ...(classificationMeta ? { inventoryClassification: classificationMeta } : {}),
+      ...(classificationMeta ? { inventoryClassification: classificationMeta, inventoryRoleVersion: 1 } : {}),
+      ...(rawItemTypeStr ? { inventoryRoleRaw: rawItemTypeStr } : {}),
     },
     facts,
     observations,

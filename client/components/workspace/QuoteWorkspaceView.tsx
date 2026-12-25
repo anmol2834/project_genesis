@@ -45,7 +45,7 @@ import {
   generateDraftPdfSafely,
   type SnapshotDriftItem,
 } from "@/lib/commercial/generate-draft-pdf";
-import type { Audience } from "@/lib/conversations/api";
+import { submitConversationTurn, type Audience } from "@/lib/conversations/api";
 import { useCan, useWorkspaceAccess } from "./WorkspaceAccessContext";
 import styles from "./QuoteWorkspaceView.module.css";
 
@@ -56,7 +56,7 @@ interface AssistantEntry {
   diff?: QuoteCommandDiff | null;
 }
 
-type DocTab = "preview" | "edit" | "notes" | "documents";
+type DocTab = "preview" | "notes" | "documents";
 
 /** Parses concise natural edit commands in the quote-scoped assistant into typed commands. */
 function parseQuoteAssistantPrompt(
@@ -159,7 +159,6 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
   const [buyerEmailInput, setBuyerEmailInput] = React.useState("");
   const [buyerAddressInput, setBuyerAddressInput] = React.useState("");
   const [buyerTaxIdInput, setBuyerTaxIdInput] = React.useState("");
-  const [optionalDetailsOpen, setOptionalDetailsOpen] = React.useState(false);
   const [paymentTermsInput, setPaymentTermsInput] = React.useState("");
   const [freightModeInput, setFreightModeInput] = React.useState<
     "included" | "chargeable" | "waived" | "inapplicable" | "unresolved"
@@ -513,6 +512,36 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
     const text = assistantPrompt.trim();
     setAssistantPrompt("");
     setAssistantLog((prev) => [...prev, { id: `u-${Date.now()}`, role: "user", text }]);
+
+    // Route edits through the unified backend conversational engine whenever a thread owns this quotation!
+    if (review.threadId) {
+      setBusy(true);
+      try {
+        const turnRes = await submitConversationTurn(workspace.id, {
+          threadId: review.threadId,
+          message: text,
+          requestedAudience: audience,
+        });
+        setAssistantLog((prev) => [
+          ...prev,
+          {
+            id: `a-${Date.now()}`,
+            role: "assistant",
+            text: turnRes.answerText || "Updated quotation via conversation.",
+          },
+        ]);
+        await loadWorkspace();
+      } catch (err) {
+        setAssistantLog((prev) => [
+          ...prev,
+          { id: `a-${Date.now()}`, role: "assistant", text: describeApiError(err, "Could not apply update.") },
+        ]);
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
     const parsed = parseQuoteAssistantPrompt(text, review);
     if (!parsed) {
       setAssistantLog((prev) => [
@@ -520,7 +549,7 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
         {
           id: `a-${Date.now()}`,
           role: "assistant",
-          text: 'Use an explicit command such as "Increase first product quantity to 15", "Give 5% discount", "50% advance", or "Add ₹3,000 delivery charges" — or edit fields directly in the Manual Editor tab.',
+          text: 'Describe your change directly (for example, "Set line 2 quantity to 10", "Give 5% discount", "50% advance", or "Add ₹3,000 delivery charges").',
         },
       ]);
       return;
@@ -698,7 +727,7 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
         <section className={`${styles.docPane} ${mobilePane !== "doc" ? styles.hiddenMobile : ""}`}>
           <div className={styles.paneSubbar}>
             <div className={styles.subTabs}>
-              {(["preview", "edit", "notes", "documents"] as DocTab[]).map((tab) => (
+              {(["preview", "notes", "documents"] as DocTab[]).map((tab) => (
                 <button
                   key={tab}
                   type="button"
@@ -707,11 +736,9 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
                 >
                   {tab === "preview"
                     ? "Live Preview"
-                    : tab === "edit"
-                      ? "Manual Editor"
-                      : tab === "notes"
-                        ? `Private Notes (${notes.length})`
-                        : `Linked Docs (${linkedDocs.length})`}
+                    : tab === "notes"
+                      ? `Private Notes (${notes.length})`
+                      : `Linked Docs (${linkedDocs.length})`}
                 </button>
               ))}
             </div>
@@ -752,208 +779,6 @@ export function QuoteWorkspaceView({ quoteId }: { quoteId: string }) {
                   srcDoc={previewHtml}
                 />
               </div>
-            )}
-
-            {docTab === "edit" && (
-              <>
-                <div className={styles.editorCard}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 10 }}>
-                    <h2 className={styles.editorTitle} style={{ margin: 0 }}>Client Details</h2>
-                    <span style={{ fontSize: 12, color: buyerNameInput.trim() && buyerPhoneInput.trim() ? "#047857" : "#b45309", fontWeight: 600 }}>
-                      {buyerNameInput.trim() && buyerPhoneInput.trim()
-                        ? "Ready to generate quotation PDF"
-                        : `Missing: ${[!buyerNameInput.trim() ? "client name" : null, !buyerPhoneInput.trim() ? "phone" : null].filter(Boolean).join(" & ")}`}
-                    </span>
-                  </div>
-                  <div className={styles.grid2}>
-                    <label className={styles.field}>
-                      <span className={styles.fieldLabel}>Client Name</span>
-                      <input
-                        className={styles.input}
-                        value={buyerNameInput}
-                        onChange={(e) => setBuyerNameInput(e.target.value)}
-                        placeholder="e.g. Acme Corporation"
-                      />
-                    </label>
-                    <label className={styles.field}>
-                      <span className={styles.fieldLabel}>Client Phone</span>
-                      <input
-                        type="tel"
-                        className={styles.input}
-                        value={buyerPhoneInput}
-                        onChange={(e) => setBuyerPhoneInput(e.target.value)}
-                        placeholder="e.g. +91 98765 43210"
-                      />
-                    </label>
-                  </div>
-
-                  <div style={{ marginTop: 10 }}>
-                    <button
-                      type="button"
-                      className={styles.btn}
-                      onClick={() => setOptionalDetailsOpen((v) => !v)}
-                    >
-                      {optionalDetailsOpen
-                        ? "Hide optional contact, address & terms"
-                        : "Optional: Contact, Email, Address, Tax ID & Terms"}
-                    </button>
-                  </div>
-
-                  {optionalDetailsOpen && (
-                    <div className={styles.grid2} style={{ marginTop: 12 }}>
-                      <label className={styles.field}>
-                        <span className={styles.fieldLabel}>Contact Person</span>
-                        <input
-                          className={styles.input}
-                          value={buyerContactInput}
-                          onChange={(e) => setBuyerContactInput(e.target.value)}
-                          placeholder="e.g. Aman Shah"
-                        />
-                      </label>
-                      <label className={styles.field}>
-                        <span className={styles.fieldLabel}>Client Email</span>
-                        <input
-                          type="email"
-                          className={styles.input}
-                          value={buyerEmailInput}
-                          onChange={(e) => setBuyerEmailInput(e.target.value)}
-                          placeholder="e.g. aman@example.org"
-                        />
-                      </label>
-                      <label className={styles.field}>
-                        <span className={styles.fieldLabel}>Billing / Delivery Address</span>
-                        <input
-                          className={styles.input}
-                          value={buyerAddressInput}
-                          onChange={(e) => setBuyerAddressInput(e.target.value)}
-                          placeholder="Street, tower, city, postal code"
-                        />
-                      </label>
-                      <label className={styles.field}>
-                        <span className={styles.fieldLabel}>Tax ID / GSTIN</span>
-                        <input
-                          className={styles.input}
-                          value={buyerTaxIdInput}
-                          onChange={(e) => setBuyerTaxIdInput(e.target.value)}
-                          placeholder="Optional"
-                        />
-                      </label>
-                      <label className={styles.field}>
-                        <span className={styles.fieldLabel}>Payment Terms</span>
-                        <input
-                          className={styles.input}
-                          value={paymentTermsInput}
-                          onChange={(e) => setPaymentTermsInput(e.target.value)}
-                          placeholder="e.g. 50% advance, 50% prior to dispatch"
-                        />
-                      </label>
-                      <label className={styles.field}>
-                        <span className={styles.fieldLabel}>Freight Treatment</span>
-                        <select
-                          className={styles.select}
-                          value={freightModeInput}
-                          onChange={(e) =>
-                            setFreightModeInput(
-                              e.target.value as "included" | "chargeable" | "waived" | "inapplicable" | "unresolved",
-                            )
-                          }
-                        >
-                          <option value="inapplicable">Not applicable</option>
-                          <option value="included">Included in price</option>
-                          <option value="chargeable">Chargeable</option>
-                          <option value="waived">Waived</option>
-                          <option value="unresolved">Unresolved (blocks total)</option>
-                        </select>
-                      </label>
-                      <label className={styles.field}>
-                        <span className={styles.fieldLabel}>Freight Amount ({review.currency ?? "INR"})</span>
-                        <input
-                          className={styles.input}
-                          value={freightAmountInput}
-                          disabled={freightModeInput !== "chargeable"}
-                          onChange={(e) => setFreightAmountInput(e.target.value)}
-                        />
-                      </label>
-                    </div>
-                  )}
-
-                  <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
-                    <button
-                      type="button"
-                      className={`${styles.btn} ${styles.btnPrimary}`}
-                      disabled={busy || !hasDirtyHeader}
-                      onClick={() => void saveChangedHeaderFields()}
-                    >
-                      Save Changes
-                    </button>
-                  </div>
-                </div>
-
-                <div className={styles.editorCard}>
-                  <h2 className={styles.editorTitle}>Line Items ({review.lines.length})</h2>
-                  <table className={styles.lineTable}>
-                    <thead>
-                      <tr>
-                        <th>#</th>
-                        <th>Item</th>
-                        <th>Qty</th>
-                        <th>Disc %</th>
-                        <th>Subtotal</th>
-                        <th>Status</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {review.lines.map((line) => (
-                        <tr key={line.id}>
-                          <td>{line.ordinal}</td>
-                          <td>
-                            <div style={{ fontWeight: 600 }}>{line.itemTitle || line.requirementText}</div>
-                            <div style={{ fontSize: 11.5, color: "#64748b" }}>{line.itemCode ?? "Unmatched"}</div>
-                          </td>
-                          <td>
-                            <input
-                              className={styles.input}
-                              style={{ width: 76 }}
-                              defaultValue={line.quotedQuantity ?? ""}
-                              onBlur={(e) => {
-                                const val = e.target.value.trim();
-                                if (val && val !== (line.quotedQuantity ?? "")) {
-                                  void runUnifiedCommand({
-                                    kind: "update_quantity",
-                                    lineId: line.id,
-                                    quotedQuantity: val,
-                                  });
-                                }
-                              }}
-                            />
-                          </td>
-                          <td>
-                            <input
-                              className={styles.input}
-                              style={{ width: 64 }}
-                              defaultValue={line.discountPct ?? "0"}
-                              onBlur={(e) => {
-                                const pct = Number(e.target.value);
-                                if (Number.isFinite(pct) && pct >= 0 && pct <= 100 && String(pct) !== line.discountPct) {
-                                  void runUnifiedCommand({
-                                    kind: "apply_discount",
-                                    lineId: line.id,
-                                    discountPct: pct,
-                                  });
-                                }
-                              }}
-                            />
-                          </td>
-                          <td>{formatCurrencyAmount(line.lineSubtotal, line.currency)}</td>
-                          <td>
-                            <span className={styles.badge}>{line.status}</span>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </>
             )}
 
             {docTab === "notes" && (

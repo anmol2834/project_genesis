@@ -31,7 +31,6 @@ import {
   ApiClientError,
   buildLoginUrl,
   confirmSignUp,
-  fetchAuthConfig,
   fetchSessionStatus,
   logout,
   passwordSignIn,
@@ -40,6 +39,7 @@ import {
   type PasswordSignInResult,
 } from "@/lib/api/client";
 import { workspaceQueryKeys } from "@/lib/query/query-client";
+import { useAuthConfig } from "./useAuthConfig";
 import styles from "./AuthLayout.module.scss";
 
 type Step =
@@ -90,11 +90,7 @@ export function LoginClientView() {
     return searchParams.get("signedOut") ? { tone: "info", text: "You have been signed out." } : null;
   });
 
-  const config = useQuery({
-    queryKey: workspaceQueryKeys.authConfig(),
-    queryFn: fetchAuthConfig,
-    staleTime: 5 * 60_000,
-  });
+  const config = useAuthConfig();
   const session = useQuery({
     queryKey: workspaceQueryKeys.session(),
     queryFn: fetchSessionStatus,
@@ -124,15 +120,29 @@ export function LoginClientView() {
     }
   }, [session.data?.authenticated, errorCode, switching, returnTo, router]);
 
-  const passwordMode = Boolean(config.data?.passwordEnabled);
-  const authUnavailable = config.isError || (config.data && !config.data.oidcEnabled);
-  const rememberDays = Math.round((config.data?.rememberMe.absoluteSeconds ?? 2_592_000) / 86_400);
+  const {
+    isHostedOnly,
+    passwordMode,
+    googleEnabled,
+    authUnavailable,
+    configUnreachable,
+    rememberDays,
+    passwordMinLength,
+    passwordResetUrl,
+  } = config;
   const trimmedEmail = email.trim().toLowerCase();
+  const effectiveNotice: Notice =
+    notice ??
+    (authUnavailable
+      ? { tone: "error", text: LOGIN_ERROR_MESSAGES.auth_unavailable }
+      : configUnreachable
+        ? { tone: "error", text: "Sign-in service is temporarily unreachable. Retrying…" }
+        : null);
   const blockCrossAccountAutofill =
     switching || Boolean(searchParams.get("email")) || returnTo.startsWith("/invite");
 
   const redirectToProvider = (provider?: "google") => {
-    if (authUnavailable) {
+    if (authUnavailable || (config.data && !config.data.oidcEnabled)) {
       setNotice({ tone: "error", text: LOGIN_ERROR_MESSAGES.auth_unavailable });
       return;
     }
@@ -229,7 +239,7 @@ export function LoginClientView() {
     event.preventDefault();
     if (step.kind !== "challenge") return;
     const isNewPassword = step.challenge === "new_password";
-    if (isNewPassword ? newPassword.length < (config.data?.passwordMinLength ?? 8) : code.length < 4) {
+    if (isNewPassword ? newPassword.length < passwordMinLength : code.length < 4) {
       setNotice({ tone: "error", text: isNewPassword ? "Choose a longer password." : "Enter the full code." });
       return;
     }
@@ -320,9 +330,11 @@ export function LoginClientView() {
         : CHALLENGE_COPY[step.challenge]
       : step.kind === "verify"
         ? "Enter the code we emailed you to activate your account."
-        : passwordMode
-          ? "Sign in with your work email and password, or continue with Google."
-          : "Continue with your work email. Passwords, verification and MFA are handled by our secure identity provider.";
+        : isHostedOnly
+          ? "Continue with your work email. Passwords, verification and MFA are handled by our secure identity provider."
+          : googleEnabled
+            ? "Sign in with your work email and password, or continue with Google."
+            : "Sign in with your work email and password.";
 
   return (
     <AuthSplitShell
@@ -357,7 +369,7 @@ export function LoginClientView() {
           <EmailField
             id="login-email"
             value={email}
-            placeholder={passwordMode ? "Work email" : "Work email (optional)"}
+            placeholder={isHostedOnly ? "Work email (optional)" : "Work email"}
             preventAutofill={blockCrossAccountAutofill}
             onChange={(value) => {
               setEmail(value);
@@ -393,25 +405,25 @@ export function LoginClientView() {
               >
                 Forgot password?
               </Link>
-            ) : config.data?.passwordResetUrl ? (
-              <a href={config.data.passwordResetUrl} className={styles.forgotLinkBtn}>
+            ) : passwordResetUrl ? (
+              <a href={passwordResetUrl} className={styles.forgotLinkBtn}>
                 Forgot password?
               </a>
             ) : null}
           </div>
 
-          <StatusNotice notice={notice} />
+          <StatusNotice notice={effectiveNotice} />
 
           <button
             type="submit"
             className={styles.signInPrimaryBtn}
-            disabled={busy || config.isPending}
+            disabled={busy || authUnavailable}
             aria-busy={busy}
           >
             <span>{busy ? "Signing in…" : "Sign in"}</span>
           </button>
 
-          {config.data?.googleEnabled ? (
+          {googleEnabled ? (
             <button
               type="button"
               onClick={() => redirectToProvider("google")}
@@ -441,7 +453,7 @@ export function LoginClientView() {
               placeholder="New password"
               autoComplete="new-password"
               showStrength
-              minLength={config.data?.passwordMinLength ?? 8}
+              minLength={passwordMinLength}
             />
           ) : (
             <CodeField id="login-mfa-code" value={code} onChange={setCode} label="6-digit code" />

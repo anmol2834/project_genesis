@@ -79,7 +79,7 @@ describe.skipIf(!RUN_LIVE_PG)('Schedules PostgreSQL 18 Live Integration, FORCE R
         "slug" text NOT NULL UNIQUE,
         "name" text NOT NULL
       );
-      CREATE TABLE IF NOT EXISTS "workspace_memberships" (
+      CREATE TABLE IF NOT EXISTS "memberships" (
         "workspace_id" uuid NOT NULL REFERENCES "workspaces"("id") ON DELETE CASCADE,
         "user_id" uuid NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
         "role" text NOT NULL DEFAULT 'member',
@@ -107,7 +107,7 @@ describe.skipIf(!RUN_LIVE_PG)('Schedules PostgreSQL 18 Live Integration, FORCE R
         "created_at" timestamptz NOT NULL DEFAULT now()
       );
       GRANT USAGE ON SCHEMA public TO proxipilot_app;
-      GRANT SELECT, INSERT, UPDATE, DELETE ON "users", "workspaces", "workspace_memberships", "conversation_threads", "conversation_turns", "audit_events" TO proxipilot_app;
+      GRANT SELECT, INSERT, UPDATE, DELETE ON "users", "workspaces", "memberships", "conversation_threads", "conversation_turns", "audit_events" TO proxipilot_app;
     `);
 
     // 2) Apply verbatim 0013 UP -> verify -> DOWN -> verify -> re-apply UP
@@ -166,7 +166,7 @@ describe.skipIf(!RUN_LIVE_PG)('Schedules PostgreSQL 18 Live Integration, FORCE R
       [wsA, wsB],
     );
     await ownerPool.query(
-      `INSERT INTO workspace_memberships (workspace_id, user_id, role, status)
+      `INSERT INTO memberships (workspace_id, user_id, role, status)
        VALUES ($1, $3, 'owner', 'active'), ($1, $4, 'admin', 'active'), ($1, $5, 'member', 'active'), ($2, $4, 'owner', 'active')`,
       [wsA, wsB, userA, userB, userRevoked],
     );
@@ -404,7 +404,7 @@ describe.skipIf(!RUN_LIVE_PG)('Schedules PostgreSQL 18 Live Integration, FORCE R
         reminderRules: [{ ruleKey: 'primary', channel: 'in_app', offsetMinutes: 15 }],
       },
     );
-    await ownerPool.query(`DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2`, [
+    await ownerPool.query(`DELETE FROM memberships WHERE workspace_id = $1 AND user_id = $2`, [
       wsA,
       userRevoked,
     ]);

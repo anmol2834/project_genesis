@@ -145,7 +145,7 @@ function getWarmThreadHandoff(
   threadId: string | null | undefined,
   audience: Audience
 ): ThreadHandoffEntry | null {
-  if (!threadId) return null;
+  if (typeof window === "undefined" || !threadId) return null;
   const key = `${userId}:${workspaceId}:${threadId}:${audience}`;
   const entry = pendingThreadHandoffs.get(key);
   if (!entry) return null;
@@ -629,6 +629,9 @@ function WorkspaceAssistantTurn({
   );
 }
 
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? React.useLayoutEffect : React.useEffect;
+
 const NON_WORKFLOW_TASKS = new Set([
   "greeting",
   "acknowledgment",
@@ -674,6 +677,8 @@ export function WorkspaceClientView({
     setChatThreads,
     setUpgradeModalOpen,
     showToast,
+    newChatNonce,
+    startNewChat,
     registerChatHandlers,
   } = useWorkspaceShell();
   const access = useWorkspaceAccess();
@@ -1541,24 +1546,72 @@ export function WorkspaceClientView({
     [audience, isReadOnlyThread, scrollToBottom, showToast, workspaceId]
   );
 
+  const resetToCleanNewChat = React.useCallback(
+    (options?: { showFeedback?: boolean }) => {
+      turnEventUnsubRef.current?.();
+      turnEventUnsubRef.current = null;
+      workflowFetchSeqRef.current += 1;
+      activeThreadIdRef.current = null;
+      setActiveThreadId(null);
+      setActiveThreadMeta(null);
+      setThreadWorkflow(null);
+      setSettledReceipts([]);
+      setLegacyRecoveryPreview(null);
+      setSelectedReviewId(null);
+      setRevealingMsgId(null);
+      setIsSubmitting(false);
+      setComposerText("");
+      setAttachedFiles([]);
+      setAttachMenuOpen(false);
+      setThreadLoadState({ status: "ready" });
+      setActiveView("chat");
+      stickToBottomRef.current = true;
+      setStickToBottom(true);
+      setMessages(createInitialMessages(companyName, business));
+      if (options?.showFeedback) {
+        showToast("Started clean session");
+      }
+    },
+    [business, companyName, setActiveView, showToast]
+  );
+
+  // Track real route unmount / Next.js <Activity mode="hidden"> transitions ONLY
+  // (empty deps so normal re-renders never mark the active session deactivated).
+  const lastHandledNewChatNonceRef = React.useRef(newChatNonce);
+  const wasDeactivatedRef = React.useRef(false);
+  React.useEffect(() => {
+    return () => {
+      wasDeactivatedRef.current = true;
+    };
+  }, []);
+
+  useIsomorphicLayoutEffect(() => {
+    if (routeThreadId) return;
+    if (newChatNonce !== lastHandledNewChatNonceRef.current) {
+      lastHandledNewChatNonceRef.current = newChatNonce;
+      wasDeactivatedRef.current = false;
+      resetToCleanNewChat({ showFeedback: true });
+      return;
+    }
+    if (wasDeactivatedRef.current) {
+      wasDeactivatedRef.current = false;
+      const hasStaleSession =
+        activeThreadIdRef.current !== null ||
+        messagesRef.current.some((m) => m.id !== "msg-welcome");
+      if (hasStaleSession) {
+        resetToCleanNewChat({ showFeedback: false });
+      }
+    }
+  }, [newChatNonce, resetToCleanNewChat, routeThreadId]);
+
   const handleNewChat = React.useCallback(() => {
     setMobileSidebarOpen(false);
     if (routeThreadId) {
-      router.push(baseRoute);
+      startNewChat();
       return;
     }
-    setActiveThreadId(null);
-    setActiveThreadMeta(null);
-    setThreadWorkflow(null);
-    setSettledReceipts([]);
-    setLegacyRecoveryPreview(null);
-    setSelectedReviewId(null);
-    setThreadLoadState({ status: "ready" });
-    setActiveView("chat");
-    setStickToBottom(true);
-    setMessages(createInitialMessages(companyName, business));
-    showToast("Started clean session");
-  }, [baseRoute, business, companyName, routeThreadId, router, setActiveView, setMobileSidebarOpen, showToast]);
+    resetToCleanNewChat({ showFeedback: true });
+  }, [resetToCleanNewChat, routeThreadId, setMobileSidebarOpen, startNewChat]);
 
   const handleSelectThread = React.useCallback(
     (thread: ChatThreadSummary) => {
@@ -2355,9 +2408,53 @@ export function WorkspaceClientView({
                             settledReceipts={settledReceipts}
                             legacyRecoveryPreview={legacyRecoveryPreview}
                             onWorkflowUpdated={(next, review) => {
-                              setThreadWorkflow(next);
                               if (review?.id) setSelectedReviewId(review.id);
                               setLegacyRecoveryPreview(null);
+                              if (next?.nextAction?.kind === "download_draft_pdf" && next.draftId) {
+                                const payload = next.nextAction.payload ?? {};
+                                const draftCode = String(payload.draftCode ?? "QUOTATION");
+                                const ownerTurnId =
+                                  next.ownerTurnId ??
+                                  threadWorkflow?.ownerTurnId ??
+                                  msg.turnId ??
+                                  "";
+                                const newArtifact = {
+                                  id: next.draftId,
+                                  ownerTurnId,
+                                  caseId: next.caseId ?? threadWorkflow?.caseId ?? null,
+                                  reviewId: next.reviewId ?? threadWorkflow?.reviewId ?? "",
+                                  draftVersionId: next.draftId,
+                                  draftCode,
+                                  versionNumber: Number(payload.versionNumber ?? 1),
+                                  fileName: `${draftCode}.pdf`,
+                                  approvalStatus: String(payload.approvalStatus ?? "not_required"),
+                                  pdfStatus: (payload.pdfStatus as "queued" | "rendering" | "ready" | "failed") ?? "ready",
+                                  pdfPageCount: (payload.pdfPageCount as number | null) ?? null,
+                                  pdfSizeBytes: (payload.pdfSizeBytes as number | null) ?? null,
+                                  pdfError: (payload.pdfError as string | null) ?? null,
+                                  createdAt: new Date().toISOString(),
+                                };
+                                setMessages((prev) =>
+                                  prev.map((m, idx) => {
+                                    const isOwner =
+                                      (ownerTurnId && m.turnId === ownerTurnId) ||
+                                      idx === msgIndex;
+                                    if (!isOwner || m.role !== "assistant") return m;
+                                    const existing = m.artifacts ?? [];
+                                    const filtered = existing.filter(
+                                      (a) => a.draftVersionId !== newArtifact.draftVersionId
+                                    );
+                                    return {
+                                      ...m,
+                                      artifacts: [...filtered, newArtifact],
+                                    };
+                                  })
+                                );
+                                setThreadWorkflow(null);
+                                void refreshThreadWorkflow(activeThreadId, audience);
+                                return;
+                              }
+                              setThreadWorkflow(next);
                               void refreshThreadWorkflow(activeThreadId, audience);
                             }}
                             onDismissLegacyRecovery={() => setLegacyRecoveryPreview(null)}

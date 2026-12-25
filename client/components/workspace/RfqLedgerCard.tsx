@@ -5,7 +5,6 @@ import { Download, RefreshCw, ChevronLeft, ChevronRight, FileSpreadsheet, Clipbo
 import {
   type Audience,
   getRfqExportUrl,
-  patchRfqLine,
   retryRfqJob,
 } from "@/lib/conversations/api";
 import { createQuoteReview } from "@/lib/commercial/api";
@@ -43,7 +42,6 @@ export function RfqLedgerCard({
   const [page, setPage] = React.useState(1);
   const [retrying, setRetrying] = React.useState(false);
   const [creatingReview, setCreatingReview] = React.useState(false);
-  const [togglingLineId, setTogglingLineId] = React.useState<string | null>(null);
 
   const jobQuery = useRfqJob(userId, workspaceId, rfqJobId, audience);
   const linesQuery = useRfqLines(userId, workspaceId, rfqJobId, audience, statusFilter, page);
@@ -78,23 +76,6 @@ export function RfqLedgerCard({
       onToast(describeApiError(err, "Could not create quote review from this RFQ"));
     } finally {
       setCreatingReview(false);
-    }
-  };
-
-  const handleToggleInclude = async (lineId: string, currentlyExcluded: boolean) => {
-    setTogglingLineId(lineId);
-    try {
-      await patchRfqLine(workspaceId, rfqJobId, lineId, {
-        audience,
-        exclude: !currentlyExcluded,
-      });
-      onToast(currentlyExcluded ? "Line re-included for quotation" : "Line excluded from quotation");
-      void jobQuery.refetch();
-      void linesQuery.refetch();
-    } catch (err) {
-      onToast(describeApiError(err, "Could not update line selection"));
-    } finally {
-      setTogglingLineId(null);
     }
   };
 
@@ -275,7 +256,6 @@ export function RfqLedgerCard({
         <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.76rem" }}>
           <thead>
             <tr style={{ textAlign: "left", borderBottom: "1px solid var(--border-subtle, #e2e8f0)", color: "var(--text-tertiary)" }}>
-              <th style={{ padding: "6px 4px", width: "32px" }}>Inc</th>
               <th style={{ padding: "6px 4px" }}>#</th>
               <th style={{ padding: "6px 4px" }}>Requested</th>
               <th style={{ padding: "6px 4px" }}>Qty</th>
@@ -298,15 +278,6 @@ export function RfqLedgerCard({
                     opacity: isExcluded ? 0.55 : 1,
                   }}
                 >
-                  <td style={{ padding: "6px 4px" }}>
-                    <input
-                      type="checkbox"
-                      checked={!isExcluded}
-                      disabled={togglingLineId === item.lineId}
-                      aria-label={`${isExcluded ? "Include" : "Exclude"} line ${item.lineOrdinal}`}
-                      onChange={() => void handleToggleInclude(item.lineId, isExcluded)}
-                    />
-                  </td>
                   <td style={{ padding: "6px 4px", color: "var(--text-tertiary)" }}>{item.lineOrdinal}</td>
                   <td style={{ padding: "6px 4px" }}>
                     <div style={{ fontWeight: 600 }}>{item.extractedCode || item.extractedDescription.slice(0, 60)}</div>

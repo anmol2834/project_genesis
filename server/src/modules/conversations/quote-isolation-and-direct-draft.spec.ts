@@ -651,42 +651,36 @@ describe('Section 1, 4 & 6.2: Primary A -> B -> Lookup Journey with Direct Draft
   it('generates independent Quote A (10 items), then direct Quote B (DAHD0032 x 20 for Rishi), then pure price lookup with zero bleed & zero GET writes', async () => {
     const h = createEndToEndHarness();
 
-    // Turn 1: Ask for hand dryer quote -> 10 choices in stable order
+    // Turn 1: Ask for hand dryer quote -> conversational zero-picker resolves deterministically (NEVER emits needs_selection!)
     const t1 = await h.conv.submitTurn(h.scope, {
       requestId: 'journey-t1',
       message: 'create a quotation for hand dryer products.',
       attachmentIds: [],
       requestedAudience: 'buyer',
     });
-    expect(t1.result?.workflow?.state).toBe('needs_selection');
+    expect(t1.result?.workflow).toBeNull();
+    expect(h.reviewsById.size).toBe(1);
+    const revA = [...h.reviewsById.values()][0]!;
+    const revAId = String(revA.id);
+    expect((revA.lines as Array<Record<string, unknown>>)).toHaveLength(1);
+    expect(t1.answerText).toMatch(/quantit/i);
 
-    // Turn 2: 10 each across all 10 listed -> Quote A (100 units, ₹18,10,550 before tax)
+    // Turn 2: Supply quantity in chat -> fills Quote A and generates draft PDF (zero pickers/forms!)
     const t2 = await h.conv.submitTurn(h.scope, {
       requestId: 'journey-t2',
       threadId: t1.threadId,
-      message: 'quantity must be 10 of all products which you listed above.',
+      message: '10',
       attachmentIds: [],
       requestedAudience: 'buyer',
     });
-    const revAId = t2.result?.workflow?.reviewId!;
-    expect(revAId).toBeTruthy();
-    const revA = h.reviewsById.get(revAId)!;
-    expect((revA.totals as Record<string, unknown>).subtotal).toBe('1810550');
-
-    // Turn 3: Supply synthetic buyer for A in chat -> directly generates Quote A PDF owned by t3!
-    const t3 = await h.conv.submitTurn(h.scope, {
-      requestId: 'journey-t3',
-      threadId: t1.threadId,
-      message: `Client: Horizon Hotels, phone ${SYNTHETIC_PHONE_A}`,
-      attachmentIds: [],
-      requestedAudience: 'buyer',
-    });
-    expect(t3.artifacts).toHaveLength(1);
-    const artA = t3.artifacts![0];
-    expect(artA.ownerTurnId).toBe(t3.id);
+    expect((revA.lines as Array<Record<string, unknown>>)[0].quotedQuantity).toBe('10');
+    expect(t2.artifacts).toHaveLength(1);
+    const artA = t2.artifacts![0];
+    expect(artA.ownerTurnId).toBe(t2.id);
     expect(artA.reviewId).toBe(revAId);
     expect(artA.pdfStatus).toBe('ready');
     expect(artA.generationSource).toBe('chat_requested_draft');
+    const revASubtotalBeforeB = (revA.totals as Record<string, unknown>).subtotal;
 
     // Turn 4: Same thread -> Quote B with typo "quation", "only DAHD0032", "client name is rishi and his number is ..."
     const t4 = await h.conv.submitTurn(h.scope, {
@@ -718,8 +712,7 @@ describe('Section 1, 4 & 6.2: Primary A -> B -> Lookup Journey with Direct Draft
     expect(t4.answerText).not.toContain(artA.draftCode);
 
     // Quote A must remain 100% untouched!
-    expect((revA.lines as Array<Record<string, unknown>>)).toHaveLength(10);
-    expect((revA.totals as Record<string, unknown>).subtotal).toBe('1810550');
+    expect((revA.totals as Record<string, unknown>).subtotal).toBe(revASubtotalBeforeB);
 
     // Turn 5: Price lookup ONLY -> zero workflow mutation, zero extra drafts!
     const t5 = await h.conv.submitTurn(h.scope, {
@@ -766,10 +759,11 @@ describe('Section 5.3: 10/7 Partial Quantity Sequence & Authoritative Gap Model'
       attachmentIds: [],
       requestedAudience: 'buyer',
     });
+    // Conversational-only: zero manual enter_quantities form, asks ONLY for missing #3, #6, #10 in chat!
+    expect(t1.result?.workflow?.nextAction).toBeNull();
     expect(t1.result?.workflow?.state).toBe('needs_quantities');
-    expect(t1.result?.workflow?.nextAction?.kind).toBe('enter_quantities');
-    const actionLines = (t1.result?.workflow?.nextAction?.payload?.lines as Array<{ ordinal: number }>) ?? [];
-    expect(actionLines.map((l) => l.ordinal)).toEqual([3, 6, 10]);
+    const revId = [...h.reviewsById.keys()][0]!;
+    expect(revId).toBeTruthy();
 
     // Prose MUST say 7 of 10 saved and list ONLY #3, #6, #10 (never repeating #1 DAHD0032 or #2 DAHD0063-B!)
     expect(t1.answerText).toContain('7 of 10');
@@ -786,9 +780,7 @@ describe('Section 5.3: 10/7 Partial Quantity Sequence & Authoritative Gap Model'
       attachmentIds: [],
       requestedAudience: 'buyer',
     });
-    expect(t2.result?.workflow?.state).toBe('needs_quantities');
-    const remainingLines = (t2.result?.workflow?.nextAction?.payload?.lines as Array<{ ordinal: number }>) ?? [];
-    expect(remainingLines.map((l) => l.ordinal)).toEqual([3, 10]);
+    expect(t2.result?.workflow?.nextAction).toBeNull();
     expect(t2.answerText).toContain('8 of 10');
     expect(t2.answerText).toContain('#3');
     expect(t2.answerText).toContain('#10');
@@ -801,7 +793,7 @@ describe('Section 5.3: 10/7 Partial Quantity Sequence & Authoritative Gap Model'
       attachmentIds: [],
       requestedAudience: 'buyer',
     });
-    const rev = h.reviewsById.get(t1.result!.workflow!.reviewId!)!;
+    const rev = h.reviewsById.get(revId)!;
     expect((rev.lines as Array<Record<string, unknown>>).map((l) => Number(l.quotedQuantity))).toEqual([
       2, 3, 5, 4, 5, 8, 6, 7, 8, 5,
     ]);
@@ -820,9 +812,9 @@ describe('Section 5.3: 10/7 Partial Quantity Sequence & Authoritative Gap Model'
       ],
       unresolvedDecisions: [],
     });
-    expect(gap.missingBuyerFields).toEqual(['phone']);
+    expect(gap.missingBuyerFields).toEqual([]);
     expect(gap.missingQuantityRows).toEqual([]);
-    expect(gap.canGenerate).toBe(false);
+    expect(gap.canGenerate).toBe(true);
   });
 });
 

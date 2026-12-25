@@ -300,6 +300,7 @@ export class KnowledgePublicationService {
   async submitManual(workspaceId: string, userId: string, payload: ManualPayload, canPublish: boolean, idempotencyKey: string, requestId?: string) {
     const category = manualCategory(payload);
     const drafts = manualDrafts(payload);
+    const primary = drafts[0];
     const requestHash = createHash('sha256').update(stable(payload)).digest('hex');
     const res = await this.database.withTenant(
       workspaceId,
@@ -311,7 +312,18 @@ export class KnowledgePublicationService {
         if (replay) {
           const v = await one<{ request_hash: string }>(tx, sql`SELECT request_hash FROM knowledge_source_versions WHERE workspace_id = ${workspaceId} AND id = ${replay.id}`);
           if (v?.request_hash !== requestHash) throw apiError(HttpStatus.CONFLICT, 'idempotency_key_reused', 'This entry key was already used for different content.');
-          return { sourceId: replay.source_id, versionId: replay.id, published: false, replayed: true };
+          const existingEnt = await one<{ id: string; entity_key: string }>(
+            tx,
+            sql`SELECT id, entity_key FROM knowledge_entities WHERE workspace_id = ${workspaceId} AND owner_source_id = ${replay.source_id} AND status = 'active' ORDER BY updated_at DESC LIMIT 1`,
+          );
+          return {
+            sourceId: replay.source_id,
+            versionId: replay.id,
+            entityId: existingEnt?.id ?? null,
+            entityKey: existingEnt?.entity_key ?? primary.key,
+            published: false,
+            replayed: true,
+          };
         }
         const ws = await one<{ business_type: string | null }>(tx, sql`SELECT business_type FROM workspaces WHERE id = ${workspaceId}`);
         if (payload.kind !== 'record') {
@@ -320,7 +332,6 @@ export class KnowledgePublicationService {
             throw apiError(HttpStatus.UNPROCESSABLE_ENTITY, 'catalog_kind_not_allowed', `This workspace does not sell ${payload.kind}s.`);
           }
         }
-        const primary = drafts[0];
         // The same item entered again becomes a new version of its manual source.
         const owner = await one<{ id: string; source_kind: string; display_name: string }>(
           tx,
@@ -389,7 +400,25 @@ export class KnowledgePublicationService {
           await tx.execute(sql`UPDATE knowledge_imports SET status = 'published', stage = 'published', processing_pct = 100, published_at = now(), published_by = ${userId}
                                WHERE workspace_id = ${workspaceId} AND id = ${imp!.id}`);
         }
-        return { sourceId, versionId: version!.id, importId: imp!.id, published: canPublish, replayed: false };
+        const publishedEntity = canPublish
+          ? await one<{ id: string; entity_key: string }>(
+              tx,
+              sql`SELECT id, entity_key FROM knowledge_entities
+                  WHERE workspace_id = ${workspaceId} AND owner_source_id = ${sourceId}
+                    AND entity_kind = ${primary.kind} AND entity_key = ${primary.key}
+                    AND status = 'active'
+                  LIMIT 1`,
+            )
+          : null;
+        return {
+          sourceId,
+          versionId: version!.id,
+          importId: imp!.id,
+          entityId: publishedEntity?.id ?? null,
+          entityKey: publishedEntity?.entity_key ?? primary.key,
+          published: canPublish,
+          replayed: false,
+        };
       },
       { userId },
     );
@@ -694,9 +723,12 @@ export class KnowledgePublicationService {
           cell_address, row_ordinal, column_ordinal, header_path, page, paragraph, heading_path, field_key, raw_value, raw_type, display_value,
           normalized_value, decision_note, visibility, reviewed_by, reviewed_at)
         SELECT x.id, ${ws}, ${input.sourceId}, ${input.sourceVersionId}, ${input.importId}, x.staged_unit_id, x.locator_type, x.sheet_name, x.region_key,
-          x.cell_address, x.row_ordinal, x.column_ordinal, ARRAY(SELECT jsonb_array_elements_text(x.header_path)), x.page, x.paragraph,
-          ARRAY(SELECT jsonb_array_elements_text(x.heading_path)), x.field_key, x.raw_value, x.raw_type, x.display_value, x.normalized_value,
-          x.decision_note, ${input.visibility}, ${input.userId}, now()
+          x.cell_address, x.row_ordinal, x.column_ordinal,
+          CASE WHEN jsonb_array_length(x.header_path) = 0 THEN '{}'::text[] ELSE ARRAY(SELECT jsonb_array_elements_text(x.header_path)) END,
+          x.page, x.paragraph,
+          CASE WHEN jsonb_array_length(x.heading_path) = 0 THEN '{}'::text[] ELSE ARRAY(SELECT jsonb_array_elements_text(x.heading_path)) END,
+          x.field_key, x.raw_value, x.raw_type, x.display_value,
+          x.normalized_value, x.decision_note, ${input.visibility}, ${input.userId}, now()
         FROM jsonb_to_recordset(${JSON.stringify(batch)}::jsonb) AS x(id uuid, staged_unit_id uuid, locator_type text, sheet_name text, region_key text,
           cell_address text, row_ordinal int, column_ordinal int, header_path jsonb, page int, paragraph int, heading_path jsonb, field_key text,
           raw_value text, raw_type text, display_value text, normalized_value text, decision_note text)`);
