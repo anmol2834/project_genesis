@@ -256,12 +256,33 @@ export function renderTotalsRows(totals: QuoteCanonicalTotals, locale = 'en-IN')
   }
 
   if (hasDiscount && totals.grossSubtotal !== null) {
+    let effectivePctLabel: string | null = null;
+    if (totals.orderDiscountMode === 'percent' && totals.orderDiscountPct && Number(totals.orderDiscountPct) > 0) {
+      effectivePctLabel = `${String(Number(totals.orderDiscountPct))}% on Total`;
+    } else if (totals.orderDiscountMode !== 'fixed') {
+      try {
+        const grossDec = new Decimal(String(totals.grossSubtotal).replace(/,/g, ''));
+        const discDec = new Decimal(String(totals.discountTotal).replace(/,/g, ''));
+        if (grossDec.gt(0) && discDec.gt(0)) {
+          const pct = discDec.div(grossDec).times(100);
+          const rounded = pct.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+          const cleaned = rounded.toNumber().toString();
+          if (Number(cleaned) > 0 && Number(cleaned) <= 100) {
+            effectivePctLabel = `${cleaned}%`;
+          }
+        }
+      } catch {
+        effectivePctLabel = null;
+      }
+    }
     const orderDiscLabel =
-      totals.orderDiscountMode === 'percent' && totals.orderDiscountPct && Number(totals.orderDiscountPct) > 0
-        ? `Discount (${esc(totals.orderDiscountPct)}% on Total)`
+      totals.orderDiscountMode === 'percent' && effectivePctLabel
+        ? `Discount (${esc(effectivePctLabel)})`
         : totals.orderDiscountMode === 'fixed'
           ? 'Overall Discount'
-          : 'Total Discount';
+          : effectivePctLabel
+            ? `Total Discount (${esc(effectivePctLabel)})`
+            : 'Total Discount';
     rows.push(`<div class="t-row"><span>Gross Amount</span><span class="mono">${fmtMoney(totals.grossSubtotal, cur, locale)}</span></div>`);
     rows.push(`<div class="t-row t-disc"><span>${orderDiscLabel}</span><span class="mono">-${fmtMoney(totals.discountTotal, cur, locale)}</span></div>`);
     rows.push(`<div class="t-row"><span>Net Subtotal</span><span class="mono">${fmtMoney(totals.subtotal, cur, locale)}</span></div>`);

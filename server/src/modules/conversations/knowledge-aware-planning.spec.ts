@@ -29,9 +29,10 @@ import { isNonOfferingConversationalClause, parseCommercialMessage } from './dom
 import { parseScopedCaseCommand } from './domain/multi-case-router.js';
 import { computeCommercialTotals } from '../pricing/dto/pricing.contracts.js';
 import { renderDraftQuoteHtml } from '../quotations/renderers/draft-quote-pdf.renderer.js';
-import { renderQuoteDocumentHtml } from '../quotations/templates/template-registry.js';
+import { renderQuoteDocumentHtml, selectQuoteTemplate } from '../quotations/templates/template-registry.js';
 import type { QuoteDocument } from '../quotations/templates/quote-document.model.js';
 import {
+  activeQuoteOrchestrationSchema,
   extractMeasurePredicates,
   extractQuoteEditCommand,
   plannerOutputSchema,
@@ -1119,5 +1120,235 @@ describe('10-item RFQ parsing, relevance accuracy, quantity/finalize fixes, and 
     const sysPrompt = String(generateStructured.mock.calls[0]?.[0]?.systemPrompt ?? '');
     expect(sysPrompt).toContain('Silver Rectangle Soap Dispensers 1100ml');
     expect(sysPrompt).toContain('9/10 verified priced line(s)');
+  });
+
+  it('parses Sunrise Hospitality Turn 1 (buyer, contact, billing address, 4 SKUs, Apply 10%), Turn 3 (18% gst also), buyer company edits, and contextual "yes" without hallucinations', async () => {
+    // 1. Exact Turn 1: buyerName + buyerContactName + buyerAddress + 4 SKUs + bare "Apply 10%"
+    const turn1 =
+      'Create a quote for Sunrise Hospitality Pvt. Ltd. Contact person: Amit Shah. ' +
+      'Billing address: 101, Sample Business Hub, Ring Road, Surat, Gujarat 395002 ' +
+      'Items: 15 x DAHD0062 12 x DAHD0011 40 x DSDR0053 10 x DSDR0146 Apply 10%';
+    const parsed1 = parseCommercialMessage(turn1);
+    expect(parsed1.facts.buyerName).toBe('Sunrise Hospitality Pvt. Ltd.');
+    expect(parsed1.facts.buyerContactName).toBe('Amit Shah');
+    expect(parsed1.facts.buyerAddress).toContain('101, Sample Business Hub, Ring Road, Surat, Gujarat 395002');
+    expect(parsed1.facts.discountPct).toBe(10);
+    expect(parsed1.lines.map((l) => `${l.sku}:${l.quantity}`)).toEqual([
+      'DAHD0062:15',
+      'DAHD0011:12',
+      'DSDR0053:40',
+      'DSDR0146:10',
+    ]);
+
+    // 2. Exact Turn 3: "18% gst also" MUST NOT parse as buyerTaxId="ALSO", and MUST set taxOverride 18% GST!
+    const gstParsed = parseCommercialMessage('18% gst also');
+    expect(gstParsed.facts.buyerTaxId).toBeUndefined();
+    const reviewStub = {
+      id: 'rev-sunrise-surat',
+      revision: 2,
+      buyerName: null,
+      lines: [
+        {
+          id: 'l-1',
+          ordinal: 1,
+          entityId: 'e-1',
+          itemCode: 'DAHD0062',
+          itemTitle: 'Hand Dryer',
+          requirementText: 'DAHD0062',
+          quotedQuantity: '15',
+          unit: 'units',
+          unitPrice: '10000',
+          currency: 'INR',
+          discountPct: '10',
+          excluded: false,
+        },
+      ],
+    };
+    const gstScoped = parseScopedCaseCommand('18% gst also', reviewStub);
+    expect(gstScoped.kind).toBe('scoped_edit');
+    expect(gstScoped.taxOverride).toEqual({
+      enabled: true,
+      label: 'GST (18%)',
+      ratePct: 18,
+      inclusive: false,
+    });
+
+    // 3. Exact Turns 4 & 7: Natural buyer company name edits MUST update buyerName (never seller company_info!)
+    const t4 = parseScopedCaseCommand(
+      "You didn't added company name with is Sunrise Hospitality Pvt. Ltd.",
+      reviewStub,
+    );
+    expect(t4.kind).toBe('scoped_edit');
+    expect(t4.buyerName).toBe('Sunrise Hospitality Pvt. Ltd.');
+
+    const t7 = parseScopedCaseCommand(
+      'Add company name in the bill to section Sunrise Hospitality Pvt. Ltd.',
+      reviewStub,
+    );
+    expect(t7.kind).toBe('scoped_edit');
+    expect(t7.buyerName).toBe('Sunrise Hospitality Pvt. Ltd.');
+
+    // 4. Bare "yes" MUST NEVER fall into catalog_browse!
+    const { parser } = makeMockParser();
+    const memWithReview: ThreadMemoryState = {
+      ...EMPTY_MEMORY,
+      activeReviewId: 'rev-sunrise-surat',
+      recentTurns: [
+        {
+          turnId: 't-7',
+          task: 'start_or_resume_quote',
+          messageText: 'Add company name in the bill to section Sunrise Hospitality Pvt. Ltd.',
+          answerSummary: 'Add this to the Bill To section: Sunrise Hospitality Pvt. Ltd.',
+          language: 'en',
+          sourceAt: '2026-12-26T00:00:00Z',
+        },
+      ],
+    };
+    const yesTurn = await parser.parseTurn('yes', [], memWithReview);
+    expect(yesTurn.task).toBe('acknowledgment');
+    expect(yesTurn.requirements[0]?.queryMode).toBe('no_retrieval');
+
+    // Genuine non-quote seller company & policy questions still route cleanly (zero preview hijacking!)
+    const policyTurn = await parser.parseTurn('What is your return and warranty policy?', [], memWithReview);
+    expect(policyTurn.task).toBe('support_qa');
+    expect(policyTurn.requirements[0]?.intent).toBe('policy_or_sla');
+
+    // 5. activeQuoteOrchestrationSchema MUST compile into a valid OpenAI strict JSON schema
+    const strictSchema = normalizeOpenAiStrictSchema(toJSONSchema(activeQuoteOrchestrationSchema));
+    expect(strictSchema).toBeTruthy();
+    expect((strictSchema as { additionalProperties?: boolean }).additionalProperties).toBe(false);
+
+    // 6. Unified AI #1 Orchestrator resolves multi-turn indirect edit ("Address is already there just add the company name")
+    const generateStructured = vi.fn().mockResolvedValue({
+      model: 'mock-gpt',
+      output: {
+        action: 'quote_edit',
+        otherTaskKind: 'none',
+        clarificationMessage: null,
+        replyMessage: null,
+        targetCaseHint: null,
+        buyerName: 'Sunrise Hospitality Pvt. Ltd.',
+        buyerContactName: null,
+        buyerPhone: null,
+        buyerEmail: null,
+        buyerAddress: null,
+        buyerShipToAddress: null,
+        buyerTaxId: null,
+        discountScope: null,
+        discountPct: null,
+        taxEnabled: null,
+        taxLabel: null,
+        taxRatePct: null,
+        taxInclusive: null,
+        freightMode: null,
+        freightAmount: null,
+        paymentTerms: null,
+        validityDays: null,
+        deliveryTerms: null,
+        warrantyTerms: null,
+        notes: null,
+        documentTitle: null,
+        greetingText: null,
+        lineQuantityEdits: [],
+        linePriceEdits: [],
+        removeLines: [],
+        customFieldsToAdd: [],
+        hideSections: [],
+        showSections: [],
+      },
+      usage: null,
+    });
+    const { parser: aiParser } = makeMockParser({ provider: 'openai', generateStructured });
+    const aiOut = await aiParser.planActiveQuoteFollowupWithAi(
+      'Address is already there just add the company name',
+      memWithReview,
+      {
+        activeReviewContext:
+          'Active quotation review open (rev r4, 4/4 verified priced line(s)). Seller (our company): "Dolphy India Private Limited". Bill To / Buyer Company Name: (NOT SET YET). Billing Address: "101, Sample Business Hub, Ring Road, Surat, Gujarat 395002".',
+      },
+    );
+    expect(aiOut?.action).toBe('quote_edit');
+    expect(aiOut?.buyerName).toBe('Sunrise Hospitality Pvt. Ltd.');
+    const promptPassed = String(generateStructured.mock.calls[0]?.[0]?.systemPrompt ?? '');
+    expect(promptPassed).toContain('Seller (our company): "Dolphy India Private Limited"');
+    expect(promptPassed).toContain('Bill To / Buyer Company Name: (NOT SET YET)');
+
+    // 7. "change the company name from Sunrise Hospitality Pvt. Ltd. to Sunrise Pvt. Ltd." MUST extract ONLY "Sunrise Pvt. Ltd."
+    const renameFromTo = parseScopedCaseCommand(
+      'change the company name from Sunrise Hospitality Pvt. Ltd. to Sunrise Pvt. Ltd.',
+      reviewStub,
+    );
+    expect(renameFromTo.kind).toBe('scoped_edit');
+    expect(renameFromTo.buyerName).toBe('Sunrise Pvt. Ltd.');
+
+    // 8. 18% GST math MUST compute ₹48,373.20 (Grand Total ₹3,17,113.20) whether rate is passed as "0.18" or "18" (NEVER 1800%!)
+    for (const rateInput of ['0.18', '18']) {
+      const gstTotals = computeCommercialTotals(
+        [{ lineId: 'l-1', quantity: '1', unitPrice: '298600', discountPct: 10, currency: 'INR', excluded: false }],
+        { configured: true, taxLabel: 'GST (18%)', defaultRate: rateInput, taxInclusive: false },
+      );
+      expect(gstTotals.subtotal).toBe('268740.00');
+      expect(gstTotals.taxAmount).toBe('48373.20');
+      expect(gstTotals.grandTotal).toBe('317113.20');
+    }
+
+    // 9. Hardware items with "(Warranty: 1 Year)" MUST NOT pick "07-recurring-plans" AND PDF totals MUST show "Total Discount (10%)"
+    const hardwareDoc: QuoteDocument = {
+      draftCode: 'QT-HW-01',
+      versionNumber: 1,
+      isPreview: true,
+      createdAt: '2026-12-26T00:00:00.000Z',
+      timezone: 'Asia/Kolkata',
+      locale: 'en-IN',
+      effectiveAudience: 'buyer',
+      approvalStatus: 'not_required',
+      snapshotDigest: 'digest-hw',
+      templateId: '01-executive-letter',
+      templateVersion: '1.0.0',
+      seller: { legalName: 'Anmol Enterprise' },
+      sellerLogo: null,
+      buyer: { legalName: 'Sunrise Pvt. Ltd.' },
+      includedLines: [
+        {
+          ordinal: 1,
+          itemCode: 'DAHD0011',
+          itemKind: 'product_variant',
+          itemTitle: 'Led Hand Dryer 2 Wave White 1800W (Warranty: 1 Year)',
+          requirementText: '12 x DAHD0011',
+          requestedQuantity: '12',
+          quotedQuantity: '12',
+          unit: 'units',
+          billingBasis: 'per_unit',
+          unitPrice: '4100',
+          currency: 'INR',
+          discountPct: '10',
+          lineGross: '49200.00',
+          lineDiscount: '4920.00',
+          lineSubtotal: '44280.00',
+          stockStatus: 'unknown',
+        },
+      ],
+      excludedLines: [],
+      totals: {
+        currency: 'INR',
+        mixedCurrencies: [],
+        grossSubtotal: '49200.00',
+        discountTotal: '4920.00',
+        subtotal: '44280.00',
+        taxConfirmed: true,
+        taxInclusive: false,
+        taxLabel: 'GST (18%)',
+        taxRate: '0.18',
+        taxAmount: '7970.40',
+        grandTotal: '52250.40',
+        unconfirmedReasons: [],
+      },
+      terms: {},
+    };
+    const picked = selectQuoteTemplate(hardwareDoc);
+    expect(picked.selectedId).not.toBe('07-recurring-plans');
+    const { html: hwHtml } = renderQuoteDocumentHtml({ ...hardwareDoc, templateId: picked.selectedId });
+    expect(hwHtml).toContain('Total Discount (10%)');
+    expect(hwHtml).not.toContain('RECURRING SUBSCRIPTION');
   });
 });

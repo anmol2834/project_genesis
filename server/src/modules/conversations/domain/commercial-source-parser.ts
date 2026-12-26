@@ -228,17 +228,18 @@ export function parseRecipientBlock(rawBlock: string): ParsedRecipientFields {
     work = `${work.slice(0, emailM.index)} ${work.slice(emailM.index + emailM[0].length)}`;
   }
 
-  // 2) Extract Tax ID / GSTIN & strip
+  // 2) Extract Tax ID / GSTIN & strip (must contain at least one digit unless known placeholder, so "18% gst also" never becomes taxId="ALSO"!)
   const taxRe = /\b(?:gstin|gst\s*(?:no\.?|number|id)?|tax\s*id|vat(?:\s*(?:no\.?|number|id))?|tin)\s*[:=#-]?\s*([A-Za-z0-9\-]{4,24})\b/i;
   const taxM = taxRe.exec(work);
   if (taxM?.[1]) {
     const rawTax = taxM[1].trim();
     if (isPlaceholderTaxIdValue(rawTax)) {
       buyerTaxIdPlaceholder = rawTax;
-    } else {
+      work = `${work.slice(0, taxM.index)} ${work.slice(taxM.index + taxM[0].length)}`;
+    } else if (/\d/.test(rawTax)) {
       buyerTaxId = rawTax.toUpperCase();
+      work = `${work.slice(0, taxM.index)} ${work.slice(taxM.index + taxM[0].length)}`;
     }
-    work = `${work.slice(0, taxM.index)} ${work.slice(taxM.index + taxM[0].length)}`;
   }
 
   // 3) Extract phone (labeled first, then international/mobile) & strip
@@ -521,11 +522,11 @@ function findRecipientSpans(norm: string): Array<{
   }
 
   // 2b) Natural quotation-opener buyer clause:
+  //     - "Create a quote for Sunrise Hospitality Pvt. Ltd. Contact person: Amit Shah. Billing address: ..."
   //     - "Please prepare a quotation for Royal Infrastructure & Interiors Pvt. Ltd. They are based in Pune."
   //     - "Hi, I need a quotation for Sunrise Hospitality in Bengaluru. They need ..."
-  //     - "Make a quotation for sunrise Traders. They need 10 sensor taps."
   const quoteOpenerBuyerRe =
-    /\b(?:quot(?:e|ation)|qout(?:e|ation)|quation|qutation|qutaion|estimate|proforma)\s+for\s+([A-Za-z][A-Za-z0-9&.'\- ]{1,110}?)(?:\s+(?:based\s+in|in|at|from)\s+[A-Za-z][A-Za-z\- ]{2,40})?(?=(?:\s*(?:\.\s*(?:They|We|He|She|It|Their|Our|Billing|Delivery|Shipping|Address|Please|Items?|Products?|Services?|Here|Below|$)|;\s*|\n|$)))/gi;
+    /\b(?:quot(?:e|ation)|qout(?:e|ation)|quation|qutation|qutaion|estimate|proforma)\s+for\s+([A-Za-z][A-Za-z0-9&.'\- ]{1,110}?)(?:\s+(?:based\s+in|in|at|from)\s+[A-Za-z][A-Za-z\- ]{2,40})?(?=(?:\s*(?:\.\s*(?:They|We|He|She|It|Their|Our|Contact|Attn|Attention|Phone|Mobile|Email|GST|GSTIN|Tax|Billing|Delivery|Shipping|Address|Please|Items?|Products?|Services?|Here|Below|$)|;\s*|\n|$)))/gi;
   for (const m of norm.matchAll(quoteOpenerBuyerRe)) {
     const start = m.index ?? 0;
     let end = start + m[0].length;
@@ -548,7 +549,9 @@ function findRecipientSpans(norm: string): Array<{
     }
     const afterFull = norm.slice(end);
     const hasNarrativeFollowup =
-      /^\s*(?:They|We|Their|Our|Billing|Delivery|Shipping)\b/i.test(afterFull) ||
+      /^\s*(?:They|We|Their|Our|Contact|Attn|Attention|Phone|Mobile|Email|GST|GSTIN|Tax|Billing|Delivery|Shipping|Items?|Products?)\b/i.test(
+        afterFull,
+      ) ||
       /\s+(?:based\s+in|in|at|from)\s+[A-Za-z]/i.test(m[0]) ||
       CORP_SUFFIX_RE.test(candidateName);
     if (hasNarrativeFollowup) {
@@ -1140,14 +1143,31 @@ export function parseCommercialMessage(rawText: string): ParsedCommercialMessage
     facts.buyerAddress = facts.buyerShipToAddress;
   }
 
-  // 2) Extract whole-message tax ID, email, phone outside recipient blocks if not already found
+  // 2) Extract whole-message contact person, tax ID, email, phone outside recipient blocks if not already found
+  if (!facts.buyerContactName) {
+    const contactPersonRe =
+      /\b(?:contact\s+person|contact\s+name|attn\.?|attention|kind\s+attn\.?)\s*[:=-]\s*([A-Za-z][A-Za-z.\s'-]{1,60}?)(?=(?:\s*(?:\.|,|\n|;|\b(?:billing|delivery|shipping|address|phone|mobile|email|gst|gstin|items?|products?)\b|$)))/i;
+    const cpM = contactPersonRe.exec(norm);
+    if (cpM?.[1] && !overlapsAny(spans, cpM.index, cpM.index + cpM[0].length)) {
+      const cleanedContact = cpM[1].trim().replace(/[.,;:\s]+$/, '');
+      if (cleanedContact.length >= 2 && !/\d/.test(cleanedContact)) {
+        facts.buyerContactName = cleanedContact;
+        let cpEnd = cpM.index + cpM[0].length;
+        if (norm[cpEnd] === '.') cpEnd += 1;
+        spans.push({ start: cpM.index, end: cpEnd, role: 'recipient_block' });
+      }
+    }
+  }
+
+  // Tax ID / GSTIN must contain at least one digit (unless placeholder) so "18% gst also" NEVER parses as buyerTaxId="ALSO"!
   const taxRe = /\b(?:gstin|gst\s*(?:no\.?|number|id)?|tax\s*id|vat(?:\s*(?:no\.?|number|id))?|tin)\s*[:=#-]?\s*([A-Za-z0-9\-]{4,24})\b/gi;
   for (const m of norm.matchAll(taxRe)) {
     const start = m.index ?? 0;
     const end = start + m[0].length;
     if (overlapsAny(spans, start, end)) continue;
-    spans.push({ start, end, role: 'tax_id' });
     const rawTax = m[1].trim();
+    if (!isPlaceholderTaxIdValue(rawTax) && !/\d/.test(rawTax)) continue;
+    spans.push({ start, end, role: 'tax_id' });
     if (!facts.buyerTaxId && !facts.buyerTaxIdPlaceholder) {
       if (isPlaceholderTaxIdValue(rawTax)) {
         facts.buyerTaxId = null;
@@ -1229,12 +1249,12 @@ export function parseCommercialMessage(rawText: string): ParsedCommercialMessage
   }
 
   // 4) Discount percentage (mask the entire standalone discount phrase/sentence including indirect objects
-  //    like "Please give them a 10% discount." so orphan stubs like "Please give them" NEVER leak into item clauses!)
+  //    like "Please give them a 10% discount." or bare trailing "Apply 10%" when NOT tax/advance!)
   const discMatch =
-    /\b(?:(?:please|pls)\s+)?(?:(?:give|apply|add|offer|grant|provide|with|allow)\s+(?:(?:them|us|him|her|me|client|buyer|customer|the\s+(?:client|buyer|customer))\s+)?)?(?:a\s+|an\s+)?(\d+(?:\.\d+)?)\s*%\s*(?:off|discount)(?:\s+(?:for\s+(?:them|us|the\s+client)|on\s+(?:all\s+)?(?:products?|items?|lines?|everything|total|order)|overall))?[.!]?|\b(?:(?:please|pls)\s+)?(?:(?:give|apply|add|offer|grant|provide|allow)\s+(?:(?:them|us|him|her|me|client|buyer|customer|the\s+(?:client|buyer|customer))\s+)?)?(?:a\s+|an\s+)?discount\s*(?:of|:|=)?\s*(\d+(?:\.\d+)?)\s*%(?:\s+(?:for\s+(?:them|us|the\s+client)|on\s+(?:all\s+)?(?:products?|items?|lines?|everything|total|order)|overall))?[.!]?/i.exec(
+    /\b(?:(?:please|pls)\s+)?(?:(?:give|apply|add|offer|grant|provide|with|allow)\s+(?:(?:them|us|him|her|me|client|buyer|customer|the\s+(?:client|buyer|customer))\s+)?)?(?:a\s+|an\s+)?(\d+(?:\.\d+)?)\s*%\s*(?:off|discount)(?:\s+(?:for\s+(?:them|us|the\s+client)|on\s+(?:all\s+)?(?:products?|items?|lines?|everything|total|order)|overall))?[.!]?|\b(?:(?:please|pls)\s+)?(?:(?:give|apply|add|offer|grant|provide|allow)\s+(?:(?:them|us|him|her|me|client|buyer|customer|the\s+(?:client|buyer|customer))\s+)?)?(?:a\s+|an\s+)?discount\s*(?:of|:|=)?\s*(\d+(?:\.\d+)?)\s*%(?:\s+(?:for\s+(?:them|us|the\s+client)|on\s+(?:all\s+)?(?:products?|items?|lines?|everything|total|order)|overall))?[.!]?|\b(?:(?:please|pls)\s+)?(?:apply|give|offer|grant)\s+(?:(?:them|us|the\s+client)\s+)?(?:a\s+)?(\d+(?:\.\d+)?)\s*%(?!\s*(?:gst|igst|cgst|sgst|vat|tax|advance|deposit|down\s*payment))(?:\s+(?:on\s+(?:all\s+)?(?:products?|items?|lines?|total|order)|overall))?[.!]?/i.exec(
       norm,
     );
-  const rawDisc = discMatch?.[1] ?? discMatch?.[2];
+  const rawDisc = discMatch?.[1] ?? discMatch?.[2] ?? discMatch?.[3];
   if (rawDisc) {
     const pct = Number(rawDisc);
     if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {

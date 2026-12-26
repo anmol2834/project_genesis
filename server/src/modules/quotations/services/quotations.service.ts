@@ -2237,7 +2237,7 @@ export class QuotationsService {
         ? {
             ...taxSettings,
             configured: true,
-            defaultRate: String(nextDocConfig.taxOverride.ratePct),
+            defaultRate: new Decimal(nextDocConfig.taxOverride.ratePct).div(100).toFixed(),
             taxLabel: nextDocConfig.taxOverride.label?.trim() || taxSettings.taxLabel || 'GST',
             taxInclusive: Boolean(nextDocConfig.taxOverride.inclusive),
             taxMode: 'flat',
@@ -2584,7 +2584,7 @@ export class QuotationsService {
           return {
             ...taxSettings,
             configured: true,
-            defaultRate: String(docCfg.taxOverride.ratePct),
+            defaultRate: new Decimal(docCfg.taxOverride.ratePct).div(100).toFixed(),
             taxLabel: docCfg.taxOverride.label?.trim() || taxSettings.taxLabel || 'GST',
             taxInclusive: Boolean(docCfg.taxOverride.inclusive),
             taxMode: 'flat',
@@ -2864,7 +2864,7 @@ export class QuotationsService {
         return {
           ...liveTaxSettings,
           configured: true,
-          defaultRate: String(docCfg.taxOverride.ratePct),
+          defaultRate: new Decimal(docCfg.taxOverride.ratePct).div(100).toFixed(),
           taxLabel: docCfg.taxOverride.label?.trim() || liveTaxSettings.taxLabel || 'GST',
           taxInclusive: Boolean(docCfg.taxOverride.inclusive),
           taxMode: 'flat',

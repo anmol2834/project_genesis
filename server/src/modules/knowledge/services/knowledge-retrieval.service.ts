@@ -35,7 +35,18 @@ import {
   selectEligiblePriceObservations,
 } from '../../pricing/dto/pricing.contracts.js';
 import { queryVariants } from '../domain/transliterate.js';
-import { expandQuerySynonymsForSearch, extractCoreLexicalPhrases } from '../domain/relevance-verifier.js';
+import {
+  analyzeRequestedDemand,
+  expandQuerySynonymsForSearch,
+  extractCoreLexicalPhrases,
+  verifyCandidateRelevance,
+} from '../domain/relevance-verifier.js';
+import {
+  buildIdentifierLookupVariants,
+  decideIdentifierMatch,
+  normalizeCompoundWords,
+  type IdentifierCandidate,
+} from '../domain/identifier-fuzzy.js';
 import { type BillingBasis, type Currency, normalizeText, parseDuration } from '../domain/values.js';
 import { one, q, slices, textArray, type Tx, uuidArray } from '../knowledge.db.js';
 import {
@@ -520,38 +531,152 @@ export class KnowledgeRetrievalService {
 
   /* -------------------------- entity resolution (code / alias) ---------- */
 
-  async resolve(ws: string, query: string, projection: Projection, kinds: string[] = ['product_variant', 'service_offering', 'product_family', 'offer']) {
+  async resolve(
+    ws: string,
+    query: string,
+    projection: Projection,
+    kinds: string[] = ['product_variant', 'service_offering', 'product_family', 'offer'],
+    options?: { description?: string | null },
+  ) {
     const cleanCode = normalizeIdentifierCode(query);
     const norm = normalizeText(cleanCode);
-    const compactCode = cleanCode.toLowerCase().replace(/[\s\-_/]+/g, '');
+    const idVariants = buildIdentifierLookupVariants(cleanCode);
+    const compactCode = idVariants.compact;
     return this.run(ws, async (tx) => {
       const kindList = sql.join(kinds.map((k) => sql`${k}`), sql`, `);
-      const exact = await q<{ id: string; entity_kind: string; entity_key: string; title: string; via: string }>(
+      const exact = await q<{
+        id: string;
+        entity_kind: string;
+        entity_key: string;
+        title: string;
+        via: string;
+        score?: number;
+        correctedFrom?: string;
+        correctionReason?: string;
+      }>(
         tx,
         sql`SELECT DISTINCT e.id, e.entity_kind, e.entity_key, e.title, 'exact' AS via
             FROM knowledge_entities e
             LEFT JOIN knowledge_aliases a ON a.workspace_id = e.workspace_id AND a.entity_id = e.id
             WHERE e.workspace_id = ${ws} AND e.entity_kind IN (${kindList}) AND ${liveEntity('e', projection)}
               AND (
-                lower(e.entity_key) = ${cleanCode.toLowerCase()}
-                OR lower(e.title) = ${cleanCode.toLowerCase()}
+                lower(e.entity_key) = ${idVariants.lower}
+                OR lower(e.title) = ${idVariants.lower}
                 OR a.alias_norm = ${norm}
-                OR (length(${compactCode}) >= 4 AND regexp_replace(lower(e.entity_key), '[\\s\\-_/]+', '', 'g') = ${compactCode})
+                OR (length(${compactCode}) >= 4 AND regexp_replace(lower(e.entity_key), '[\\s\\-_/.]+', '', 'g') = ${compactCode})
               )
             LIMIT 20`,
       );
       if (exact.length) return exact;
       if (norm.length < 3) return [];
-      return q<{ id: string; entity_kind: string; entity_key: string; title: string; via: string; score: number }>(
+
+      // Stage 2: Fault-tolerant SKU/code & alias recovery (OCR lookalikes O<->0, I/L<->1,
+      // missing leading zeros, single-character transpositions/typos, and pg_trgm similarity
+      // on BOTH entity_key and knowledge_aliases).
+      await tx.execute(sql`SELECT set_config('pg_trgm.similarity_threshold', '0.25', true)`);
+      const prefixPattern = idVariants.alphaPrefix.length >= 3 ? `${idVariants.alphaPrefix.slice(0, 4)}%` : null;
+      const prefixPrefix3 = idVariants.alphaPrefix.length >= 3 ? `${idVariants.alphaPrefix.slice(0, 3)}%` : null;
+
+      const fuzzyRows = await q<{ id: string; entity_kind: string; entity_key: string; title: string; score: number }>(
         tx,
-        sql`SELECT e.id, e.entity_kind, e.entity_key, e.title, 'similar' AS via, max(similarity(a.alias_norm, ${norm}))::float AS score
+        sql`SELECT e.id, e.entity_kind, e.entity_key, e.title,
+                   GREATEST(
+                     similarity(lower(e.entity_key), ${idVariants.lower}),
+                     similarity(regexp_replace(lower(e.entity_key), '[\\s\\-_/.]+', '', 'g'), ${idVariants.ocrCompact}),
+                     COALESCE((SELECT max(similarity(a.alias_norm, ${norm})) FROM knowledge_aliases a WHERE a.workspace_id = e.workspace_id AND a.entity_id = e.id), 0)
+                   )::float AS score
             FROM knowledge_entities e
-            JOIN knowledge_aliases a ON a.workspace_id = e.workspace_id AND a.entity_id = e.id
             WHERE e.workspace_id = ${ws} AND e.entity_kind IN (${kindList}) AND ${liveEntity('e', projection)}
-              AND a.alias_norm % ${norm}
-            GROUP BY e.id, e.entity_kind, e.entity_key, e.title
-            ORDER BY score DESC LIMIT 10`,
+              AND (
+                (length(${idVariants.zeroCollapsed}) >= 4 AND regexp_replace(regexp_replace(lower(e.entity_key), '[\\s\\-_/.]+', '', 'g'), '0+(\\d)', '\\1', 'g') = ${idVariants.zeroCollapsed})
+                OR (length(${idVariants.ocrCompact}) >= 4 AND regexp_replace(lower(e.entity_key), '[\\s\\-_/.]+', '', 'g') = ${idVariants.ocrCompact})
+                OR lower(e.entity_key) % ${idVariants.lower}
+                OR (length(${idVariants.ocrCompact}) >= 4 AND lower(e.entity_key) % ${idVariants.ocrCompact})
+                OR (${prefixPattern !== null} AND lower(e.entity_key) LIKE ${prefixPattern ?? ''})
+                OR (${prefixPrefix3 !== null} AND length(${compactCode}) >= 6 AND lower(e.entity_key) LIKE ${prefixPrefix3 ?? ''} AND similarity(lower(e.entity_key), ${idVariants.lower}) >= 0.20)
+                OR EXISTS (SELECT 1 FROM knowledge_aliases a WHERE a.workspace_id = e.workspace_id AND a.entity_id = e.id AND a.alias_norm % ${norm})
+              )
+            ORDER BY score DESC
+            LIMIT 25`,
       );
+
+      if (!fuzzyRows.length) return [];
+
+      // If input looks like a code/SKU (contains digits or hyphen/underscore, <= 32 chars, no long sentence),
+      // run strict precision identifier recovery (OCR / zero-padding / single-typo with anti-hallucination tie guard).
+      const looksLikeCode = compactCode.length >= 4 && compactCode.length <= 32 && /\d/.test(compactCode) && !/\s{1,}.*\s{1,}.*\s{1,}/.test(cleanCode);
+      if (looksLikeCode) {
+        const descDemand =
+          options?.description && options.description.trim().length >= 5
+            ? analyzeRequestedDemand(options.description.trim())
+            : null;
+        const decision = decideIdentifierMatch(
+          cleanCode,
+          fuzzyRows.map<IdentifierCandidate>((r) => ({
+            entityId: r.id,
+            code: r.entity_key,
+            title: r.title,
+            entityKind: r.entity_kind,
+            trgmScore: r.score,
+          })),
+          descDemand
+            ? {
+                isDescriptionCompatible: (cand) =>
+                  verifyCandidateRelevance(descDemand, {
+                    entityId: cand.entityId,
+                    entityKind: cand.entityKind,
+                    code: cand.code,
+                    title: cand.title,
+                  }).accepted,
+              }
+            : undefined,
+        );
+        if (decision.status === 'exact') {
+          return [
+            {
+              id: decision.match.entityId,
+              entity_kind: decision.match.entityKind ?? 'product_variant',
+              entity_key: decision.match.code,
+              title: decision.match.title,
+              via: 'exact',
+              score: 1,
+            },
+          ];
+        }
+        if (decision.status === 'corrected') {
+          return [
+            {
+              id: decision.match.entityId,
+              entity_kind: decision.match.entityKind ?? 'product_variant',
+              entity_key: decision.match.code,
+              title: decision.match.title,
+              via: 'corrected',
+              score: decision.confidence,
+              correctedFrom: decision.correctedFrom,
+              correctionReason: decision.reason,
+            },
+          ];
+        }
+        if (decision.status === 'ambiguous') {
+          return decision.candidates.map((c) => ({
+            id: c.entityId,
+            entity_kind: c.entityKind ?? 'product_variant',
+            entity_key: c.code,
+            title: c.title,
+            via: 'similar',
+            score: Number(Math.max(0.35, 1 - c.weightedDistance * 0.2).toFixed(3)),
+          }));
+        }
+      }
+
+      return fuzzyRows.slice(0, 10).map((r) => ({
+        id: r.id,
+        entity_kind: r.entity_kind,
+        entity_key: r.entity_key,
+        title: r.title,
+        via: 'similar',
+        score: r.score,
+      }));
     });
   }
 
@@ -561,27 +686,43 @@ export class KnowledgeRetrievalService {
    * Resolves arbitrarily many RFQ lines:
    *  1. Bulk exact join on entity_key (case-insensitive & Unicode-hyphen normalized) and alias_norm.
    *  2. Short-code (<3 char) exact key route (never silently dropped).
-   *  3. ALL remaining unmatched rows (>=3 chars) processed in 500-row batches (500 + 500 + 200...).
+   *  3. ALL remaining unmatched rows (>=3 chars) processed in 500-row batches (500 + 500 + 200...)
+   *     across BOTH entity_key (OCR / zero-padding / single-edit typo recovery) AND knowledge_aliases,
+   *     strictly refusing to guess on ambiguous ties.
    *  4. Typed commercial observations (prices + sellable/physical stock) fetched with evidence IDs.
    *     Physical-only stock never claims sellable sufficiency.
    */
-  async bulkLookup(ws: string, input: { items: Array<{ ref?: string; query: string; quantity?: string }>; projection: Projection }) {
+  async bulkLookup(
+    ws: string,
+    input: {
+      items: Array<{ ref?: string; query: string; description?: string | null; quantity?: string }>;
+      projection: Projection;
+    },
+  ) {
     const projection = input.projection;
     const kinds = sql`'product_variant', 'service_offering', 'offer'`;
     const req = input.items.map((it, i) => {
       const code = normalizeIdentifierCode(it.query);
+      const idv = buildIdentifierLookupVariants(code);
       return {
         i,
         code,
-        codeLower: code.toLowerCase(),
-        compact: code.toLowerCase().replace(/[\s\-_/]+/g, ''),
+        codeLower: idv.lower,
+        compact: idv.compact,
+        zeroCollapsed: idv.zeroCollapsed,
+        ocrCompact: idv.ocrCompact,
+        alphaPrefix: idv.alphaPrefix,
         norm: normalizeText(code).slice(0, 300),
+        description: it.description?.trim() || null,
         qty: it.quantity ?? null,
       };
     });
 
     return this.run(ws, async (tx) => {
-      const byItem = new Map<number, Array<{ id: string; entity_key: string; title: string; score: number; via: 'exact' | 'similar' }>>();
+      const byItem = new Map<
+        number,
+        Array<{ id: string; entity_kind: string; entity_key: string; title: string; score: number; via: 'exact' | 'similar' }>
+      >();
 
       // 1) Bulk exact join in bounded JSONB chunks so 5,000+ line RFQs stay fast
       for (const batch of slices(req, 1000)) {
@@ -592,7 +733,7 @@ export class KnowledgeRetrievalService {
               hits AS (
                 SELECT r.i, e.id FROM r
                 JOIN knowledge_entities e ON e.workspace_id = ${ws}
-                  AND (lower(e.entity_key) = r.code_lower OR (length(r.compact) >= 4 AND regexp_replace(lower(e.entity_key), '[\\s\\-_/]+', '', 'g') = r.compact))
+                  AND (lower(e.entity_key) = r.code_lower OR (length(r.compact) >= 4 AND regexp_replace(lower(e.entity_key), '[\\s\\-_/.]+', '', 'g') = r.compact))
                   AND e.entity_kind IN (${kinds})
                 UNION
                 SELECT r.i, a.entity_id FROM r
@@ -606,7 +747,7 @@ export class KnowledgeRetrievalService {
         for (const h of exact) {
           const list = byItem.get(h.i) ?? [];
           if (list.length < 5 && !list.some((x) => x.id === h.id)) {
-            list.push({ id: h.id, entity_key: h.entity_key, title: h.title, score: 1, via: 'exact' });
+            list.push({ id: h.id, entity_kind: h.entity_kind, entity_key: h.entity_key, title: h.title, score: 1, via: 'exact' });
           }
           byItem.set(h.i, list);
         }
@@ -615,10 +756,10 @@ export class KnowledgeRetrievalService {
       // 2) Short-code route (< 3 chars): exact prefix/title token match so short SKU codes are never skipped
       const shortUnmatched = req.filter((r) => !byItem.has(r.i) && r.norm.length > 0 && r.norm.length < 3);
       if (shortUnmatched.length) {
-        const shortHits = await q<{ i: number; id: string; entity_key: string; title: string }>(
+        const shortHits = await q<{ i: number; id: string; entity_kind: string; entity_key: string; title: string }>(
           tx,
           sql`WITH r AS (SELECT * FROM jsonb_to_recordset(${JSON.stringify(shortUnmatched.map(({ i, codeLower }) => ({ i, code_lower: codeLower })))}::jsonb) AS x(i int, code_lower text))
-              SELECT r.i, e.id, e.entity_key, e.title
+              SELECT r.i, e.id, e.entity_kind, e.entity_key, e.title
               FROM r
               JOIN knowledge_entities e ON e.workspace_id = ${ws} AND e.entity_kind IN (${kinds}) AND ${liveEntity('e', projection)}
                 AND (lower(e.entity_key) = r.code_lower OR lower(e.title) = r.code_lower)
@@ -627,44 +768,155 @@ export class KnowledgeRetrievalService {
         for (const h of shortHits) {
           const list = byItem.get(h.i) ?? [];
           if (list.length < 5 && !list.some((x) => x.id === h.id)) {
-            list.push({ id: h.id, entity_key: h.entity_key, title: h.title, score: 1, via: 'exact' });
+            list.push({ id: h.id, entity_kind: h.entity_kind, entity_key: h.entity_key, title: h.title, score: 1, via: 'exact' });
           }
           byItem.set(h.i, list);
         }
       }
 
-      // 3) Batched trigram lookup across ALL remaining unmatched items (NO first-500 truncation!)
+      // 3) Batched fault-tolerant code & trigram lookup across ALL remaining unmatched items (NO first-500 truncation!)
+      //    Searches BOTH knowledge_entities.entity_key (OCR/zero-collapsed/prefix/trigram) AND knowledge_aliases!
       const leftAll = req.filter((r) => !byItem.has(r.i) && r.norm.length >= 3);
       let fuzzyBatches = 0;
+      if (leftAll.length > 0) {
+        await tx.execute(sql`SELECT set_config('pg_trgm.similarity_threshold', '0.25', true)`);
+      }
       for (const batch of slices(leftAll, BULK_FUZZY_BATCH)) {
         fuzzyBatches += 1;
-        const fuzzy = await q<{ i: number; id: string; entity_key: string; title: string; score: number }>(
+        const batchPayload = batch.map(({ i, codeLower, norm, zeroCollapsed, ocrCompact, alphaPrefix }) => ({
+          i,
+          code_lower: codeLower,
+          norm,
+          zero_collapsed: zeroCollapsed,
+          ocr_compact: ocrCompact,
+          prefix_pat: alphaPrefix.length >= 3 ? `${alphaPrefix.slice(0, 4)}%` : '',
+        }));
+        const fuzzy = await q<{ i: number; id: string; entity_kind: string; entity_key: string; title: string; score: number }>(
           tx,
-          sql`WITH r AS (SELECT * FROM jsonb_to_recordset(${JSON.stringify(batch.map(({ i, norm }) => ({ i, norm })))}::jsonb) AS x(i int, norm text))
-              SELECT r.i, m.id, m.entity_key, m.title, m.score FROM r
+          sql`WITH r AS (
+                SELECT * FROM jsonb_to_recordset(${JSON.stringify(batchPayload)}::jsonb)
+                  AS x(i int, code_lower text, norm text, zero_collapsed text, ocr_compact text, prefix_pat text)
+              )
+              SELECT r.i, m.id, m.entity_kind, m.entity_key, m.title, m.score FROM r
               CROSS JOIN LATERAL (
-                SELECT e.id, e.entity_key, e.title, max(similarity(a.alias_norm, r.norm))::float AS score
-                FROM knowledge_aliases a
-                JOIN knowledge_entities e ON e.workspace_id = a.workspace_id AND e.id = a.entity_id
-                WHERE a.workspace_id = ${ws} AND a.alias_norm % r.norm AND e.entity_kind IN (${kinds}) AND ${liveEntity('e', projection)}
-                GROUP BY e.id, e.entity_key, e.title ORDER BY score DESC LIMIT 3
+                SELECT e.id, e.entity_kind, e.entity_key, e.title,
+                       GREATEST(
+                         similarity(lower(e.entity_key), r.code_lower),
+                         similarity(regexp_replace(lower(e.entity_key), '[\\s\\-_/.]+', '', 'g'), r.ocr_compact),
+                         COALESCE((SELECT max(similarity(a.alias_norm, r.norm)) FROM knowledge_aliases a WHERE a.workspace_id = e.workspace_id AND a.entity_id = e.id), 0)
+                       )::float AS score
+                FROM knowledge_entities e
+                WHERE e.workspace_id = ${ws} AND e.entity_kind IN (${kinds}) AND ${liveEntity('e', projection)}
+                  AND (
+                    (length(r.zero_collapsed) >= 4 AND regexp_replace(regexp_replace(lower(e.entity_key), '[\\s\\-_/.]+', '', 'g'), '0+(\\d)', '\\1', 'g') = r.zero_collapsed)
+                    OR (length(r.ocr_compact) >= 4 AND regexp_replace(lower(e.entity_key), '[\\s\\-_/.]+', '', 'g') = r.ocr_compact)
+                    OR lower(e.entity_key) % r.code_lower
+                    OR (length(r.ocr_compact) >= 4 AND lower(e.entity_key) % r.ocr_compact)
+                    OR (r.prefix_pat <> '' AND lower(e.entity_key) LIKE r.prefix_pat AND similarity(lower(e.entity_key), r.code_lower) >= 0.22)
+                    OR EXISTS (SELECT 1 FROM knowledge_aliases a WHERE a.workspace_id = e.workspace_id AND a.entity_id = e.id AND a.alias_norm % r.norm)
+                  )
+                ORDER BY score DESC LIMIT 12
               ) m`,
         );
         for (const h of fuzzy) {
           const list = byItem.get(h.i) ?? [];
           if (!list.some((x) => x.id === h.id)) {
-            list.push({ id: h.id, entity_key: h.entity_key, title: h.title, score: h.score, via: 'similar' });
+            list.push({ id: h.id, entity_kind: h.entity_kind, entity_key: h.entity_key, title: h.title, score: h.score, via: 'similar' });
           }
           byItem.set(h.i, list);
         }
       }
 
-      const chosen = new Map<number, { id: string; entity_key: string; title: string; via: string; score: number }>();
+      const chosen = new Map<
+        number,
+        {
+          id: string;
+          entity_kind: string;
+          entity_key: string;
+          title: string;
+          via: string;
+          score: number;
+          correctedFrom?: string | null;
+          correctionReason?: string | null;
+        }
+      >();
+      const refinedAmbiguous = new Map<
+        number,
+        Array<{ entityId: string; code: string; title: string; score: number }>
+      >();
+
       for (const [i, list] of byItem) {
         const exactOnes = list.filter((c) => c.via === 'exact');
-        if (exactOnes.length === 1) chosen.set(i, exactOnes[0]);
-        // Never auto-promote a fuzzy/trigram neighbor into a confirmed exact match;
-        // surface it as an ambiguous candidate for strict verification instead!
+        if (exactOnes.length === 1) {
+          chosen.set(i, exactOnes[0]);
+          continue;
+        }
+        // For code-like queries without an exact match, run the strict anti-hallucination identifier
+        // recovery engine (OCR O<->0 / I<->1, zero-padding, unambiguous single-edit typo, or
+        // description-disambiguated tie-breaker). Ambiguous ties NEVER auto-promote!
+        const r = req[i];
+        const looksLikeCode = r.compact.length >= 4 && r.compact.length <= 32 && /\d/.test(r.compact) && !/\s{1,}.*\s{1,}.*\s{1,}/.test(r.code);
+        if (exactOnes.length === 0 && looksLikeCode && list.length > 0) {
+          const hasUsefulDesc =
+            Boolean(r.description) &&
+            r.description!.length >= 5 &&
+            normalizeText(r.description!) !== r.norm;
+          const descDemand = hasUsefulDesc ? analyzeRequestedDemand(r.description!) : null;
+          const decision = decideIdentifierMatch(
+            r.code,
+            list.map<IdentifierCandidate>((c) => ({
+              entityId: c.id,
+              code: c.entity_key,
+              title: c.title,
+              entityKind: c.entity_kind,
+              trgmScore: c.score,
+            })),
+            descDemand
+              ? {
+                  isDescriptionCompatible: (cand) =>
+                    verifyCandidateRelevance(descDemand, {
+                      entityId: cand.entityId,
+                      entityKind: cand.entityKind,
+                      code: cand.code,
+                      title: cand.title,
+                    }).accepted,
+                }
+              : undefined,
+          );
+          if (decision.status === 'exact') {
+            chosen.set(i, {
+              id: decision.match.entityId,
+              entity_kind: decision.match.entityKind ?? 'product_variant',
+              entity_key: decision.match.code,
+              title: decision.match.title,
+              via: 'exact',
+              score: 1,
+            });
+          } else if (decision.status === 'corrected') {
+            chosen.set(i, {
+              id: decision.match.entityId,
+              entity_kind: decision.match.entityKind ?? 'product_variant',
+              entity_key: decision.match.code,
+              title: decision.match.title,
+              via: 'corrected',
+              score: decision.confidence,
+              correctedFrom: decision.correctedFrom,
+              correctionReason: decision.reason,
+            });
+          } else if (decision.status === 'ambiguous') {
+            refinedAmbiguous.set(
+              i,
+              decision.candidates.map((c) => ({
+                entityId: c.entityId,
+                code: c.code,
+                title: c.title,
+                score: Number(Math.max(0.35, 1 - c.weightedDistance * 0.2).toFixed(3)),
+              })),
+            );
+          } else {
+            refinedAmbiguous.set(i, []);
+          }
+        }
       }
 
       const ids = [...new Set([...chosen.values()].map((c) => c.id))];
@@ -709,12 +961,14 @@ export class KnowledgeRetrievalService {
         const item = input.items[r.i];
         const hit = chosen.get(r.i);
         if (!hit) {
-          const candidates = (byItem.get(r.i) ?? []).map((c) => ({
-            entityId: c.id,
-            code: c.entity_key,
-            title: c.title,
-            score: Number(c.score.toFixed(3)),
-          }));
+          const candidates = refinedAmbiguous.has(r.i)
+            ? refinedAmbiguous.get(r.i)!
+            : (byItem.get(r.i) ?? []).slice(0, 5).map((c) => ({
+                entityId: c.id,
+                code: c.entity_key,
+                title: c.title,
+                score: Number(c.score.toFixed(3)),
+              }));
           return {
             ref: item.ref ?? null,
             query: item.query,
@@ -776,7 +1030,9 @@ export class KnowledgeRetrievalService {
           status: 'matched' as const,
           via: hit.via,
           score: Number(hit.score.toFixed(3)),
-          entity: { entityId: hit.id, code: hit.entity_key, title: hit.title },
+          correctedFrom: hit.correctedFrom ?? null,
+          correctionReason: hit.correctionReason ?? null,
+          entity: { entityId: hit.id, entityKind: hit.entity_kind, code: hit.entity_key, title: hit.title },
           prices,
           stock,
           requestedQuantity: r.qty,
@@ -801,7 +1057,7 @@ export class KnowledgeRetrievalService {
     if (!candidates.length) return { status: 'not_found' as const, query };
     const variants = candidates.filter((c) => c.entity_kind !== 'product_family');
     const families = candidates.filter((c) => c.entity_kind === 'product_family');
-    const exact = candidates.filter((c) => c.via === 'exact');
+    const exactOrCorrected = candidates.filter((c) => c.via === 'exact' || c.via === 'corrected');
 
     if (families.length && !variants.length) {
       const children = await this.run(ws, (tx) =>
@@ -817,7 +1073,7 @@ export class KnowledgeRetrievalService {
         candidates: children.map((c) => ({ entityId: c.id, entityKind: c.entity_kind, code: c.entity_key, title: c.title })),
       };
     }
-    if (variants.length !== 1 || (exact.length === 0 && variants.length === 1 && (candidates[0] as { score?: number }).score! < 0.6)) {
+    if (variants.length !== 1 || (exactOrCorrected.length === 0 && variants.length === 1 && (candidates[0] as { score?: number }).score! < 0.6)) {
       return {
         status: 'ambiguous' as const,
         reason: variants.length > 1 ? 'Several items match.' : 'Only a similar name matched; confirm the item.',
@@ -826,6 +1082,8 @@ export class KnowledgeRetrievalService {
     }
 
     const entity = variants[0];
+    const correctedFrom = (entity as { correctedFrom?: string }).correctedFrom ?? null;
+    const correctionReason = (entity as { correctionReason?: string }).correctionReason ?? null;
     const asOfMs = options?.asOf ? new Date(options.asOf).getTime() : Date.now();
     const requestedQty = options?.quantity ? new Decimal(options.quantity) : null;
 
@@ -924,6 +1182,8 @@ export class KnowledgeRetrievalService {
     return {
       status: 'ok' as const,
       staleReason: null,
+      correctedFrom,
+      correctionReason,
       entity: { entityId: entity.id, entityKind: entity.entity_kind, code: entity.entity_key, title: entity.title },
       price: {
         amount: outcome.effectiveAmount,
@@ -1366,34 +1626,217 @@ export class KnowledgeRetrievalService {
       const kindFilter = input.entityKinds?.length ? sql`AND e.entity_kind = ANY(${textArray(input.entityKinds)})` : sql``;
       const catFilter = categoryHint ? sql`AND e.category_slug = ${categoryHint}` : sql``;
 
-      // 1) Exact identity route
-      const exactPromise = (async () => {
+      // 1+3) Exact identity + Lexical (FTS + pg_trgm + token-level fuzzy rescue) in ONE single
+      //      tenant transaction so a single discover() call never opens unnecessary parallel DB sessions!
+      const exactAndLexicalPromise = (async () => {
         const started = Date.now();
+        const CONVERSATIONAL_FILLER = new Set([
+          'i', 'we', 'me', 'my', 'our', 'you', 'your', 'want', 'need', 'looking', 'look', 'for',
+          'show', 'give', 'tell', 'find', 'search', 'get', 'list', 'please', 'pls', 'plz', 'can',
+          'could', 'would', 'do', 'does', 'have', 'has', 'is', 'are', 'a', 'an', 'the', 'some',
+          'any', 'something', 'anything', 'about', 'us', 'sir', 'bhai', 'hello', 'hi', 'hey',
+          'mujhe', 'hume', 'hum', 'mera', 'meri', 'mere', 'chahiye', 'chaiye', 'batao', 'bataiye',
+          'dikhao', 'dikhaiye', 'kya', 'koi', 'ek', 'hai', 'hain', 'ho', 'ka', 'ki', 'ke', 'ko',
+        ]);
+        const stripFiller = (text: string): string => {
+          const kept = normalizeText(normalizeCompoundWords(text))
+            .split(/\s+/)
+            .filter((tok) => tok.length >= 2 && !CONVERSATIONAL_FILLER.has(tok));
+          return kept.join(' ').trim();
+        };
+
+        type ExactRow = { entity_id: string; entity_key: string; title: string; evidence_id: string | null };
+        type LexRow = {
+          chunk_id: string;
+          entity_id: string | null;
+          title: string | null;
+          content: string;
+          evidence_id: string | null;
+          source_id: string;
+          source_version_id: string;
+          active_version_id: string | null;
+          rank: number;
+        };
+
         try {
           const clean = normalizeIdentifierCode(input.query);
-          const norm = normalizeText(clean);
+          const idv = buildIdentifierLookupVariants(clean);
+          const exactNorm = normalizeText(clean);
           const tokens = clean.match(/\b[A-Za-z0-9]+(?:[-_/][A-Za-z0-9]+)+\b/g) ?? [];
-          const needles = [...new Set([clean.toLowerCase(), ...tokens.map((t) => t.toLowerCase())])].slice(0, 6);
-          const normNeedles = [...new Set([norm, ...tokens.map((t) => normalizeText(t))])].filter(Boolean).slice(0, 6);
+          const needles = [...new Set([idv.lower, ...tokens.map((t) => t.toLowerCase())])].slice(0, 6);
+          const normNeedles = [...new Set([exactNorm, ...tokens.map((t) => normalizeText(t))])].filter(Boolean).slice(0, 6);
 
-          const rows = await this.run(ws, (tx) =>
-            q<{ entity_id: string; entity_key: string; title: string; evidence_id: string | null }>(
+          const safeVariants = [...new Set(
+            passVariants
+              .flatMap((v) => {
+                const compoundNorm = normalizeCompoundWords(v);
+                const stripped = stripFiller(compoundNorm);
+                return stripped ? [stripped] : [compoundNorm.trim()];
+              })
+              .filter((v) => v.length > 0),
+          )];
+
+          const { exactRows, lexicalRows } = await this.run(ws, async (tx) => {
+            const exRows = await q<ExactRow>(
               tx,
               sql`SELECT DISTINCT e.id AS entity_id, e.entity_key, e.title, e.evidence_id
                   FROM knowledge_entities e
                   LEFT JOIN knowledge_aliases a ON a.workspace_id = e.workspace_id AND a.entity_id = e.id
                   WHERE e.workspace_id = ${ws} AND ${liveEntity('e', input.projection)} ${kindFilter}
-                    AND (lower(e.entity_key) = ANY(${textArray(needles)}) OR a.alias_norm = ANY(${textArray(normNeedles)}))
+                    AND (
+                      lower(e.entity_key) = ANY(${textArray(needles)})
+                      OR a.alias_norm = ANY(${textArray(normNeedles)})
+                      OR (length(${idv.compact}) >= 4 AND regexp_replace(lower(e.entity_key), '[\\s\\-_/.]+', '', 'g') = ${idv.compact})
+                      OR (length(${idv.ocrCompact}) >= 4 AND regexp_replace(lower(e.entity_key), '[\\s\\-_/.]+', '', 'g') = ${idv.ocrCompact})
+                    )
                   ORDER BY e.entity_key
                   LIMIT 20`,
-            ),
-          );
-          routes.push({ route: 'exact', status: rows.length ? 'ok' : 'empty', hitCount: rows.length, durationMs: Date.now() - started, safeError: null });
-          return rows;
+            );
+
+            if (!safeVariants.length) {
+              return { exactRows: exRows, lexicalRows: [] as LexRow[] };
+            }
+
+            const tsQuerySimple = sql`(${sql.join(safeVariants.map((v) => sql`plainto_tsquery('simple', ${v})`), sql` || `)})`;
+            const tsQueryEnglish = sql`(${sql.join(safeVariants.map((v) => sql`websearch_to_tsquery('english', ${v})`), sql` || `)})`;
+            const synVariants = [...new Set(safeVariants.flatMap((v) => expandQuerySynonymsForSearch(v, 3)))].slice(0, 4);
+            const hasSyn = synVariants.length > 0;
+            const tsQuerySynSimple = hasSyn
+              ? sql`(${sql.join(synVariants.map((v) => sql`plainto_tsquery('simple', ${v})`), sql` || `)})`
+              : null;
+            const tsQuerySynEnglish = hasSyn
+              ? sql`(${sql.join(synVariants.map((v) => sql`websearch_to_tsquery('english', ${v})`), sql` || `)})`
+              : null;
+            const coreVariants = [
+              ...new Set(
+                safeVariants
+                  .flatMap((v) => extractCoreLexicalPhrases(v))
+                  .filter((p) => !safeVariants.includes(p) && !synVariants.includes(p)),
+              ),
+            ].slice(0, 4);
+            const hasCore = coreVariants.length > 0;
+            const tsQueryCoreSimple = hasCore
+              ? sql`(${sql.join(coreVariants.map((v) => sql`plainto_tsquery('simple', ${v})`), sql` || `)})`
+              : null;
+            const tsQueryCoreEnglish = hasCore
+              ? sql`(${sql.join(coreVariants.map((v) => sql`websearch_to_tsquery('english', ${v})`), sql` || `)})`
+              : null;
+            const synRankExpr =
+              tsQuerySynSimple && tsQuerySynEnglish
+                ? sql`+ GREATEST(
+                        ts_rank(to_tsvector('simple', c.content), ${tsQuerySynSimple}),
+                        ts_rank(to_tsvector('english', c.content), ${tsQuerySynEnglish})
+                      ) * 0.55`
+                : sql``;
+            const coreRankExpr =
+              tsQueryCoreSimple && tsQueryCoreEnglish
+                ? sql`+ GREATEST(
+                        ts_rank(to_tsvector('simple', c.content), ${tsQueryCoreSimple}),
+                        ts_rank(to_tsvector('english', c.content), ${tsQueryCoreEnglish})
+                      ) * 0.35`
+                : sql``;
+            const synWhereExpr =
+              tsQuerySynSimple && tsQuerySynEnglish
+                ? sql`OR to_tsvector('simple', c.content) @@ ${tsQuerySynSimple}
+                      OR to_tsvector('english', c.content) @@ ${tsQuerySynEnglish}`
+                : sql``;
+            const coreWhereExpr =
+              tsQueryCoreSimple && tsQueryCoreEnglish
+                ? sql`OR to_tsvector('simple', c.content) @@ ${tsQueryCoreSimple}
+                      OR to_tsvector('english', c.content) @@ ${tsQueryCoreEnglish}`
+                : sql``;
+            const norm = normalizeText(safeVariants[0] || safeVariants[safeVariants.length - 1]);
+
+            if (norm.length >= 3) {
+              await tx.execute(sql`SELECT set_config('pg_trgm.word_similarity_threshold', '0.36', true)`);
+            }
+            let lexRows = await q<LexRow>(
+              tx,
+              sql`SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id,
+                         c.source_id, c.source_version_id, s.active_version_id,
+                         (GREATEST(
+                            ts_rank(to_tsvector('simple', c.content), ${tsQuerySimple}),
+                            ts_rank(to_tsvector('english', c.content), ${tsQueryEnglish})
+                          )
+                          ${synRankExpr}
+                          ${coreRankExpr}
+                          + COALESCE((SELECT max(word_similarity(${norm}, a.alias_norm)) FROM knowledge_aliases a WHERE a.workspace_id = c.workspace_id AND a.entity_id = c.entity_id), 0)
+                          + COALESCE(word_similarity(${norm}, e.title), 0) * 0.70)::float AS rank
+                  FROM knowledge_chunks c
+                  JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
+                  LEFT JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
+                  WHERE c.workspace_id = ${ws} AND c.status = 'active' AND ${projectionFilter}
+                    AND s.deleted_at IS NULL AND c.generation = s.active_generation
+                    AND (c.entity_id IS NULL OR e.status = 'active')
+                    ${kindFilter} ${catFilter}
+                    AND (
+                      to_tsvector('simple', c.content) @@ ${tsQuerySimple}
+                      OR to_tsvector('english', c.content) @@ ${tsQueryEnglish}
+                      ${synWhereExpr}
+                      ${coreWhereExpr}
+                      OR (length(${norm}) >= 3 AND EXISTS (SELECT 1 FROM knowledge_aliases a WHERE a.workspace_id = c.workspace_id AND a.entity_id = c.entity_id AND ${norm} <% a.alias_norm))
+                      OR (length(${norm}) >= 3 AND e.title IS NOT NULL AND ${norm} <% e.title)
+                    )
+                  ORDER BY rank DESC
+                  LIMIT ${budgets.lexical}`,
+            );
+
+            // Token-level pg_trgm typo rescue (runs inside the SAME transaction when primary FTS/phrase returned < 3 hits):
+            // Recovers multi-word spelling mistakes like "stanless steel hand dyer" or "automatc soab dispensor 1000ml"
+            // so even when embeddings are unavailable or degraded, genuine catalog matches are retrieved cleanly!
+            if (lexRows.length < 3) {
+              const typoTokens = norm
+                .split(/\s+/)
+                .filter((t) => t.length >= 4 && !/^\d+$/.test(t))
+                .slice(0, 5);
+              if (typoTokens.length >= 1) {
+                await tx.execute(sql`SELECT set_config('pg_trgm.word_similarity_threshold', '0.50', true)`);
+                const tokConds = typoTokens.map((tok) => sql`${tok} <% e.title`);
+                const tokScoreSum = sql.join(
+                  typoTokens.map((tok) => sql`COALESCE(word_similarity(${tok}, e.title), 0)`),
+                  sql` + `,
+                );
+                const rescued = await q<LexRow>(
+                  tx,
+                  sql`SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id,
+                             c.source_id, c.source_version_id, s.active_version_id,
+                             ((${tokScoreSum}) / ${typoTokens.length})::float AS rank
+                      FROM knowledge_chunks c
+                      JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
+                      JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
+                      WHERE c.workspace_id = ${ws} AND c.status = 'active' AND ${projectionFilter}
+                        AND s.deleted_at IS NULL AND c.generation = s.active_generation
+                        AND e.status = 'active'
+                        ${kindFilter} ${catFilter}
+                        AND (${sql.join(tokConds, sql` OR `)})
+                      ORDER BY rank DESC
+                      LIMIT ${Math.min(budgets.lexical, 30)}`,
+                );
+                if (rescued.length > 0) {
+                  const seenChunks = new Set(lexRows.map((r) => r.chunk_id));
+                  for (const row of rescued) {
+                    if (!seenChunks.has(row.chunk_id)) {
+                      seenChunks.add(row.chunk_id);
+                      lexRows.push(row);
+                    }
+                  }
+                }
+              }
+            }
+
+            return { exactRows: exRows, lexicalRows: lexRows };
+          });
+
+          const dur = Date.now() - started;
+          routes.push({ route: 'exact', status: exactRows.length ? 'ok' : 'empty', hitCount: exactRows.length, durationMs: dur, safeError: null });
+          routes.push({ route: 'lexical', status: lexicalRows.length ? 'ok' : 'empty', hitCount: lexicalRows.length, durationMs: dur, safeError: null });
+          return { exactRows, lexicalRows };
         } catch (err) {
-          this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Exact route failed');
-          routes.push({ route: 'exact', status: 'error', hitCount: 0, durationMs: Date.now() - started, safeError: 'Exact lookup temporarily unavailable' });
-          return [];
+          this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Exact/Lexical route failed');
+          const dur = Date.now() - started;
+          routes.push({ route: 'exact', status: 'error', hitCount: 0, durationMs: dur, safeError: 'Exact lookup temporarily unavailable' });
+          routes.push({ route: 'lexical', status: 'error', hitCount: 0, durationMs: dur, safeError: 'Lexical search temporarily unavailable' });
+          return { exactRows: [] as ExactRow[], lexicalRows: [] as LexRow[] };
         }
       })();
 
@@ -1425,140 +1868,7 @@ export class KnowledgeRetrievalService {
         }
       })();
 
-      // 3) Lexical route (FTS + trigram + transliteration) — strictly independent of embeddings!
-      const lexicalPromise = (async () => {
-        const started = Date.now();
-        try {
-          const CONVERSATIONAL_FILLER = new Set([
-            'i', 'we', 'me', 'my', 'our', 'you', 'your', 'want', 'need', 'looking', 'look', 'for',
-            'show', 'give', 'tell', 'find', 'search', 'get', 'list', 'please', 'pls', 'plz', 'can',
-            'could', 'would', 'do', 'does', 'have', 'has', 'is', 'are', 'a', 'an', 'the', 'some',
-            'any', 'something', 'anything', 'about', 'me', 'us', 'sir', 'bhai', 'hello', 'hi', 'hey',
-            'mujhe', 'hume', 'hum', 'mera', 'meri', 'mere', 'chahiye', 'chaiye', 'batao', 'bataiye',
-            'dikhao', 'dikhaiye', 'kya', 'koi', 'ek', 'hai', 'hain', 'ho', 'ka', 'ki', 'ke', 'ko',
-          ]);
-          const stripFiller = (text: string): string => {
-            const kept = normalizeText(text)
-              .split(/\s+/)
-              .filter((tok) => tok.length >= 2 && !CONVERSATIONAL_FILLER.has(tok));
-            return kept.join(' ').trim();
-          };
-          const safeVariants = [...new Set(
-            passVariants
-              .flatMap((v) => {
-                const stripped = stripFiller(v);
-                return stripped ? [stripped] : [v.trim()];
-              })
-              .filter((v) => v.length > 0),
-          )];
-          if (!safeVariants.length) {
-            routes.push({ route: 'lexical', status: 'empty', hitCount: 0, durationMs: 0, safeError: null });
-            return [];
-          }
-          const tsQuerySimple = sql`(${sql.join(safeVariants.map((v) => sql`plainto_tsquery('simple', ${v})`), sql` || `)})`;
-          const tsQueryEnglish = sql`(${sql.join(safeVariants.map((v) => sql`websearch_to_tsquery('english', ${v})`), sql` || `)})`;
-          const synVariants = [...new Set(safeVariants.flatMap((v) => expandQuerySynonymsForSearch(v, 3)))].slice(0, 4);
-          const hasSyn = synVariants.length > 0;
-          const tsQuerySynSimple = hasSyn
-            ? sql`(${sql.join(synVariants.map((v) => sql`plainto_tsquery('simple', ${v})`), sql` || `)})`
-            : null;
-          const tsQuerySynEnglish = hasSyn
-            ? sql`(${sql.join(synVariants.map((v) => sql`websearch_to_tsquery('english', ${v})`), sql` || `)})`
-            : null;
-          const coreVariants = [
-            ...new Set(
-              safeVariants
-                .flatMap((v) => extractCoreLexicalPhrases(v))
-                .filter((p) => !safeVariants.includes(p) && !synVariants.includes(p)),
-            ),
-          ].slice(0, 4);
-          const hasCore = coreVariants.length > 0;
-          const tsQueryCoreSimple = hasCore
-            ? sql`(${sql.join(coreVariants.map((v) => sql`plainto_tsquery('simple', ${v})`), sql` || `)})`
-            : null;
-          const tsQueryCoreEnglish = hasCore
-            ? sql`(${sql.join(coreVariants.map((v) => sql`websearch_to_tsquery('english', ${v})`), sql` || `)})`
-            : null;
-          const synRankExpr =
-            tsQuerySynSimple && tsQuerySynEnglish
-              ? sql`+ GREATEST(
-                      ts_rank(to_tsvector('simple', c.content), ${tsQuerySynSimple}),
-                      ts_rank(to_tsvector('english', c.content), ${tsQuerySynEnglish})
-                    ) * 0.55`
-              : sql``;
-          const coreRankExpr =
-            tsQueryCoreSimple && tsQueryCoreEnglish
-              ? sql`+ GREATEST(
-                      ts_rank(to_tsvector('simple', c.content), ${tsQueryCoreSimple}),
-                      ts_rank(to_tsvector('english', c.content), ${tsQueryCoreEnglish})
-                    ) * 0.35`
-              : sql``;
-          const synWhereExpr =
-            tsQuerySynSimple && tsQuerySynEnglish
-              ? sql`OR to_tsvector('simple', c.content) @@ ${tsQuerySynSimple}
-                    OR to_tsvector('english', c.content) @@ ${tsQuerySynEnglish}`
-              : sql``;
-          const coreWhereExpr =
-            tsQueryCoreSimple && tsQueryCoreEnglish
-              ? sql`OR to_tsvector('simple', c.content) @@ ${tsQueryCoreSimple}
-                    OR to_tsvector('english', c.content) @@ ${tsQueryCoreEnglish}`
-              : sql``;
-          const norm = normalizeText(safeVariants[0] || safeVariants[safeVariants.length - 1]);
-          const rows = await this.run(ws, async (tx) => {
-            if (norm.length >= 3) {
-              await tx.execute(sql`SELECT set_config('pg_trgm.word_similarity_threshold', '0.45', true)`);
-            }
-            return q<{
-              chunk_id: string;
-              entity_id: string | null;
-              title: string | null;
-              content: string;
-              evidence_id: string | null;
-              source_id: string;
-              source_version_id: string;
-              active_version_id: string | null;
-              rank: number;
-            }>(
-              tx,
-              sql`SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id,
-                         c.source_id, c.source_version_id, s.active_version_id,
-                         (GREATEST(
-                            ts_rank(to_tsvector('simple', c.content), ${tsQuerySimple}),
-                            ts_rank(to_tsvector('english', c.content), ${tsQueryEnglish})
-                          )
-                          ${synRankExpr}
-                          ${coreRankExpr}
-                          + COALESCE((SELECT max(word_similarity(${norm}, a.alias_norm)) FROM knowledge_aliases a WHERE a.workspace_id = c.workspace_id AND a.entity_id = c.entity_id), 0)
-                          + COALESCE(word_similarity(${norm}, e.title), 0) * 0.65)::float AS rank
-                  FROM knowledge_chunks c
-                  JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
-                  LEFT JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
-                  WHERE c.workspace_id = ${ws} AND c.status = 'active' AND ${projectionFilter}
-                    AND s.deleted_at IS NULL AND c.generation = s.active_generation
-                    AND (c.entity_id IS NULL OR e.status = 'active')
-                    ${kindFilter} ${catFilter}
-                    AND (
-                      to_tsvector('simple', c.content) @@ ${tsQuerySimple}
-                      OR to_tsvector('english', c.content) @@ ${tsQueryEnglish}
-                      ${synWhereExpr}
-                      ${coreWhereExpr}
-                      OR (length(${norm}) >= 3 AND EXISTS (SELECT 1 FROM knowledge_aliases a WHERE a.workspace_id = c.workspace_id AND a.entity_id = c.entity_id AND ${norm} <% a.alias_norm))
-                      OR (length(${norm}) >= 3 AND e.title IS NOT NULL AND ${norm} <% e.title)
-                    )
-                  ORDER BY rank DESC
-                  LIMIT ${budgets.lexical}`,
-            );
-          });
-          routes.push({ route: 'lexical', status: rows.length ? 'ok' : 'empty', hitCount: rows.length, durationMs: Date.now() - started, safeError: null });
-          return rows;
-        } catch (err) {
-          this.logger.warn({ err: err instanceof Error ? err.message : 'unknown' }, 'Lexical route failed');
-          routes.push({ route: 'lexical', status: 'error', hitCount: 0, durationMs: Date.now() - started, safeError: 'Lexical search temporarily unavailable' });
-          return [];
-        }
-      })();
-
-      // 4) Semantic vector route — batched, bounded, isolated failure!
+      // 4) Semantic vector route — batched, bounded, isolated failure, SINGLE tenant transaction!
       const semanticPromise = (async () => {
         const started = Date.now();
         if (input.disableSemantic) {
@@ -1566,7 +1876,7 @@ export class KnowledgeRetrievalService {
           return [];
         }
         try {
-          const allQueries = [...new Set([...passVariants, ...(input.semanticQueries ?? [])])]
+          const allQueries = [...new Set([...passVariants.map((v) => normalizeCompoundWords(v)), ...(input.semanticQueries ?? [])])]
             .map((s) => s.trim())
             .filter(Boolean)
             .slice(0, 4);
@@ -1580,9 +1890,8 @@ export class KnowledgeRetrievalService {
           }
           const vectors = embedded.vectors.map((v) => `[${v.join(',')}]`);
 
-          // Issue one index-friendly single-vector `ORDER BY emb.embedding <=> $vec LIMIT N`
-          // query per query vector (avoiding LEAST(...) which disables pgvector HNSW/IVFFlat
-          // index scans) and merge by minimum cosine distance per chunk.
+          // Issue index-friendly single-vector `ORDER BY emb.embedding <=> $vec LIMIT N` queries
+          // sequentially on ONE pooled tenant transaction (avoiding connection-pool fanout!).
           type SemanticRow = {
             chunk_id: string;
             entity_id: string | null;
@@ -1595,33 +1904,33 @@ export class KnowledgeRetrievalService {
             distance: number;
           };
           const perVectorLimit = vectors.length === 1 ? budgets.semantic : Math.max(30, Math.ceil(budgets.semantic / Math.min(vectors.length, 2)));
-          const perVectorResults = await Promise.all(
-            vectors.map((vecLit) =>
-              this.run(ws, async (tx) => {
-                // Tune HNSW recall + iterative scan safely across pgvector 0.7 and 0.8+
-                await tx.execute(sql`SELECT
-                  CASE WHEN current_setting('hnsw.ef_search', true) IS NOT NULL THEN set_config('hnsw.ef_search', '100', true) END,
-                  CASE WHEN current_setting('hnsw.iterative_scan', true) IS NOT NULL THEN set_config('hnsw.iterative_scan', 'relaxed_order', true) END`);
-                return q<SemanticRow>(
-                  tx,
-                  sql`SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id,
-                             c.source_id, c.source_version_id, s.active_version_id,
-                             (emb.embedding <=> ${vecLit}::vector)::float AS distance
-                      FROM knowledge_embeddings emb
-                      JOIN knowledge_chunks c ON c.workspace_id = emb.workspace_id AND c.id = emb.chunk_id
-                      JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
-                      LEFT JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
-                      WHERE emb.workspace_id = ${ws} AND emb.model = ${model}
-                        AND c.status = 'active' AND ${projectionFilter}
-                        AND s.deleted_at IS NULL AND c.generation = s.active_generation
-                        AND (c.entity_id IS NULL OR e.status = 'active')
-                        ${kindFilter} ${catFilter}
-                      ORDER BY emb.embedding <=> ${vecLit}::vector ASC
-                      LIMIT ${perVectorLimit}`,
-                );
-              }),
-            ),
-          );
+          const perVectorResults = await this.run(ws, async (tx) => {
+            await tx.execute(sql`SELECT
+              CASE WHEN current_setting('hnsw.ef_search', true) IS NOT NULL THEN set_config('hnsw.ef_search', '100', true) END,
+              CASE WHEN current_setting('hnsw.iterative_scan', true) IS NOT NULL THEN set_config('hnsw.iterative_scan', 'relaxed_order', true) END`);
+            const batches: SemanticRow[][] = [];
+            for (const vecLit of vectors) {
+              const vecRows = await q<SemanticRow>(
+                tx,
+                sql`SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id,
+                           c.source_id, c.source_version_id, s.active_version_id,
+                           (emb.embedding <=> ${vecLit}::vector)::float AS distance
+                    FROM knowledge_embeddings emb
+                    JOIN knowledge_chunks c ON c.workspace_id = emb.workspace_id AND c.id = emb.chunk_id
+                    JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
+                    LEFT JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
+                    WHERE emb.workspace_id = ${ws} AND emb.model = ${model}
+                      AND c.status = 'active' AND ${projectionFilter}
+                      AND s.deleted_at IS NULL AND c.generation = s.active_generation
+                      AND (c.entity_id IS NULL OR e.status = 'active')
+                      ${kindFilter} ${catFilter}
+                    ORDER BY emb.embedding <=> ${vecLit}::vector ASC
+                    LIMIT ${perVectorLimit}`,
+              );
+              batches.push(vecRows);
+            }
+            return batches;
+          });
           const bestByChunk = new Map<string, SemanticRow>();
           for (const batch of perVectorResults) {
             for (const row of batch) {
@@ -1647,10 +1956,9 @@ export class KnowledgeRetrievalService {
         }
       })();
 
-      const [exactRows, capabilityRes, lexicalRows, semanticRows] = await Promise.all([
-        exactPromise,
+      const [{ exactRows, lexicalRows }, capabilityRes, semanticRows] = await Promise.all([
+        exactAndLexicalPromise,
         capabilityPromise,
-        lexicalPromise,
         semanticPromise,
       ]);
 
@@ -2062,11 +2370,12 @@ export class KnowledgeRetrievalService {
     const projectionFilter = this.projectionChunkFilter(input.projection);
 
     const prepared = input.queries.map((item) => {
-      const trimmed = item.query.trim();
+      const trimmed = normalizeCompoundWords(item.query.trim());
       const variants = queryVariants(trimmed);
       const qtext = variants[0] || trimmed;
       const norm = normalizeText(qtext);
-      return { key: item.key, rawQuery: trimmed, qtext, norm, variants };
+      const syn = expandQuerySynonymsForSearch(qtext, 1)[0] ?? '';
+      return { key: item.key, rawQuery: trimmed, qtext, norm, syn, variants };
     });
 
     // 1) Batched capability discovery (0 SQL when approved concepts are empty/unmatched)
@@ -2108,13 +2417,19 @@ export class KnowledgeRetrievalService {
     if (nonEmptyLex.length > 0) {
       try {
         await this.run(ws, async (tx) => {
+          await tx.execute(sql`SELECT set_config('pg_trgm.word_similarity_threshold', '0.38', true)`);
           for (const batch of slices(nonEmptyLex, 128)) {
-            const payload = batch.map((b) => ({ qkey: b.key, qtext: b.qtext.slice(0, 500), norm: b.norm.slice(0, 200) }));
+            const payload = batch.map((b) => ({
+              qkey: b.key,
+              qtext: b.qtext.slice(0, 500),
+              norm: b.norm.slice(0, 200),
+              syn: b.syn.slice(0, 300),
+            }));
             const rows = await q<LexicalBatchRow>(
               tx,
               sql`WITH req AS (
-                    SELECT qkey, qtext, norm
-                    FROM jsonb_to_recordset(${JSON.stringify(payload)}::jsonb) AS x(qkey text, qtext text, norm text)
+                    SELECT qkey, qtext, norm, syn
+                    FROM jsonb_to_recordset(${JSON.stringify(payload)}::jsonb) AS x(qkey text, qtext text, norm text, syn text)
                   )
                   SELECT req.qkey, m.chunk_id, m.entity_id, m.title, m.content, m.evidence_id,
                          m.source_id, m.source_version_id, m.active_version_id, m.rank
@@ -2122,10 +2437,13 @@ export class KnowledgeRetrievalService {
                   CROSS JOIN LATERAL (
                     SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id,
                            c.source_id, c.source_version_id, s.active_version_id,
-                           GREATEST(
-                             ts_rank(to_tsvector('simple', c.content), plainto_tsquery('simple', req.qtext)),
-                             ts_rank(to_tsvector('english', c.content), websearch_to_tsquery('english', req.qtext))
-                           )::float AS rank
+                           (GREATEST(
+                              ts_rank(to_tsvector('simple', c.content), plainto_tsquery('simple', req.qtext)),
+                              ts_rank(to_tsvector('english', c.content), websearch_to_tsquery('english', req.qtext)),
+                              CASE WHEN req.syn <> '' THEN ts_rank(to_tsvector('english', c.content), websearch_to_tsquery('english', req.syn)) * 0.65 ELSE 0 END
+                            )
+                            + COALESCE((SELECT max(word_similarity(req.norm, a.alias_norm)) FROM knowledge_aliases a WHERE a.workspace_id = c.workspace_id AND a.entity_id = c.entity_id), 0) * 0.7
+                            + COALESCE(word_similarity(req.norm, e.title), 0) * 0.65)::float AS rank
                     FROM knowledge_chunks c
                     JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
                     LEFT JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
@@ -2135,6 +2453,9 @@ export class KnowledgeRetrievalService {
                       AND (
                         to_tsvector('simple', c.content) @@ plainto_tsquery('simple', req.qtext)
                         OR to_tsvector('english', c.content) @@ websearch_to_tsquery('english', req.qtext)
+                        OR (req.syn <> '' AND to_tsvector('english', c.content) @@ websearch_to_tsquery('english', req.syn))
+                        OR (length(req.norm) >= 3 AND e.title IS NOT NULL AND req.norm <% e.title)
+                        OR (length(req.norm) >= 3 AND EXISTS (SELECT 1 FROM knowledge_aliases a WHERE a.workspace_id = c.workspace_id AND a.entity_id = c.entity_id AND req.norm <% a.alias_norm))
                       )
                     ORDER BY rank DESC
                     LIMIT ${perGroupLimit}
@@ -2237,7 +2558,7 @@ export class KnowledgeRetrievalService {
                         LIMIT ${perGroupLimit}
                       ) m`,
                 );
-                const maxSemanticDistance = 0.55;
+                const maxSemanticDistance = 0.62;
                 for (const row of rows) {
                   if (row.distance > maxSemanticDistance) continue;
                   const list = semByKey.get(row.qkey) ?? [];
@@ -2653,28 +2974,29 @@ export class KnowledgeRetrievalService {
         const semBudget = Math.max(k * 3, BASE_SEMANTIC_BUDGET);
         const perVecLimit = vectors.length === 1 ? semBudget : Math.max(30, Math.ceil(semBudget / Math.min(vectors.length, 2)));
         type SearchVecRow = { chunk_id: string; entity_id: string | null; title: string | null; content: string; evidence_id: string | null; distance: number };
-        const perVec = await Promise.all(
-          vectors.map((vecLit) =>
-            this.run(ws, async (tx) => {
-              await tx.execute(sql`SELECT
-                CASE WHEN current_setting('hnsw.ef_search', true) IS NOT NULL THEN set_config('hnsw.ef_search', '100', true) END,
-                CASE WHEN current_setting('hnsw.iterative_scan', true) IS NOT NULL THEN set_config('hnsw.iterative_scan', 'relaxed_order', true) END`);
-              return q<SearchVecRow>(
-                tx,
-                sql`SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id, (emb.embedding <=> ${vecLit}::vector)::float AS distance
-                    FROM knowledge_embeddings emb
-                    JOIN knowledge_chunks c ON c.workspace_id = emb.workspace_id AND c.id = emb.chunk_id
-                    JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
-                    LEFT JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
-                    WHERE emb.workspace_id = ${ws} AND emb.model = ${model}
-                      AND c.status = 'active' AND ${projectionFilter}
-                      AND s.deleted_at IS NULL AND c.generation = s.active_generation AND (c.entity_id IS NULL OR e.status = 'active')
-                    ORDER BY emb.embedding <=> ${vecLit}::vector ASC
-                    LIMIT ${perVecLimit}`,
-              );
-            }),
-          ),
-        );
+        const perVec = await this.run(ws, async (tx) => {
+          await tx.execute(sql`SELECT
+            CASE WHEN current_setting('hnsw.ef_search', true) IS NOT NULL THEN set_config('hnsw.ef_search', '100', true) END,
+            CASE WHEN current_setting('hnsw.iterative_scan', true) IS NOT NULL THEN set_config('hnsw.iterative_scan', 'relaxed_order', true) END`);
+          const batches: SearchVecRow[][] = [];
+          for (const vecLit of vectors) {
+            const vecRows = await q<SearchVecRow>(
+              tx,
+              sql`SELECT c.id AS chunk_id, c.entity_id, e.title, c.content, c.evidence_id, (emb.embedding <=> ${vecLit}::vector)::float AS distance
+                  FROM knowledge_embeddings emb
+                  JOIN knowledge_chunks c ON c.workspace_id = emb.workspace_id AND c.id = emb.chunk_id
+                  JOIN knowledge_sources s ON s.workspace_id = c.workspace_id AND s.id = c.source_id
+                  LEFT JOIN knowledge_entities e ON e.workspace_id = c.workspace_id AND e.id = c.entity_id
+                  WHERE emb.workspace_id = ${ws} AND emb.model = ${model}
+                    AND c.status = 'active' AND ${projectionFilter}
+                    AND s.deleted_at IS NULL AND c.generation = s.active_generation AND (c.entity_id IS NULL OR e.status = 'active')
+                  ORDER BY emb.embedding <=> ${vecLit}::vector ASC
+                  LIMIT ${perVecLimit}`,
+            );
+            batches.push(vecRows);
+          }
+          return batches;
+        });
         const best = new Map<string, SearchVecRow>();
         for (const batch of perVec) {
           for (const row of batch) {

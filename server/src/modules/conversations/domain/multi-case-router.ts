@@ -357,7 +357,7 @@ export interface ScopedQuoteEditPlan {
   deliveryTerms?: string | null;
   warrantyTerms?: string | null;
   notes?: string | null;
-  freightCharge?: { mode: 'chargeable' | 'included' | 'waived'; amount?: string; label?: string } | null;
+  freightCharge?: { mode: 'chargeable' | 'included' | 'waived' | 'inapplicable'; amount?: string; label?: string } | null;
   taxOverride?: { enabled: boolean; label?: string; ratePct?: number; inclusive?: boolean } | null;
   customFieldsToAdd?: Array<{
     id: string;
@@ -413,6 +413,15 @@ export function isSkipUnresolvedCommand(text: string): boolean {
     /^\s*(?:no|nope|nah|nahi|nahin)\s*[,;.-]+\s*(?:just|only|please|pls|bas)?\s*(?:create|make|prepare|generate|draft|finalize|proceed|go\s+ahead|banao|bana\s+do)\b/i.test(
       t,
     )
+  );
+}
+
+/** True when the user sends a short bare affirmative reply ("yes", "yeah", "haan", "ok", "do it") that must NEVER trigger a catalog search. */
+export function isBareAffirmativeReply(text: string): boolean {
+  const t = text.trim();
+  if (!t || t.length > 60) return false;
+  return /^(?:yes|yeah|yep|yup|ya|sure|ok|okay|k|alright|haan|han|ha|ji|ji\s+haan|correct|right|exactly|go\s+ahead|do\s+it|please\s+do|kar\s+do|kardo|kar\s+dijiye|thik\s+hai|theek\s+hai|sahi\s+hai)(?:[\s,!]+(?:please|pls|go\s+ahead|do\s+it|kar\s+do|kardo|add\s+it|update\s+it))?[.!\s]*$/i.test(
+    t,
   );
 }
 
@@ -597,10 +606,10 @@ export function parseScopedCaseCommand(
     discountScope = 'remove';
   }
 
-  // Split into clauses while keeping address phrases intact
+  // Split into clauses while keeping address phrases and corporate/title abbreviations ("Pvt. Ltd.", "Mr.", "No.") intact
   const clauses = trimmed
     .split(
-      /\s*(?:[.;\n]+|\s+\band\b\s+|\s+\baur\b\s+|,\s+(?=(?:add|set|change|update|hide|show|remove|omit|waive|apply|include|enable|disable|rename|make|keep|don'?t\s+show)\b))\s*/i,
+      /\s*(?:(?:(?<!\b(?:pvt|ltd|inc|corp|co|no|mr|mrs|ms|dr|st|rd|sr|jr))\.(?=\s|$))|[;\n]+|\s+\band\b\s+|\s+\baur\b\s+|,\s+(?=(?:add|set|change|update|hide|show|remove|omit|waive|apply|include|enable|disable|rename|make|keep|don'?t\s+show)\b))\s*/i,
     )
     .map((c) => c.trim())
     .filter(Boolean);
@@ -674,13 +683,13 @@ export function parseScopedCaseCommand(
       continue;
     }
 
-    // 5b-iv) Tax / GST override ("add 18% GST", "apply 18% tax", "set GST to 12%", "remove tax", "no GST")
+    // 5b-iv) Tax / GST override ("18% gst also", "18% gst", "add 18% GST", "apply 18% tax", "set GST to 12%", "plus 18% igst", "remove tax", "no GST")
     const taxAddM =
-      /\b(?:add|apply|set|include|enable|charge)\s+(?:a\s+)?(\d+(?:\.\d+)?)\s*%\s*(gst|igst|cgst|vat|tax)\b/i.exec(
+      /\b(?:(?:add|apply|set|include|enable|charge|plus|with)\s+(?:a\s+)?)?(\d+(?:\.\d+)?)\s*%\s*(gst|igst|cgst|sgst|vat|tax)\b/i.exec(
         clause,
       ) ??
-      /\b(gst|igst|vat|tax)\s*(?:rate|to|is|=|:)?\s*(\d+(?:\.\d+)?)\s*%/i.exec(clause);
-    if (taxAddM) {
+      /\b(gst|igst|cgst|sgst|vat|tax)\s*(?:rate|to|is|of|at|=|:)?\s*(\d+(?:\.\d+)?)\s*%/i.exec(clause);
+    if (taxAddM && !/\b(?:remove|disable|no|without|exclude)\s+(?:the\s+)?(?:gst|igst|vat|tax)\b/i.test(clause)) {
       const pct = Number(taxAddM[1] && /^\d/.test(taxAddM[1]) ? taxAddM[1] : taxAddM[2]);
       const lbl = (taxAddM[1] && !/^\d/.test(taxAddM[1]) ? taxAddM[1] : taxAddM[2]).toUpperCase();
       if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
@@ -715,13 +724,45 @@ export function parseScopedCaseCommand(
       continue;
     }
 
-    // 5b-vi) Buyer metadata, title, greeting, validity, delivery/warranty terms, notes
-    const buyerNameM =
-      /\b(?:change|set|update|rename)\s+(?:the\s+)?(?:buyer|client|customer|company)\s+name\s*(?:to|as|=|:)\s*(.+)$/i.exec(
+    // 5b-vi) Buyer metadata, contact person, title, greeting, validity, delivery/warranty terms, notes
+    // Priority 1: Explicit "change/update/rename/replace company name FROM <old> TO/WITH <new>" -> capture ONLY <new>!
+    const buyerFromToM =
+      /\b(?:change|update|rename|replace|correct|fix)\s+(?:the\s+)?(?:buyer|client|customer|company|party)(?:'?s)?\s+name\s+from\s+.+?\s+(?:to|with|into|as)\s+([A-Za-z][^\n;]{1,120})$/i.exec(
+        clause,
+      ) ??
+      /\b(?:replace|change)\s+(?:the\s+)?(?:buyer|client|company)?\s*.+?\s+(?:with|to)\s+([A-Za-z][^\n;]{1,120})\s+(?:in|as)\s+(?:the\s+)?(?:bill\s+to|billing|buyer|client|company\s+name)\b/i.exec(
         clause,
       );
+    const buyerNameM =
+      buyerFromToM ??
+      /\b(?:change|set|update|rename|add|put|include|mention|write)\s+(?:the\s+)?(?:buyer|client|customer|company|party)(?:'?s)?\s+name\s*(?:(?:in|into|to|under|on)\s+(?:the\s+)?(?:bill(?:ing)?(?:\s+(?:to|address|section|block))?|buyer|client|quotation|quote|pdf)(?:\s+section)?\s*)?(?:to|as|is|=|:)?\s*(?!from\b)([A-Za-z][^\n;]{1,120})$/i.exec(
+        clause,
+      ) ??
+      /\b(?:didn'?t|did\s+not|forgot\s+to|haven'?t)\s+add(?:ed)?\s+(?:the\s+)?(?:buyer|client|customer|company)\s+name(?:\s+(?:which|with|that)?\s*(?:is|=|:))?\s+([A-Za-z][^\n;]{1,120})$/i.exec(
+        clause,
+      ) ??
+      /\b(?:add|put|include|set)\s+([A-Za-z][A-Za-z0-9&.,'\- ]{2,100}?)\s+(?:as|in|into|under|to)\s+(?:the\s+)?(?:bill\s+to(?:\s+section)?|billing\s+(?:address|section|name)|buyer(?:\s+name)?|client(?:\s+name)?|company\s+name)\b/i.exec(
+        clause,
+      ) ??
+      /\bbill\s+to(?:\s+(?:company|name|section))?\s*[:=-]\s*([A-Za-z][^\n;]{1,120})$/i.exec(clause);
     if (buyerNameM?.[1]) {
-      buyerName = buyerNameM[1].trim();
+      const cleanedBuyer = buyerNameM[1]
+        .trim()
+        .replace(/^from\s+.+?\s+(?:to|with|into)\s+/i, '')
+        .replace(/^(?:to|as|is|=|:|which\s+is|with\s+is|named)\s+/i, '')
+        .replace(/\s+(?:in\s+(?:the\s+)?(?:bill\s+to|billing|quote|quotation)|kar\s+do|kardo|please|pls)$/i, '')
+        .trim();
+      if (cleanedBuyer.length >= 2 && !/^(?:it|this|that|there|here|also|only|too)$/i.test(cleanedBuyer)) {
+        buyerName = cleanedBuyer;
+        continue;
+      }
+    }
+    const contactNameM =
+      /\b(?:change|set|update|add)\s+(?:the\s+)?(?:contact\s+person|contact\s+name|attn\.?)\s*(?:to|as|is|=|:)\s*([A-Za-z][A-Za-z.\s'-]{1,70})$/i.exec(
+        clause,
+      );
+    if (contactNameM?.[1]) {
+      buyerContactName = contactNameM[1].trim();
       continue;
     }
     const buyerEmailM = /\b(?:change|set|update|add)\s+(?:the\s+)?(?:buyer|client)?\s*e-?mail\s*(?:to|is|=|:)\s*([^\s,;]+@[^\s,;]+)/i.exec(clause);

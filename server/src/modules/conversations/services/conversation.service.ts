@@ -73,12 +73,15 @@ import {
   pruneExpiredMemoryState,
 } from './working-context.service.js';
 import { parseCommercialMessage, splitPlainOfferingRequirements } from '../domain/commercial-source-parser.js';
+import { selectEligiblePriceObservations } from '../../pricing/dto/pricing.contracts.js';
 import {
+  isBareAffirmativeReply,
+  isExplicitConfirmPdfCommand,
   parseMissingQuantityReply,
   parseScopedCaseCommand,
   resolveTargetCase,
-  isExplicitConfirmPdfCommand,
   simulateLineQuantityChange,
+  type ScopedQuoteEditPlan,
 } from '../domain/multi-case-router.js';
 import { analyzeRequestedDemand, resolveVariantForDemand } from '../../knowledge/domain/relevance-verifier.js';
 import { convertUnit } from '../../knowledge/domain/measure-registry.js';
@@ -1269,9 +1272,34 @@ export class ConversationService {
       const verifiedCount = actLines.filter(
         (l) => (Boolean(l.entityId) || Boolean(l.unitPrice)) && l.quotedQuantity && Number(l.quotedQuantity) > 0,
       ).length;
+      const bd = (prefetchedActiveReview.buyerDetails ?? {}) as Record<string, string | null | undefined>;
+      const docCfg =
+        ((prefetchedActiveReview.terms as { documentConfig?: { taxOverride?: { enabled?: boolean; label?: string; ratePct?: number } } } | null)
+          ?.documentConfig ?? null);
+      const sellerName = prefetchedActiveReview.sellerProfile?.legalName ?? null;
       const ctxParts = [
-        `Active quotation review open: ${prefetchedActiveReview.buyerName ?? 'Unnamed buyer'} (rev r${prefetchedActiveReview.revision}, ${verifiedCount}/${actLines.length} verified priced line(s)).`,
-      ];
+        `Active quotation review open (rev r${prefetchedActiveReview.revision}, ${verifiedCount}/${actLines.length} verified priced line(s)).`,
+        sellerName ? `Seller (our company): "${sellerName}".` : null,
+        `Bill To / Buyer Company Name: ${prefetchedActiveReview.buyerName ? `"${prefetchedActiveReview.buyerName}"` : '(NOT SET YET)'}.`,
+        bd.contactName ? `Contact Person: "${bd.contactName}".` : null,
+        bd.address ? `Billing Address: "${bd.address}".` : null,
+        bd.shipToAddress ? `Delivery / Ship-To Address: "${bd.shipToAddress}".` : null,
+        bd.phone ? `Buyer Phone: "${bd.phone}".` : null,
+        bd.email ? `Buyer Email: "${bd.email}".` : null,
+        bd.taxId ? `Buyer GSTIN/Tax ID: "${bd.taxId}".` : null,
+        docCfg?.taxOverride?.enabled
+          ? `Tax: ${docCfg.taxOverride.label || 'GST'} ${docCfg.taxOverride.ratePct ?? 0}%.`
+          : prefetchedActiveReview.totals?.taxConfirmed
+            ? `Tax: ${prefetchedActiveReview.totals.taxLabel ?? 'Configured'}.`
+            : 'Tax: not applied (before tax).',
+        `Active line items (1-based displayed order): ${actLines
+          .slice(0, 15)
+          .map(
+            (l, i) =>
+              `#${i + 1} ${l.itemTitle ?? l.requirementText}${l.itemCode ? ` [${l.itemCode}]` : ''} qty=${l.quotedQuantity ?? 'missing'} rate=${l.unitPrice ?? 'unpriced'} disc=${l.discountPct ?? 0}%`,
+          )
+          .join('; ')}.`,
+      ].filter(Boolean) as string[];
       if (unmatched.length > 0) {
         ctxParts.push(
           `Unmatched/missing item(s) awaiting user decision (add price/specs, quote-only, or skip): ${unmatched
@@ -1285,7 +1313,13 @@ export class ConversationService {
         );
       }
       if (unmatched.length === 0 && missingQty.length === 0 && actLines.length > 0) {
-        ctxParts.push('All lines are verified and ready for preview confirmation or further edits.');
+        ctxParts.push('All lines are verified and ready for preview edits or confirmation.');
+      }
+      const otherCases = (ctx.memory.cases ?? []).filter((c) => c.reviewId && c.reviewId !== prefetchedActiveReview.id);
+      if (otherCases.length > 0) {
+        ctxParts.push(
+          `Other earlier quotation cases preserved in this thread: ${otherCases.map((c) => `"${c.label}"`).join(', ')}.`,
+        );
       }
       activeReviewContext = ctxParts.join(' ');
     }
@@ -1347,14 +1381,22 @@ export class ConversationService {
       );
       if (existingIdx >= 0) {
         const prev = nextCases[existingIdx];
+        const nextBuyerName = input.buyerName ?? prev.buyerName;
+        const nextBuyerCity = input.buyerCity ?? prev.buyerCity;
+        const nextLabel = nextBuyerName
+          ? nextBuyerCity
+            ? `${nextBuyerName} (${nextBuyerCity})`
+            : nextBuyerName
+          : prev.label;
         const updated: ThreadCasePointer = {
           ...prev,
           workflowId: input.workflowId || prev.workflowId,
           reviewId: input.reviewId ?? prev.reviewId,
           rfqJobId: input.rfqJobId ?? prev.rfqJobId,
           draftCode: input.draftCode ?? prev.draftCode,
-          buyerName: input.buyerName ?? prev.buyerName,
-          buyerCity: input.buyerCity ?? prev.buyerCity,
+          buyerName: nextBuyerName,
+          buyerCity: nextBuyerCity,
+          label: nextLabel,
           billingAddress: input.billingAddress ?? prev.billingAddress,
           deliveryAddress: input.deliveryAddress ?? prev.deliveryAddress,
           status: input.status,
@@ -1483,9 +1525,236 @@ export class ConversationService {
         if (targetRev && targetRev.status !== 'CANCELLED') {
           const activeUnexcluded = targetRev.lines.filter((l) => !l.excluded);
           const missingQtyLines = activeUnexcluded.filter((l) => !l.quotedQuantity || Number(l.quotedQuantity) <= 0);
-          const scopedPlan = parseScopedCaseCommand(ctx.message, targetRev, targetCase.lastEditedLineId ?? null);
+          let scopedPlan: ScopedQuoteEditPlan = parseScopedCaseCommand(
+            ctx.message,
+            targetRev,
+            targetCase.lastEditedLineId ?? null,
+          );
 
-          if (scopedPlan.kind === 'status_query') {
+          // Unified Context-Aware AI #1 Active-Quote Orchestrator:
+          // When deterministic fast-path didn't match an active-quote command and OpenAI is enabled,
+          // let AI #1 read the FULL recent conversation history + live active quotation snapshot +
+          // isolated workspace knowledge profile to handle indirect human edits (e.g. "You didn't add
+          // company name", "No i mean add it into billing address", "yes" confirming a proposed edit)
+          // while cleanly letting non-quote questions (company info, policies, catalog, emails, new quotes) pass through!
+          if (
+            scopedPlan.kind === 'none' &&
+            activeReviewContext &&
+            this.parser.isModelPlannerEnabled &&
+            typeof this.parser.planActiveQuoteFollowupWithAi === 'function' &&
+            !isFreshNewQuoteCreation
+          ) {
+            const aiTimeout = budget.childTimeoutMs(5_500, 800);
+            if (aiTimeout !== null) {
+              try {
+                const aiPlan = await telemetry.measure('active_quote_ai_orchestrator', () =>
+                  this.parser.planActiveQuoteFollowupWithAi(ctx.message, ctx.memory, {
+                    activeReviewContext: activeReviewContext!,
+                    workspaceKnowledgeSummary,
+                    timeoutMs: aiTimeout,
+                    signal: budget.signal,
+                    telemetry,
+                  }),
+                );
+                if (aiPlan) {
+                  if (aiPlan.action === 'quote_drop_unresolved') {
+                    scopedPlan = { kind: 'drop_unresolved_and_finalize', quantityEdits: [], removals: [] };
+                  } else if (aiPlan.action === 'quote_confirm_pdf') {
+                    scopedPlan = { kind: 'confirm_preview', quantityEdits: [], removals: [] };
+                  } else if (aiPlan.action === 'quote_status_or_math') {
+                    scopedPlan = { kind: 'status_query', quantityEdits: [], removals: [] };
+                  } else if (aiPlan.action === 'quote_reply' && aiPlan.replyMessage?.trim()) {
+                    preHandledDirectText = aiPlan.replyMessage.trim();
+                    const gapNow = deriveQuoteGapModel(targetRev);
+                    if (gapNow.canGenerate) {
+                      preHandledActiveReviewId = targetRev.id;
+                      preHandledWorkflow = await this.workflows.computeContractForReview(
+                        ws,
+                        ctx.threadId,
+                        targetRev.id,
+                        scope.effectiveAudience,
+                        scope.capabilities,
+                        { turnId: ctx.turnId, prefetchedReview: targetRev },
+                      );
+                    }
+                  } else if (aiPlan.action === 'clarify_needed' && aiPlan.clarificationMessage?.trim()) {
+                    preHandledDirectText = aiPlan.clarificationMessage.trim();
+                  } else if (aiPlan.action === 'quote_edit') {
+                    const resolveLineFromAi = (ord: number | null, hint: string | null) => {
+                      if (ord && Number.isInteger(ord) && ord >= 1) {
+                        return activeUnexcluded[ord - 1] ?? activeUnexcluded.find((l) => l.ordinal === ord) ?? null;
+                      }
+                      if (hint?.trim()) {
+                        const needle = hint.trim().toLowerCase();
+                        return (
+                          activeUnexcluded.find(
+                            (l) =>
+                              (l.itemCode && l.itemCode.toLowerCase() === needle) ||
+                              (l.itemTitle && l.itemTitle.toLowerCase().includes(needle)) ||
+                              l.requirementText.toLowerCase().includes(needle),
+                          ) ?? null
+                        );
+                      }
+                      return null;
+                    };
+                    const aiQtyEdits: ScopedQuoteEditPlan['quantityEdits'] = [];
+                    for (const qe of aiPlan.lineQuantityEdits ?? []) {
+                      const hit = resolveLineFromAi(qe.lineOrdinal, qe.itemHint);
+                      if (hit && qe.newQuantity && Number(qe.newQuantity) > 0) {
+                        aiQtyEdits.push({
+                          lineId: hit.id,
+                          ordinal: hit.ordinal,
+                          label: hit.itemTitle || hit.requirementText,
+                          mode: 'set',
+                          value: qe.newQuantity.replace(/,/g, '').trim(),
+                          previousQty: hit.quotedQuantity,
+                        });
+                      }
+                    }
+                    const aiPriceEdits: NonNullable<ScopedQuoteEditPlan['priceEdits']> = [];
+                    for (const pe of aiPlan.linePriceEdits ?? []) {
+                      const hit = resolveLineFromAi(pe.lineOrdinal, pe.itemHint);
+                      if (hit && pe.newUnitPrice && Number(pe.newUnitPrice.replace(/,/g, '')) >= 0) {
+                        aiPriceEdits.push({
+                          lineId: hit.id,
+                          ordinal: hit.ordinal,
+                          label: hit.itemTitle || hit.requirementText,
+                          unitPrice: pe.newUnitPrice.replace(/,/g, '').trim(),
+                        });
+                      }
+                    }
+                    const aiRemovals: ScopedQuoteEditPlan['removals'] = [];
+                    for (const rm of aiPlan.removeLines ?? []) {
+                      const hit = resolveLineFromAi(rm.lineOrdinal, rm.itemHint);
+                      if (hit) {
+                        aiRemovals.push({
+                          lineId: hit.id,
+                          ordinal: hit.ordinal,
+                          label: hit.itemTitle || hit.requirementText,
+                        });
+                      }
+                    }
+                    const aiHiddenPatch: Record<string, boolean> = {};
+                    for (const s of aiPlan.hideSections ?? []) aiHiddenPatch[s] = true;
+                    for (const s of aiPlan.showSections ?? []) aiHiddenPatch[s] = false;
+                    const aiCustomFields = (aiPlan.customFieldsToAdd ?? [])
+                      .filter((f) => f.label.trim() && f.value.trim())
+                      .map((f, idx) => ({
+                        id: `cf_${Date.now()}_${idx + 1}`,
+                        label: f.label.trim(),
+                        value: f.value.trim(),
+                        placement: f.placement,
+                      }));
+                    const aiTaxOverride =
+                      aiPlan.taxEnabled !== null
+                        ? {
+                            enabled: aiPlan.taxEnabled,
+                            label:
+                              aiPlan.taxLabel?.trim() ||
+                              (aiPlan.taxEnabled ? `GST (${aiPlan.taxRatePct ?? 18}%)` : 'Tax excluded'),
+                            ratePct: aiPlan.taxEnabled ? (aiPlan.taxRatePct ?? 18) : 0,
+                            inclusive: Boolean(aiPlan.taxInclusive),
+                          }
+                        : null;
+                    const aiFreight = aiPlan.freightMode
+                      ? {
+                          mode: aiPlan.freightMode,
+                          amount: aiPlan.freightAmount?.replace(/,/g, '').trim() || '0',
+                        }
+                      : null;
+
+                    const hasAiField =
+                      aiQtyEdits.length > 0 ||
+                      aiPriceEdits.length > 0 ||
+                      aiRemovals.length > 0 ||
+                      Boolean(aiPlan.buyerName?.trim()) ||
+                      Boolean(aiPlan.buyerContactName?.trim()) ||
+                      Boolean(aiPlan.buyerPhone?.trim()) ||
+                      Boolean(aiPlan.buyerEmail?.trim()) ||
+                      Boolean(aiPlan.buyerAddress?.trim()) ||
+                      Boolean(aiPlan.buyerShipToAddress?.trim()) ||
+                      Boolean(aiPlan.buyerTaxId?.trim()) ||
+                      aiPlan.discountPct !== null ||
+                      Boolean(aiPlan.discountScope) ||
+                      Boolean(aiTaxOverride) ||
+                      Boolean(aiFreight) ||
+                      Boolean(aiPlan.paymentTerms?.trim()) ||
+                      aiPlan.validityDays !== null ||
+                      Boolean(aiPlan.deliveryTerms?.trim()) ||
+                      Boolean(aiPlan.warrantyTerms?.trim()) ||
+                      Boolean(aiPlan.notes?.trim()) ||
+                      Boolean(aiPlan.documentTitle?.trim()) ||
+                      Boolean(aiPlan.greetingText?.trim()) ||
+                      aiCustomFields.length > 0 ||
+                      Object.keys(aiHiddenPatch).length > 0;
+
+                    if (hasAiField) {
+                      scopedPlan = {
+                        kind: 'scoped_edit',
+                        quantityEdits: aiQtyEdits,
+                        priceEdits: aiPriceEdits.length > 0 ? aiPriceEdits : undefined,
+                        removals: aiRemovals,
+                        buyerName: aiPlan.buyerName?.trim() || null,
+                        buyerContactName: aiPlan.buyerContactName?.trim() || null,
+                        buyerPhone: aiPlan.buyerPhone?.trim() || null,
+                        buyerEmail: aiPlan.buyerEmail?.trim().toLowerCase() || null,
+                        billingAddress: aiPlan.buyerAddress?.trim() || null,
+                        deliveryAddress: aiPlan.buyerShipToAddress?.trim() || null,
+                        buyerTaxId: aiPlan.buyerTaxId?.trim().toUpperCase() || null,
+                        discountScope: aiPlan.discountScope ?? null,
+                        discountPct: aiPlan.discountPct ?? null,
+                        taxOverride: aiTaxOverride,
+                        freightCharge: aiFreight,
+                        paymentTerms: aiPlan.paymentTerms?.trim() || null,
+                        validityDays: aiPlan.validityDays ?? null,
+                        deliveryTerms: aiPlan.deliveryTerms?.trim() || null,
+                        warrantyTerms: aiPlan.warrantyTerms?.trim() || null,
+                        notes: aiPlan.notes?.trim() || null,
+                        documentTitle: aiPlan.documentTitle?.trim() || null,
+                        greetingText: aiPlan.greetingText?.trim() || null,
+                        customFieldsToAdd: aiCustomFields.length > 0 ? aiCustomFields : undefined,
+                        hiddenSectionsPatch: Object.keys(aiHiddenPatch).length > 0 ? aiHiddenPatch : undefined,
+                      };
+                    }
+                  }
+                }
+              } catch (err) {
+                this.logger.warn(
+                  { err: err instanceof Error ? err.message : 'unknown' },
+                  'Active-quote AI orchestrator skipped; continuing standard pipeline',
+                );
+              }
+            }
+          }
+
+          // Offline / deterministic fallback for bare affirmative ("yes", "haan", "go ahead") on an open quotation:
+          // NEVER fall through to catalog search for "yes"!
+          if (
+            preHandledDirectText === null &&
+            scopedPlan.kind === 'none' &&
+            missingQtyLines.length === 0 &&
+            isBareAffirmativeReply(ctx.message)
+          ) {
+            const gapNow = deriveQuoteGapModel(targetRev);
+            if (gapNow.canGenerate) {
+              preHandledActiveReviewId = targetRev.id;
+              preHandledWorkflow = await this.workflows.computeContractForReview(
+                ws,
+                ctx.threadId,
+                targetRev.id,
+                scope.effectiveAudience,
+                scope.capabilities,
+                { turnId: ctx.turnId, prefetchedReview: targetRev },
+              );
+              preHandledDirectText = `Your draft quotation preview for **${targetRev.buyerName ?? targetCase.label}** is ready below — click **Open** to review/edit any field, tell me what to change, or click **Confirm** to generate your downloadable PDF.`;
+            } else {
+              preHandledDirectText = `Got it — what update would you like me to apply to **${targetRev.buyerName ?? targetCase.label}**?`;
+            }
+          }
+
+          if (preHandledDirectText !== null) {
+            // Handled directly by AI clarification or contextual affirmative fallback above
+          } else if (scopedPlan.kind === 'status_query') {
             // Read-only status or net-total query: ZERO DB writes, ZERO focus steal!
             const cur = targetRev.totals?.currency ?? 'INR';
             const netAmt = targetRev.totals?.grandTotal ?? targetRev.totals?.subtotal ?? null;
@@ -2764,17 +3033,274 @@ export class ConversationService {
       );
     };
 
-    const MAX_REQ_CONCURRENCY = 8;
+    const MAX_REQ_CONCURRENCY = 3;
     if (preHandledDirectText === null) {
       const settled = new Array<RequirementExecutionResult>(requirements.length);
-      let nextReqIdx = 0;
-      const workerCount = Math.min(MAX_REQ_CONCURRENCY, Math.max(1, requirements.length));
+
+      // Single-transaction batched SKU pre-resolver for multi-SKU quote turns:
+      // Resolves 2..N SKUs (including exact, separator-normalized, OCR O<->0/I<->1,
+      // zero-padding, and unambiguous single-char typos) in ONE DB transaction instead
+      // of 3*N parallel transactions — preventing Supabase pool saturation (EMAXCONNSESSION)
+      // while cutting multi-SKU latency drastically!
+      const bulkSkuIndices: number[] = [];
+      if (
+        ctx.options?.simulateRequirementFailureIndex === undefined &&
+        !ctx.onlyRequirementIds &&
+        typeof this.retrieval.bulkLookup === 'function'
+      ) {
+        for (let i = 0; i < requirements.length; i += 1) {
+          const r = requirements[i];
+          if (
+            r.intent === 'quote_workflow' &&
+            r.structuredSelection &&
+            r.entityRefs.length === 1 &&
+            r.entityRefs[0].kind === 'sku_or_code' &&
+            !r.entityRefs[0].resolvedEntityId
+          ) {
+            bulkSkuIndices.push(i);
+          }
+        }
+      }
+
+      if (bulkSkuIndices.length >= 2) {
+        const bulkStarted = Date.now();
+        try {
+          const bulkRes = await this.retrieval.bulkLookup(ws, {
+            items: bulkSkuIndices.map((idx) => {
+              const r = requirements[idx];
+              return {
+                ref: r.id,
+                query: r.entityRefs[0].raw,
+                description: r.rawText,
+                quantity: r.quantity ?? undefined,
+              };
+            }),
+            projection: scope.effectiveAudience,
+          });
+          const bulkDur = Date.now() - bulkStarted;
+          const asOfMs = new Date(scope.currentTime).getTime();
+
+          for (let bi = 0; bi < bulkSkuIndices.length; bi += 1) {
+            const reqIdx = bulkSkuIndices[bi];
+            const req = requirements[reqIdx];
+            const hit = bulkRes?.results?.[bi];
+            if (!hit) continue;
+
+            if (hit.status === 'matched') {
+              const eKind =
+                (hit.entity as { entityKind?: string }).entityKind ?? 'product_variant';
+              const priceOutcome = selectEligiblePriceObservations(
+                hit.prices.map((p) => ({
+                  valueState: p.state,
+                  amount: p.amount,
+                  currency: p.currency,
+                  basis: p.basis,
+                  priceListScope: p.scope,
+                  minQuantity: p.minQuantity,
+                  validFrom: p.validFrom ?? null,
+                  validTo: p.validTo ?? null,
+                  observedAt: p.observedAt ?? null,
+                  evidenceId: p.evidenceId,
+                })),
+                {
+                  asOfMs,
+                  requestedQty: req.quantity ? new Decimal(req.quantity) : null,
+                  buyerScope: req.buyerScope ?? null,
+                },
+              );
+              const supportedClaims: Claim[] = [];
+              const conditionalClaims: Claim[] = [];
+              const gaps: TurnGap[] = [];
+              const displayedItems: Omit<DisplayedItemMemory, 'ordinal' | 'turnId'>[] = [];
+              const correctionNote = (hit as { correctionReason?: string | null }).correctionReason ?? null;
+
+              if (priceOutcome.status === 'resolved') {
+                const chosenP = priceOutcome.chosen;
+                const amount = priceOutcome.effectiveAmount;
+                supportedClaims.push({
+                  requirementId: req.id,
+                  subjectId: hit.entity.entityId,
+                  subjectCode: hit.entity.code,
+                  subjectTitle: hit.entity.title,
+                  entityKind: eKind,
+                  field: eKind === 'service_offering' ? 'service_rate' : 'price',
+                  typedValue: formatBriefMoney(amount, chosenP.currency ?? 'INR'),
+                  unit: chosenP.basis,
+                  currency: chosenP.currency,
+                  basis: chosenP.basis,
+                  verdict: 'supported',
+                  reason: correctionNote ?? (chosenP.priceListScope ? `Price list: ${chosenP.priceListScope}` : null),
+                  evidenceRefs: [
+                    {
+                      evidenceId: chosenP.evidenceId,
+                      entityId: hit.entity.entityId,
+                      sourceId: null,
+                      sourceVersionId: null,
+                      factId: null,
+                      locator: null,
+                      observedAt: chosenP.observedAt,
+                      visibility: 'buyer_facing',
+                    },
+                  ],
+                });
+                if (isSelectableCatalogKind(eKind)) {
+                  displayedItems.push({
+                    entityId: hit.entity.entityId,
+                    entityKind: eKind,
+                    code: hit.entity.code,
+                    title: hit.entity.title,
+                    priceAmount: amount,
+                    currency: chosenP.currency,
+                    basis: chosenP.basis,
+                  });
+                }
+              } else {
+                gaps.push({
+                  requirementId: req.id,
+                  kind:
+                    priceOutcome.status === 'stale'
+                      ? 'stale_data'
+                      : priceOutcome.status === 'conflicting'
+                        ? 'conflicting_evidence'
+                        : 'identity_found_fact_missing',
+                  message: `${hit.entity.code} (${hit.entity.title}): price requires confirmation before quoting.`,
+                  retryable: false,
+                });
+                if (isSelectableCatalogKind(eKind)) {
+                  displayedItems.push({
+                    entityId: hit.entity.entityId,
+                    entityKind: eKind,
+                    code: hit.entity.code,
+                    title: hit.entity.title,
+                  });
+                }
+              }
+
+              if (req.quantity && hit.stockStatus === 'unknown') {
+                gaps.push({
+                  requirementId: req.id,
+                  kind: 'identity_found_fact_missing',
+                  message: `${hit.entity.code}: No quantity was reported for this item.`,
+                  retryable: false,
+                });
+              }
+
+              settled[reqIdx] = {
+                requirement: req,
+                status:
+                  supportedClaims.length > 0 && gaps.length === 0
+                    ? 'verified'
+                    : supportedClaims.length > 0 || conditionalClaims.length > 0
+                      ? 'partial'
+                      : 'unverified',
+                branchOutcomes: [
+                  {
+                    requirementId: req.id,
+                    route: 'exact',
+                    status: 'ok',
+                    candidates: 1,
+                    coverage: 'complete',
+                    duration: bulkDur,
+                    safeError: null,
+                  },
+                ],
+                supportedClaims,
+                conditionalClaims,
+                gaps,
+                clarification: null,
+                actions: [],
+                displayedItems,
+                sourceVersions: [],
+                recoveryReason: hit.via === 'corrected' ? 'identifier_typo_corrected' : null,
+              };
+            } else if (hit.status === 'ambiguous') {
+              const candList = hit.candidates.slice(0, 5);
+              const clarif = `Multiple close catalog codes matched "${req.entityRefs[0].raw}": ${candList.map((c) => `${c.code} (${c.title})`).join(', ')}.`;
+              settled[reqIdx] = {
+                requirement: req,
+                status: 'partial',
+                branchOutcomes: [
+                  {
+                    requirementId: req.id,
+                    route: 'exact',
+                    status: 'ok',
+                    candidates: candList.length,
+                    coverage: 'complete',
+                    duration: bulkDur,
+                    safeError: null,
+                  },
+                ],
+                supportedClaims: [],
+                conditionalClaims: [],
+                gaps: [
+                  {
+                    requirementId: req.id,
+                    kind: 'ambiguous_identity',
+                    message: clarif,
+                    retryable: false,
+                    candidates: candList,
+                  },
+                ],
+                clarification: clarif,
+                actions: [{ kind: 'clarify', label: 'Choose exact item' }],
+                displayedItems: [],
+                sourceVersions: [],
+                recoveryReason: null,
+              };
+            } else {
+              settled[reqIdx] = {
+                requirement: req,
+                status: 'unverified',
+                branchOutcomes: [
+                  {
+                    requirementId: req.id,
+                    route: 'exact',
+                    status: 'empty',
+                    candidates: 0,
+                    coverage: 'complete',
+                    duration: bulkDur,
+                    safeError: null,
+                  },
+                ],
+                supportedClaims: [],
+                conditionalClaims: [],
+                gaps: [
+                  {
+                    requirementId: req.id,
+                    kind: 'scoped_exact_absence',
+                    message: `No active published record matched "${req.entityRefs[0].raw}" in the ${scope.effectiveAudience} catalog.`,
+                    retryable: false,
+                  },
+                ],
+                clarification: null,
+                actions: [],
+                displayedItems: [],
+                sourceVersions: [],
+                recoveryReason: null,
+              };
+            }
+          }
+        } catch (err) {
+          this.logger.warn(
+            { err: err instanceof Error ? err.message : 'unknown' },
+            'Batched SKU pre-resolver failed; falling back to per-requirement execution',
+          );
+        }
+      }
+
+      const pendingIndices = requirements
+        .map((_, idx) => idx)
+        .filter((idx) => settled[idx] === undefined);
+
+      let nextCursor = 0;
+      const workerCount = Math.min(MAX_REQ_CONCURRENCY, Math.max(1, pendingIndices.length));
       await Promise.all(
         Array.from({ length: workerCount }, async () => {
           while (true) {
-            const i = nextReqIdx;
-            nextReqIdx += 1;
-            if (i >= requirements.length) break;
+            const pos = nextCursor;
+            nextCursor += 1;
+            if (pos >= pendingIndices.length) break;
+            const i = pendingIndices[pos];
             settled[i] = await runRequirement(requirements[i], i);
           }
         }),
@@ -3326,8 +3852,20 @@ export class ConversationService {
         // Keep chat-only flow without mounting manual quantity forms
         directResponseText = `${formatMissingQuantitiesPrompt(review, gapModel, parsed.language)}${placeholderNote}`.trim();
       } else {
+        const ambiguousNotes = reqResults
+          .flatMap((r) => r.gaps.filter((g) => g.kind === 'ambiguous_identity').map((g) => g.message))
+          .filter(Boolean);
+        const branchErrorNotes = reqResults
+          .flatMap((r) => r.gaps.filter((g) => g.kind === 'branch_error').map((g) => g.message))
+          .filter(Boolean);
         const nextStepQuestion = hasCommercialBlockers
-          ? `Before generating a PDF, please resolve: ${blockingDecisions.map((b) => b.message).join(' ')}`
+          ? [
+              ...ambiguousNotes,
+              ...branchErrorNotes,
+              `Before generating a PDF, please resolve: ${blockingDecisions.map((b) => b.message).join(' ')}`,
+            ]
+              .filter(Boolean)
+              .join(' ')
           : workflowContract.state === 'needs_quantities'
             ? combinedTotal
               ? `You asked for ${combinedTotal.total}${combinedTotal.unit ? ` ${combinedTotal.unit}` : ''} total across ${combinedTotal.skus.join(' and ')}. How many of each would you like to quote?`
@@ -4115,7 +4653,7 @@ export class ConversationService {
                 workflowContract = directDraftRes.workflow;
                 directResponseText = directDraftRes.summaryText;
               } else {
-                directResponseText = `Saved client details${updated.buyerName ? ` for **${updated.buyerName}**` : ''}. Your quotation is ready — select **Generate Quotation PDF** below when you're ready.`;
+                directResponseText = `Saved client details${updated.buyerName ? ` for **${updated.buyerName}**` : ''}. Click **Open** below to preview or edit any field, send changes in chat, or click **Confirm** to generate your downloadable PDF.`;
               }
             } else {
               directResponseText = `Saved client details${updated.buyerName ? ` for **${updated.buyerName}**` : ''}. Continue with the remaining step below.`;
@@ -4963,11 +5501,11 @@ export class ConversationService {
     };
 
     const nextRecentTurns = [
-      ...(ctx.memory.recentTurns ?? []).slice(-3),
+      ...(ctx.memory.recentTurns ?? []).slice(-5),
       {
         turnId: ctx.turnId,
         task: turnResult.task,
-        messageText: ctx.message.slice(0, 300),
+        messageText: ctx.message.slice(0, 320),
         answerSummary: summarizeAnswerForMemory(rendered.answerText),
         language: parsed.language,
         sourceAt: anchorNowIso,

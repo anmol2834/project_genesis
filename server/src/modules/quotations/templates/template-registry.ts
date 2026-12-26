@@ -537,11 +537,20 @@ export function selectQuoteTemplate(
       ),
     ) || Boolean(doc.totals.refundableDepositTotal && Number(doc.totals.refundableDepositTotal) > 0);
 
-  const hasRecurring = lines.some((l) =>
-    /\b(month|monthly|quarter|quarterly|annual|annually|yearly|year|subscri(?:ption|be)|retainer|saas|per\s+seat|per\s+user|license|licence)\b/i.test(
-      `${normTokens(l.billingBasis)} ${normTokens(l.unit)} ${normTokens(l.itemTitle)}`,
-    ),
-  );
+  // Only classify as SaaS/Recurring when billing cadence (monthly/annual/seat/user) appears in billingBasis or unit,
+  // OR explicit subscription/retainer/license wording appears in title — NEVER trigger on hardware titles like "(Warranty: 1 Year)"!
+  const hasRecurring = lines.some((l) => {
+    const basisAndUnit = `${normTokens(l.billingBasis)} ${normTokens(l.unit)}`;
+    const titleWithoutWarranty = normTokens(l.itemTitle).replace(/\b\d+\s*(?:year|yr|month|mo)s?\s*warrant(?:y|ies)\b|\bwarrant(?:y|ies)\s*[:=-]?\s*\d+\s*(?:year|yr|month|mo)s?\b/gi, '');
+    return (
+      /\b(month|monthly|quarter|quarterly|annual|annually|yearly|per\s+year|per\s+month|per\s+seat|per\s+user|subscri(?:ption|be)|retainer|saas|license|licence)\b/i.test(
+        basisAndUnit,
+      ) ||
+      /\b(monthly\s+plan|annual\s+plan|subscri(?:ption|be)|retainer|saas\s+plan|per\s+seat|per\s+user|software\s+licen[cs]e)\b/i.test(
+        titleWithoutWarranty,
+      )
+    );
+  });
 
   const hasAmc =
     lines.some((l) =>

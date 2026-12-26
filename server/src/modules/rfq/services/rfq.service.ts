@@ -1018,10 +1018,11 @@ export class RfqService {
       // Cumulative demand tracker across repeated SKU lines in the same RFQ job
       const cumulativeDemand = new Map<string, Decimal>();
 
-      // Phase 1: Bulk exact + batched fuzzy lookup across ALL pending lines (NO 500-row cap!)
+      // Phase 1: Bulk exact + fault-tolerant code typo/OCR lookup across ALL pending lines (NO 500-row cap!)
       const bulkItems = pendingLines.map((l) => ({
         ref: l.line_key,
         query: l.extracted_code || l.extracted_description,
+        description: l.extracted_description,
         quantity: l.quantity ?? undefined,
       }));
 
@@ -1115,10 +1116,13 @@ export class RfqService {
                 })
               : null;
 
+          const correctedFrom = (hit as { correctedFrom?: string | null }).correctedFrom ?? null;
+          const correctionReason = (hit as { correctionReason?: string | null }).correctionReason ?? null;
+
           phase1Updates.push({
             rfq_line_id: line.line_id,
             status: isClarification ? 'clarification_needed' : 'verified',
-            route_used: hit.via === 'exact' ? 'exact_bulk' : 'fuzzy_bulk',
+            route_used: hit.via === 'exact' ? 'exact_bulk' : hit.via === 'corrected' ? 'fuzzy_code_corrected' : 'fuzzy_bulk',
             candidate_entity_id: hit.entity.entityId,
             candidate_code: hit.entity.code,
             candidate_title: hit.entity.title,
@@ -1136,6 +1140,7 @@ export class RfqService {
               shortfallQuantity: stockEval.shortfall,
               stockKind: hit.stock?.kind ?? null,
               stockStatus: effectiveStockStatus,
+              ...(correctedFrom ? { correctedFrom, correctionReason } : {}),
             },
             verdict:
               missingData.length === 0

@@ -291,7 +291,8 @@ export function QuotePreviewEditorModal({
     } else if (rev.totals?.taxConfirmed && rev.totals?.taxRate) {
       setTaxEnabled(true);
       setTaxLabel(rev.totals.taxLabel || "GST");
-      setTaxRatePct(String(rev.totals.taxRate));
+      const rawRateNum = parseNum(rev.totals.taxRate);
+      setTaxRatePct(String(rawRateNum > 0 && rawRateNum <= 1 ? Math.round(rawRateNum * 10000) / 100 : rawRateNum));
       setTaxInclusive(Boolean(rev.totals.taxInclusive));
     } else {
       setTaxEnabled(false);

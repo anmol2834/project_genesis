@@ -101,6 +101,45 @@ export class DatabaseService implements OnApplicationBootstrap, OnModuleDestroy 
   }
 
   /**
+   * Detects transient PostgreSQL / PgBouncer / Supabase pooler connection-layer errors
+   * where retrying the transaction safely recovers without risking duplicate side effects.
+   */
+  private isTransientConnectionError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const e = err as { code?: string; message?: string; cause?: unknown };
+    const code = e.code ?? (e.cause && typeof e.cause === 'object' ? (e.cause as { code?: string }).code : undefined);
+    const msg = `${e.message ?? ''} ${e.cause && typeof e.cause === 'object' ? String((e.cause as { message?: string }).message ?? '') : ''}`;
+    if (code === '53300' || code === '53400' || code === '08003' || code === '08006' || code === '08001' || code === '57P01' || code === '57P03') {
+      return true;
+    }
+    return /(?:EMAXCONNSESSION|max\s+clients\s+reached|too\s+many\s+clients|remaining\s+connection\s+slots|connection\s+terminated\s+unexpectedly|client\s+has\s+encountered\s+a\s+connection\s+error|ECONNRESET|ETIMEDOUT|timeout\s+exceeded\s+when\s+trying\s+to\s+connect)/i.test(
+      msg,
+    );
+  }
+
+  private async withTransientRetry<T>(op: () => Promise<T>): Promise<T> {
+    const maxAttempts = 3;
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        return await op();
+      } catch (err) {
+        lastErr = err;
+        if (attempt >= maxAttempts || !this.isTransientConnectionError(err)) {
+          throw err;
+        }
+        const delayMs = attempt * 180 + Math.floor(Math.random() * 120);
+        this.logger.warn(
+          { attempt, maxAttempts, delayMs, err: err instanceof Error ? err.message : 'unknown' },
+          'Transient PostgreSQL connection/pooler error; retrying transaction',
+        );
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs));
+      }
+    }
+    throw lastErr;
+  }
+
+  /**
    * Runs `fn` in one transaction on one pooled connection with the workspace
    * (and optionally the acting user) bound for RLS.
    */
@@ -109,21 +148,21 @@ export class DatabaseService implements OnApplicationBootstrap, OnModuleDestroy 
     fn: (tx: AppDatabase) => Promise<T>,
     options: { userId?: string } = {},
   ): Promise<T> {
-    return withWorkspaceContext(this.getDb(), workspaceId, fn, options);
+    return this.withTransientRetry(() => withWorkspaceContext(this.getDb(), workspaceId, fn, options));
   }
 
   async withUserContext<T>(
     userId: string,
     fn: (tx: AppDatabase) => Promise<T>,
   ): Promise<T> {
-    return withDbContext(this.getDb(), { userId }, fn);
+    return this.withTransientRetry(() => withDbContext(this.getDb(), { userId }, fn));
   }
 
   async withContext<T>(
     context: RequestDbContext,
     fn: (tx: AppDatabase) => Promise<T>,
   ): Promise<T> {
-    return withDbContext(this.getDb(), context, fn);
+    return this.withTransientRetry(() => withDbContext(this.getDb(), context, fn));
   }
 
   async ping(timeoutMs = 1500): Promise<void> {

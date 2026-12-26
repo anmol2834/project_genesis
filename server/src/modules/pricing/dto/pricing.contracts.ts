@@ -498,7 +498,9 @@ export function computeCommercialTotals(
     };
   }
 
-  const rate = new Decimal(tax.defaultRate);
+  const rawRate = new Decimal(tax.defaultRate);
+  // Normalize percentage inputs (e.g. "18" -> 0.18) while keeping canonical fractions ("0.18" -> 0.18)
+  const rate = rawRate.gt(1) ? rawRate.div(100) : rawRate;
   const taxableBase = freightTaxable && !freightUnresolved ? subtotal.plus(freightDec) : subtotal;
   const nonTaxableFreight = !freightTaxable && !freightUnresolved ? freightDec : new Decimal(0);
   let taxAmount: Decimal;

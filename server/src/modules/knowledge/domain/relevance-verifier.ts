@@ -11,6 +11,12 @@
  * Never hardcodes tenant names, SKUs, prices, or catalogue rows.
  */
 import { inferOfferingRole, type CapabilityRole } from '../services/knowledge-capability.service.js';
+import {
+  fuzzyTokenGroupMatches,
+  hasFuzzyQualifierToken,
+  isTypoMatchWord,
+  normalizeCompoundWords,
+} from './identifier-fuzzy.js';
 
 export type RequestedOfferingRole =
   | 'complete_equipment'
@@ -117,10 +123,29 @@ const SYNONYM_GROUPS: ReadonlyArray<readonly string[]> = [
 ];
 
 const SYNONYM_LOOKUP = new Map<string, string[]>();
+const SYNONYM_BY_FIRST_CHAR = new Map<string, Array<[string, string[]]>>();
 for (const grp of SYNONYM_GROUPS) {
+  const arr = [...grp];
   for (const w of grp) {
-    SYNONYM_LOOKUP.set(w, [...grp]);
+    SYNONYM_LOOKUP.set(w, arr);
+    if (w.length >= 4) {
+      const bucket = SYNONYM_BY_FIRST_CHAR.get(w[0]) ?? [];
+      bucket.push([w, arr]);
+      SYNONYM_BY_FIRST_CHAR.set(w[0], bucket);
+    }
   }
+}
+
+const FUZZY_QUALIFIERS_BY_FIRST_CHAR = new Map<string, string[]>();
+for (const q of [
+  'automatic', 'manual', 'sensor', 'touchless', 'infrared', 'electric',
+  'stainless', 'steel', 'ceramic', 'plastic', 'brass', 'copper',
+  'mounted', 'commercial', 'industrial', 'brushless', 'handicap',
+  'standard', 'universal', 'slimmest', 'recessed', 'silver', 'chrome', 'bronze',
+]) {
+  const bucket = FUZZY_QUALIFIERS_BY_FIRST_CHAR.get(q[0]) ?? [];
+  bucket.push(q);
+  FUZZY_QUALIFIERS_BY_FIRST_CHAR.set(q[0], bucket);
 }
 
 function singularize(word: string): string {
@@ -150,6 +175,17 @@ function expandTokenGroup(tok: string): string[] {
   if (syn1) syn1.forEach((w) => group.add(w));
   const syn2 = SYNONYM_LOOKUP.get(s);
   if (syn2) syn2.forEach((w) => group.add(w));
+  if (!syn1 && !syn2 && tok.length >= 4 && !/\d/.test(tok)) {
+    const bucket = SYNONYM_BY_FIRST_CHAR.get(tok[0]);
+    if (bucket) {
+      for (const [key, grp] of bucket) {
+        if (isTypoMatchWord(tok, key)) {
+          grp.forEach((w) => group.add(w));
+          break;
+        }
+      }
+    }
+  }
   return [...group];
 }
 
@@ -270,9 +306,20 @@ export function extractCoreLexicalPhrases(rawQuery: string): string[] {
 }
 
 function isQualifierWord(tok: string): boolean {
-  return /^(?:automatic|auto|manual|non|push|press|lever|sensor|touchless|infrared|electric|battery|brush|brushed|brushless|motor|motors|dc|ac|ss|ss304|304|stainless|steel|brass|copper|abs|plastic|ceramic|glass|acrylic|pvd|coated|finish|polished|satin|wall|hung|mounted|mount|counter|table|under|top|deck|pillar|recessed|behind|mirror|commercial|industrial|heavy|low|traffic|duty|high|speed|white|black|silver|gold|bronze|matte|glossy|chrome|rose|grey|gray|compact|mini|large|small|long|short|square|round|curve|curved|neck|shape|shaped|single|double|dual|slim|slimmest|ultra|thin|jet|blade|hrt|jrt|handicap|safety|standard|universal|\d+(?:ml|l|w|kw|mm|cm|m|ft)?)$/i.test(
-    tok,
-  );
+  if (
+    /^(?:automatic|auto|manual|non|push|press|lever|sensor|touchless|infrared|electric|battery|brush|brushed|brushless|motor|motors|dc|ac|ss|ss304|304|stainless|steel|brass|copper|abs|plastic|ceramic|glass|acrylic|pvd|coated|finish|polished|satin|wall|hung|mounted|mount|counter|table|under|top|deck|pillar|recessed|behind|mirror|commercial|industrial|heavy|low|traffic|duty|high|speed|white|black|silver|gold|bronze|matte|glossy|chrome|rose|grey|gray|compact|mini|large|small|long|short|square|round|curve|curved|neck|shape|shaped|single|double|dual|slim|slimmest|ultra|thin|jet|blade|hrt|jrt|handicap|safety|standard|universal|\d+(?:ml|l|w|kw|mm|cm|m|ft)?)$/i.test(
+      tok,
+    )
+  ) {
+    return true;
+  }
+  // Recognize 1-2 char spelling mistakes on common qualifier adjectives so typos like
+  // "stanless", "automatc", "sensr", "manul", "commercal", "toucless" don't pollute head nouns.
+  if (tok.length >= 5 && !/\d/.test(tok)) {
+    const bucket = FUZZY_QUALIFIERS_BY_FIRST_CHAR.get(tok[0]);
+    return bucket ? bucket.some((q) => isTypoMatchWord(tok, q)) : false;
+  }
+  return false;
 }
 
 /**
@@ -280,7 +327,7 @@ function isQualifierWord(tok: string): boolean {
  * mandatory qualifiers, and exclusion guards.
  */
 export function analyzeRequestedDemand(rawQuery: string): AnalyzedDemand {
-  const normalizedQuery = rawQuery.trim().toLowerCase().replace(/\s+/g, ' ');
+  const normalizedQuery = normalizeCompoundWords(rawQuery.trim().toLowerCase()).replace(/\s+/g, ' ');
   const tokens = tokenizeNormalized(normalizedQuery).filter((t) => !STOP_WORDS.has(t));
 
   // Complete-equipment anchor: phrases like "Hand Dryers with Brush Motor" or "Brush-Motor Hand Dryers"
@@ -317,11 +364,16 @@ export function analyzeRequestedDemand(rawQuery: string): AnalyzedDemand {
           ? 'consumable'
           : 'complete_equipment';
 
-  const automaticOrSensor = /\b(?:automatic|auto|sensor|touchless|infrared)\b/i.test(normalizedQuery);
+  const automaticOrSensor =
+    /\b(?:automatic|auto|sensor|touchless|infrared)\b/i.test(normalizedQuery) ||
+    hasFuzzyQualifierToken(tokens, ['automatic', 'sensor', 'touchless', 'infrared']);
   const manualOperation =
-    /\b(?:manual|non[\s-]?automatic|push[\s-]?button|hand[\s-]?press|lever)\b/i.test(normalizedQuery) &&
+    (/\b(?:manual|non[\s-]?automatic|push[\s-]?button|hand[\s-]?press|lever)\b/i.test(normalizedQuery) ||
+      hasFuzzyQualifierToken(tokens, ['manual'])) &&
     !automaticOrSensor;
-  const stainlessSteel = /\b(?:ss|ss[\s-]?304|stainless\s+steel|stainless)\b/i.test(normalizedQuery);
+  const stainlessSteel =
+    /\b(?:ss|ss[\s-]?304|stainless\s+steel|stainless)\b/i.test(normalizedQuery) ||
+    hasFuzzyQualifierToken(tokens, ['stainless']);
   const isSanitaryFixture = /\b(?:basin|basins|closet|commode|wc|urinal|toilet)\b/i.test(normalizedQuery);
   // Strict wall-hung enforcement applies when "wall hung" is asked OR for sanitaryware fixtures
   // (where wall-hung vs floor-standing/table-top is a critical plumbing incompatibility).
@@ -329,7 +381,9 @@ export function analyzeRequestedDemand(rawQuery: string): AnalyzedDemand {
   // and prefer explicit "wall mounted" matches without falsely rejecting titles that omit "wall mounted".
   const wallHung = /\bwall[\s-]?hung\b/i.test(normalizedQuery) || (isSanitaryFixture && /\bwall[\s-]?mounted\b/i.test(normalizedQuery));
   const wallMountedPreferred = /\bwall[\s-]?mounted\b/i.test(normalizedQuery) && !wallHung;
-  const commercialGrade = /\b(?:commercial|industrial|heavy[\s-]?duty|high[\s-]?traffic)\b/i.test(normalizedQuery);
+  const commercialGrade =
+    /\b(?:commercial|industrial|heavy[\s-]?duty|high[\s-]?traffic)\b/i.test(normalizedQuery) ||
+    hasFuzzyQualifierToken(tokens, ['commercial', 'industrial']);
 
   const asksComboPanel = /\b(?:3\s*in\s*1|3-in-1|combined|combo|recessed\s+panel|recessed\s+washroom|cabinet|behind\s+mirror|multi[\s-]?function)\b/i.test(
     normalizedQuery,
@@ -463,7 +517,7 @@ export function verifyCandidateRelevance(
   // under a noisy "Spare Parts" column. Trust `factRole = 'spare_part'` as a hard reject ONLY when
   // the title does NOT explicitly name a complete sellable product free of spare/part/component terms.
   const TITLE_SPARE_OR_COMPONENT_RE =
-    /\b(?:spare|spares|replacement\s+part|part\s+only|motor\s+only|pcb|circuit|board|coil|gasket|o-?ring|seal\s+kit|cartridge|impeller|nozzle|valve\s+only|white\s+body|body\s+for|housing\s+only|binding\s+wire|concealed\s+body|mounting\s+clip|clip\s+for|bracket|adapter|cable|hose|refill|consumable)\b/i;
+    /\b(?:spare|spares|replacement\s+part|part\s+only|motor\s+only|pcb|circuit|board|coil|gasket|o-?ring|seal\s+kit|fitting\s+kit|mounting\s+kit|cartridge|impeller|nozzle|valve\s+only|white\s+body|body\s+for|housing\s+only|binding\s+wire|concealed\s+body|mounting\s+clip|clip\s+for|bracket|adapter|cable|hose|refill|consumable)\b/i;
   const TITLE_COMPLETE_EQUIPMENT_RE =
     /\b(?:hand\s+dryer|soap\s+dispenser|paper\s+dispenser|roll\s+dispenser|towel\s+dispenser|sensor\s+tap|automatic\s+.*tap|faucet|urinal\s+flusher|grab\s+bar|air\s+curtain|air\s+purifier|wash\s+basin|dustbin|waste\s+bin)\b/i;
   const isNoisyErpSpareLabel =
@@ -490,7 +544,7 @@ export function verifyCandidateRelevance(
     }
     // Guard against explicit spare-part / body-only titles even when item_type wasn't populated
     if (
-      /\b(?:spare\s+part|white\s+body\s+for|body\s+for\s+[a-z0-9-]+|binding\s+wire|concealed\s+body|mounting\s+clip|clip\s+for|spare\s+motor|replacement\s+pcb)\b/i.test(
+      /\b(?:spare\s+part|white\s+body\s+for|body\s+for\s+[a-z0-9-]+|binding\s+wire|concealed\s+body|mounting\s+clip|fitting\s+kit|mounting\s+kit|clip\s+for|spare\s+motor|replacement\s+pcb)\b/i.test(
         titleLower,
       )
     ) {
@@ -583,14 +637,16 @@ export function verifyCandidateRelevance(
     }
   }
 
-  // 4) Strict Head-Item Match (every core head concept must be lexically/synonym-proven in title/facts/approved capabilities!)
+  // 4) Strict Head-Item Match (every core head concept must be lexically, synonym-, or typo-proven
+  //    in title/facts/approved capabilities — prevents unrelated products from sneaking in while
+  //    never rejecting genuine pgvector/trigram matches due to human spelling mistakes like "hand dyer" or "soab dispensor"!)
   const hasApprovedSupportingCap = (cand.capabilities ?? []).some((c) => c.polarity === 'supports');
   if (demand.headTokenGroups.length > 0 && !hasApprovedSupportingCap) {
     let matchedHeadGroups = 0;
     let matchedInTitle = 0;
     for (const grp of demand.headTokenGroups) {
-      const inTitle = grp.some((w) => titleTokens.has(w) || titleLower.includes(w));
-      const inAll = inTitle || grp.some((w) => allCandTokens.has(w));
+      const inTitle = fuzzyTokenGroupMatches(grp, titleTokens, titleLower);
+      const inAll = inTitle || fuzzyTokenGroupMatches(grp, allCandTokens, combinedText);
       if (inAll) matchedHeadGroups += 1;
       if (inTitle) matchedInTitle += 1;
     }

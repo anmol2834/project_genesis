@@ -859,6 +859,16 @@ export class ClaimVerifierService {
     let clarification: string | null = null;
 
     if (res.status === 'not_found') {
+      // If the user asked for the price of a descriptive/possibly misspelled product name (not a strict SKU code),
+      // seamlessly fall back to hybrid lexical+pg_trgm+pgvector discovery instead of dead-ending!
+      const isPlainDescriptiveQuery =
+        req.intent === 'price_lookup' &&
+        ref?.kind !== 'sku_or_code' &&
+        !/^[A-Za-z]{2,6}[-_/]?\d{2,}[A-Za-z0-9-]*$/.test(queryText.trim()) &&
+        queryText.trim().length >= 4;
+      if (isPlainDescriptiveQuery) {
+        return await this.verifyDiscovery(scope, req, onProgress);
+      }
       // Exact identifier completed cleanly over active index -> scoped exact absence
       gaps.push({
         requirementId: req.id,
@@ -970,6 +980,13 @@ export class ClaimVerifierService {
       }
     } else {
       const eKind = (res.entity as { entityKind?: string }).entityKind ?? 'product_variant';
+      const correctionNote = (res as { correctionReason?: string | null }).correctionReason ?? null;
+      const baseReason = res.price.lineTotal && res.price.requestedQuantity
+        ? `Line total for ${res.price.requestedQuantity} units: ${formatMoney(res.price.lineTotal, res.price.currency)}`
+        : res.price.scope
+          ? `Price list: ${res.price.scope}`
+          : null;
+      const combinedReason = [correctionNote, baseReason].filter(Boolean).join(' · ') || null;
       supportedClaims.push({
         requirementId: req.id,
         subjectId: res.entity.entityId,
@@ -982,11 +999,7 @@ export class ClaimVerifierService {
         currency: res.price.currency,
         basis: res.price.basis,
         verdict: 'supported',
-        reason: res.price.lineTotal && res.price.requestedQuantity
-          ? `Line total for ${res.price.requestedQuantity} units: ${formatMoney(res.price.lineTotal, res.price.currency)}`
-          : res.price.scope
-            ? `Price list: ${res.price.scope}`
-            : null,
+        reason: combinedReason,
         evidenceRefs: [evRef(res.price.evidenceId, { entityId: res.entity.entityId, observedAt: res.price.observedAt })],
       });
       if (isSelectableCatalogKind(eKind)) {
