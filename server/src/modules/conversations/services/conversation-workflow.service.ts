@@ -513,7 +513,7 @@ export class ConversationWorkflowService {
       expiresAt?: Date | null;
     },
   ): Promise<WorkflowNextAction> {
-    const expiresAtIso = (input.expiresAt ?? new Date(Date.now() + 24 * 60 * 60 * 1000)).toISOString();
+    const explicitExpiresIso = input.expiresAt ? input.expiresAt.toISOString() : null;
     return this.database.withTenant(ws, async (tx) => {
       // Supersede prior open proposed actions in this thread & audience scope so at most ONE active control exists
       await tx.execute(sql`
@@ -534,7 +534,8 @@ export class ConversationWorkflowService {
               ${ws}, ${input.threadId}, ${input.turnId ?? null}, ${input.reviewId ?? null},
               ${input.workflowId}, ${input.kind}, 'proposed', ${input.effectiveAudience},
               ${input.revision}, ${input.dependencyVersion}, ${jsonb(input.payload)},
-              ${input.caseId ?? null}, ${expiresAtIso}::timestamptz
+              ${input.caseId ?? null},
+              ${explicitExpiresIso ? sql`${explicitExpiresIso}::timestamptz` : sql`now() + interval '24 hours'`}
             ) RETURNING id`,
       );
 
@@ -589,10 +590,12 @@ export class ConversationWorkflowService {
         created_at?: string | null;
         expires_at?: string | null;
         settled_at: string | null;
+        db_now?: string | Date | null;
       }>(
         tx,
         sql`SELECT id, turn_id, case_id, review_id, workflow_id, action_kind, state, effective_audience,
-                   revision, dependency_version, payload_json, receipt_json, created_at, expires_at, settled_at
+                   revision, dependency_version, payload_json, receipt_json, created_at, expires_at, settled_at,
+                   now() AS db_now
             FROM conversation_workflow_actions
             WHERE workspace_id = ${ws} AND thread_id = ${threadId}
               ${effectiveAudience === 'buyer' ? sql`AND effective_audience = 'buyer'` : sql``}
@@ -601,12 +604,22 @@ export class ConversationWorkflowService {
       ),
     );
 
+    // Use PostgreSQL's monotonic UTC clock (`db_now`) when present so rolling 24h expiry
+    // is immune to app-host vs DB-host clock skew (e.g. local dev clock offset or NTP drift).
+    const firstDbNow = rows[0]?.db_now;
+    const referenceNow =
+      firstDbNow instanceof Date
+        ? firstDbNow
+        : typeof firstDbNow === 'string' && Number.isFinite(Date.parse(firstDbNow))
+          ? new Date(firstDbNow)
+          : nowUtc;
+
     const activeRow =
       rows.find((r) => {
         if (r.state !== 'proposed') return false;
         // Rolling 24h read cutoff: expired proposed actions are NEVER surfaced as active editable controls
-        if (r.expires_at && Date.parse(r.expires_at) <= nowUtc.getTime()) return false;
-        if (r.created_at && !isWithinRolling24Hours(r.created_at, nowUtc, r.expires_at)) return false;
+        if (r.expires_at && Date.parse(r.expires_at) <= referenceNow.getTime()) return false;
+        if (r.created_at && !isWithinRolling24Hours(r.created_at, referenceNow, r.expires_at)) return false;
         return true;
       }) ?? null;
 
@@ -1084,9 +1097,10 @@ export class ConversationWorkflowService {
         payload_json: Record<string, unknown>;
         expires_at?: string | null;
         created_at?: string | null;
+        db_now?: string | Date | null;
       }>(
         tx,
-        sql`SELECT id, turn_id, case_id, review_id, workflow_id, action_kind, state, revision, dependency_version, payload_json, expires_at, created_at
+        sql`SELECT id, turn_id, case_id, review_id, workflow_id, action_kind, state, revision, dependency_version, payload_json, expires_at, created_at, now() AS db_now
             FROM conversation_workflow_actions
             WHERE workspace_id = ${ws} AND thread_id = ${threadId} AND id = ${actionId}`,
       ),
@@ -1101,7 +1115,12 @@ export class ConversationWorkflowService {
         `This workflow action has already been ${actionRow.state}. Refresh to see the current step.`,
       );
     }
-    const nowUtc = new Date();
+    const nowUtc =
+      actionRow.db_now instanceof Date
+        ? actionRow.db_now
+        : typeof actionRow.db_now === 'string' && Number.isFinite(Date.parse(actionRow.db_now))
+          ? new Date(actionRow.db_now)
+          : new Date();
     if (
       (actionRow.expires_at && Date.parse(actionRow.expires_at) <= nowUtc.getTime()) ||
       (actionRow.created_at && !isWithinRolling24Hours(actionRow.created_at, nowUtc, actionRow.expires_at))

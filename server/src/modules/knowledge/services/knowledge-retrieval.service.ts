@@ -225,19 +225,144 @@ interface CacheEntry<T> {
   value: T;
 }
 
+export interface WorkspaceOfferingFamily {
+  family: string;
+  count: number;
+  sampleTitle: string;
+}
+
 export interface WorkspaceKnowledgeProfile {
   workspaceId: string;
   projection: Projection;
   categories: Array<{ categorySlug: string; sourceCount: number; entityCount: number; chunkCount: number }>;
   catalogCategories: Array<{ name: string; count: number }>;
+  /** Data-driven distinct offering families clustered automatically from this workspace's active catalog titles/codes. */
+  offeringFamilies?: WorkspaceOfferingFamily[];
+  /** Representative offering archetypes sampled across distinct categories (scales to 100k+ rows via bounded index scan). */
+  sampleOfferings?: Array<{ category: string | null; title: string; kind: string }>;
   brands: string[];
   entityKinds: Array<{ kind: string; count: number }>;
   nonCatalogTitles: Array<{ categorySlug: string; kind: string; title: string }>;
 }
 
+const FAMILY_NOISE_TOKENS = new Set([
+  'with', 'for', 'and', 'the', 'in', 'of', 'to', 'by', 'on', 'at', 'from', 'without', 'not', 'included',
+  'black', 'white', 'silver', 'gold', 'rose', 'rosegold', 'bronze', 'copper', 'chrome', 'grey', 'gray', 'ivory', 'brown', 'blue', 'red', 'green', 'yellow',
+  'matte', 'matt', 'glossy', 'satin', 'polished', 'brushed', 'finish', 'plated', 'coated', 'color', 'colour',
+  'size', 'height', 'width', 'weight', 'length', 'capacity', 'warranty', 'year', 'years', 'battery', 'adapter', 'operated', 'operator', 'power',
+  'left', 'right', 'side', 'use', 'type', 'model', 'series', 'new', 'heavy', 'duty', 'standard', 'normal', 'logo', 'only',
+  'ss', 'ss304', '304', 'ss202', '202', 'abs', 'pvc', 'stainless', 'steel', 'plastic', 'wood', 'wooden', 'cherry', 'lotus', 'glass', 'brass', 'aluminum', 'aluminium',
+  'ac', 'dc', 'led', 'pcs', 'unit', 'units', 'set', 'sets', 'ltr', 'liter', 'litre', 'ml', 'mm', 'cm', 'mtr', 'inch', 'kg', 'watt',
+]);
+
+function cleanRepresentativeOfferingTitle(rawTitle: string): string {
+  return rawTitle
+    .replace(/\([^)]{2,80}\)/g, ' ')
+    .replace(/\b(?:size|height|width|weight|belt\s+length|warranty)\s*[:=-]?\s*[^,;]+/gi, ' ')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:mm|cm|m|mtrs?|inch|in|ml|l|ltrs?|liters?|litres?|w|kw|kg|g|db|x\d+(?:x\d+)?)\b/gi, ' ')
+    .replace(/\b(?:with\s+[a-z0-9]+\s+logo)\b/gi, ' ')
+    .replace(/\s*[-–—/|,]+\s*$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Extracts up to `maxFamilies` distinct offering families purely from an isolated
+ * workspace's active catalog rows (zero industry hardcoding). Works even when an
+ * uploaded spreadsheet puts generic ERP labels like "Finish Goods" in its Category column.
+ */
+export function extractWorkspaceOfferingFamilies(
+  rows: Array<{ code: string; title: string; kind: string }>,
+  maxFamilies = 65,
+): WorkspaceOfferingFamily[] {
+  const clusters = new Map<
+    string,
+    {
+      count: number;
+      cleanTitles: string[];
+      tokenFreq: Map<string, number>;
+    }
+  >();
+
+  for (const row of rows) {
+    const rawTitle = (row.title ?? '').trim();
+    if (!rawTitle || rawTitle.length < 2) continue;
+    const clean = cleanRepresentativeOfferingTitle(rawTitle) || rawTitle;
+    const lowerTokens = clean
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]+/g, ' ')
+      .split(/\s+/)
+      .filter((t) => t.length >= 2 && !/^\d+$/.test(t));
+    const coreTokens = lowerTokens.filter((t) => !FAMILY_NOISE_TOKENS.has(t));
+
+    // Cluster key: clean ERP alphabetic SKU prefix (e.g. "DAHD", "DSDR", "DMMR", "SVC-WEB") when present,
+    // otherwise core normalized title signature (first 2 + last 1 core tokens).
+    const codeClean = (row.code ?? '').trim().toUpperCase();
+    const alphaPrefixMatch = /^([A-Z]{3,6})(?:\d|[-_/]\d)/.exec(codeClean);
+    let clusterKey: string;
+    if (alphaPrefixMatch?.[1]) {
+      clusterKey = `sku:${alphaPrefixMatch[1]}`;
+    } else if (coreTokens.length >= 2) {
+      const head = coreTokens.slice(0, 2).join(' ');
+      const tail = coreTokens[coreTokens.length - 1];
+      clusterKey = tail !== coreTokens[1] && tail !== coreTokens[0] ? `txt:${head}|${tail}` : `txt:${head}`;
+    } else if (coreTokens.length === 1) {
+      clusterKey = `txt:${coreTokens[0]}`;
+    } else {
+      clusterKey = `txt:${lowerTokens.slice(0, 3).join(' ') || rawTitle.toLowerCase().slice(0, 30)}`;
+    }
+
+    let bucket = clusters.get(clusterKey);
+    if (!bucket) {
+      bucket = { count: 0, cleanTitles: [], tokenFreq: new Map() };
+      clusters.set(clusterKey, bucket);
+    }
+    bucket.count += 1;
+    if (bucket.cleanTitles.length < 12) bucket.cleanTitles.push(clean);
+    const seenInRow = new Set<string>();
+    for (const tok of coreTokens) {
+      if (seenInRow.has(tok)) continue;
+      seenInRow.add(tok);
+      bucket.tokenFreq.set(tok, (bucket.tokenFreq.get(tok) ?? 0) + 1);
+    }
+  }
+
+  // Merge clusters that resolved to the exact same canonical family label
+  const mergedByLabel = new Map<string, WorkspaceOfferingFamily>();
+  for (const bucket of clusters.values()) {
+    // Pick the cleanest concise title (preferring 2-7 words without noisy suffixes)
+    const sortedTitles = [...bucket.cleanTitles].sort((a, b) => {
+      const aw = a.split(/\s+/).length;
+      const bw = b.split(/\s+/).length;
+      const aIdeal = aw >= 2 && aw <= 6 ? 0 : 1;
+      const bIdeal = bw >= 2 && bw <= 6 ? 0 : 1;
+      if (aIdeal !== bIdeal) return aIdeal - bIdeal;
+      return a.length - b.length;
+    });
+    const bestSample = (sortedTitles[0] ?? '').slice(0, 68).trim();
+    if (!bestSample) continue;
+    const mergeKey = bestSample.toLowerCase();
+    const existing = mergedByLabel.get(mergeKey);
+    if (existing) {
+      existing.count += bucket.count;
+    } else {
+      mergedByLabel.set(mergeKey, {
+        family: bestSample,
+        count: bucket.count,
+        sampleTitle: bestSample,
+      });
+    }
+  }
+
+  return [...mergedByLabel.values()]
+    .sort((a, b) => b.count - a.count || a.family.localeCompare(b.family))
+    .slice(0, maxFamilies);
+}
+
 /**
  * Formats an isolated workspace's knowledge profile into a compact, prompt-safe
- * summary (~250-400 tokens) for the schema-constrained intent planner.
+ * summary (~500-850 tokens) for the schema-constrained intent planner so AI #1
+ * knows EVERY product/service family uploaded in this organization's catalog.
  */
 export function formatWorkspaceKnowledgeProfileForPrompt(
   profile: WorkspaceKnowledgeProfile | null | undefined,
@@ -253,12 +378,28 @@ export function formatWorkspaceKnowledgeProfileForPrompt(
   } else {
     lines.push('Uploaded knowledge categories: none yet.');
   }
+  if (profile.offeringFamilies && profile.offeringFamilies.length > 0) {
+    lines.push(
+      `Distinct product/service families in this workspace (${profile.offeringFamilies.length} families): ${profile.offeringFamilies
+        .slice(0, 65)
+        .map((f) => `${f.family} (${f.count})`)
+        .join(', ')}`,
+    );
+  }
   if (profile.catalogCategories.length > 0) {
     lines.push(
-      `Catalog product/service categories in this workspace: ${profile.catalogCategories
-        .slice(0, 28)
+      `Catalog category tags: ${profile.catalogCategories
+        .slice(0, 40)
         .map((c) => `${c.name} (${c.count})`)
         .join(', ')}`,
+    );
+  }
+  if ((!profile.offeringFamilies || profile.offeringFamilies.length === 0) && profile.sampleOfferings && profile.sampleOfferings.length > 0) {
+    lines.push(
+      `Representative offerings across categories: ${profile.sampleOfferings
+        .slice(0, 24)
+        .map((o) => (o.category ? `[${o.category}] ${o.title}` : o.title))
+        .join('; ')}`,
     );
   }
   if (profile.brands.length > 0) {
@@ -333,7 +474,7 @@ export class KnowledgeRetrievalService {
     const entVisFilter = projection === 'buyer' ? sql`AND e.visibility <> 'internal_only'` : sql``;
 
     const profile = await this.run(ws, async (tx) => {
-      const [categories, catalogCategories, brands, entityKinds, nonCatalogTitles] = await Promise.all([
+      const [categories, catalogCategories, catalogTitleSample, sampleOfferings, brands, entityKinds, nonCatalogTitles] = await Promise.all([
         q<{ category_slug: string; source_count: number; entity_count: number; chunk_count: number }>(
           tx,
           sql`SELECT s.category_slug,
@@ -359,12 +500,41 @@ export class KnowledgeRetrievalService {
               JOIN knowledge_entities e ON e.workspace_id = f.workspace_id AND e.id = f.entity_id
               JOIN knowledge_sources s ON s.workspace_id = e.workspace_id AND s.id = e.owner_source_id
               WHERE f.workspace_id = ${ws}
-                AND f.field_key IN ('product.category', 'service.category')
+                AND f.field_key IN ('product.category', 'product.subcategory', 'product.family', 'service.category', 'service.subcategory', 'attr.subcategory', 'attr.product_type')
                 AND f.is_current AND f.value_text IS NOT NULL AND btrim(f.value_text) <> ''
                 AND e.status = 'active' AND s.deleted_at IS NULL ${visFilter} ${entVisFilter}
               GROUP BY f.value_text
               ORDER BY cnt DESC
-              LIMIT 30`,
+              LIMIT 60`,
+        ),
+        q<{ code: string; title: string; kind: string }>(
+          tx,
+          sql`SELECT e.entity_key AS code,
+                     left(e.title, 110) AS title,
+                     e.entity_kind AS kind
+              FROM knowledge_entities e
+              JOIN knowledge_sources s ON s.workspace_id = e.workspace_id AND s.id = e.owner_source_id
+              WHERE e.workspace_id = ${ws} AND e.status = 'active' AND s.deleted_at IS NULL
+                AND e.entity_kind IN ('product_variant', 'service_offering', 'product_family', 'offer')
+                ${visFilter} ${entVisFilter}
+              ORDER BY e.entity_key ASC
+              LIMIT 1500`,
+        ),
+        q<{ category: string | null; title: string; kind: string }>(
+          tx,
+          sql`SELECT DISTINCT ON (COALESCE(f.value_text, e.entity_kind))
+                     f.value_text AS category,
+                     left(e.title, 80) AS title,
+                     e.entity_kind AS kind
+              FROM knowledge_entities e
+              JOIN knowledge_sources s ON s.workspace_id = e.workspace_id AND s.id = e.owner_source_id
+              LEFT JOIN knowledge_facts f ON f.workspace_id = e.workspace_id AND f.entity_id = e.id
+                AND f.field_key IN ('product.category', 'service.category') AND f.is_current
+              WHERE e.workspace_id = ${ws} AND e.status = 'active' AND s.deleted_at IS NULL
+                AND e.entity_kind IN ('product_variant', 'service_offering', 'product_family', 'offer')
+                ${visFilter} ${entVisFilter}
+              ORDER BY COALESCE(f.value_text, e.entity_kind), e.updated_at DESC
+              LIMIT 24`,
         ),
         q<{ name: string; cnt: number }>(
           tx,
@@ -401,6 +571,8 @@ export class KnowledgeRetrievalService {
         ),
       ]);
 
+      const offeringFamilies = extractWorkspaceOfferingFamilies(catalogTitleSample, 65);
+
       return {
         workspaceId: ws,
         projection,
@@ -411,6 +583,8 @@ export class KnowledgeRetrievalService {
           chunkCount: r.chunk_count,
         })),
         catalogCategories: catalogCategories.map((r) => ({ name: r.name, count: r.cnt })),
+        offeringFamilies,
+        sampleOfferings: sampleOfferings.map((r) => ({ category: r.category, title: r.title, kind: r.kind })),
         brands: brands.map((r) => r.name),
         entityKinds: entityKinds.map((r) => ({ kind: r.kind, count: r.cnt })),
         nonCatalogTitles: nonCatalogTitles.map((r) => ({
@@ -1565,6 +1739,7 @@ export class KnowledgeRetrievalService {
       k?: number;
       categoryHint?: string | null;
       entityKinds?: string[];
+      lexicalQueries?: string[];
       semanticQueries?: string[];
       constraintSelectivity?: 'low' | 'medium' | 'high';
       disableSemantic?: boolean;
@@ -1583,6 +1758,7 @@ export class KnowledgeRetrievalService {
         k: input.k ?? MAX_DIVERSE_CANDIDATES,
         cat: input.categoryHint ?? null,
         kinds: input.entityKinds ?? null,
+        lq: input.lexicalQueries ?? null,
         sq: input.semanticQueries ?? null,
         cs: input.constraintSelectivity ?? 'low',
         ds: Boolean(input.disableSemantic),
@@ -1601,6 +1777,7 @@ export class KnowledgeRetrievalService {
       k?: number;
       categoryHint?: string | null;
       entityKinds?: string[];
+      lexicalQueries?: string[];
       semanticQueries?: string[];
       constraintSelectivity?: 'low' | 'medium' | 'high';
       disableSemantic?: boolean;
@@ -1613,7 +1790,7 @@ export class KnowledgeRetrievalService {
     const k = Math.min(250, Math.max(1, input.k ?? MAX_DIVERSE_CANDIDATES));
     const model = this.ai.embeddingModel;
     const timeoutMs = input.routeTimeoutMs ?? 8_000;
-    const variants = queryVariants(input.query);
+    const variants = [...new Set([...queryVariants(input.query), ...(input.lexicalQueries ?? []).map((s) => s.trim()).filter(Boolean)])].slice(0, 6);
     const routes: RouteOutcome[] = [];
 
     const runPass = async (passVariants: string[], categoryHint: string | null, isRecoveryPass = false) => {

@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Inject, Param, Patch, Post, Query, Req, Res } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Inject, Param, Patch, Post, Put, Query, Req, Res } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
@@ -24,6 +24,12 @@ import {
 } from '../dto/quotations.contracts.js';
 import { BrandAssetsService } from '../services/brand-assets.service.js';
 import { QuotationsService } from '../services/quotations.service.js';
+import {
+  missingCompanyUpdatesSchema,
+  WorkspaceTemplateService,
+} from '../services/workspace-template.service.js';
+import type { QuoteTemplateId } from '../templates/quote-document.model.js';
+import { workspaceQuoteTemplateInputSchema } from '../templates/custom-template-schema.js';
 
 const uuid = z.string().uuid();
 
@@ -44,7 +50,108 @@ export class QuotationsController {
   constructor(
     @Inject(QuotationsService) private readonly quotations: QuotationsService,
     @Inject(BrandAssetsService) private readonly brandAssets: BrandAssetsService,
+    @Inject(WorkspaceTemplateService) private readonly workspaceTemplates: WorkspaceTemplateService,
   ) {}
+
+  /* ------------------- Workspace Template Gallery & Studio ------------- */
+
+  @RequireWorkspace('quotes.review')
+  @Get('template-catalog')
+  listTemplateCatalog(
+    @Query({
+      schema: z.object({
+        category: z.enum(['product', 'service']).optional(),
+        style: z.string().max(40).optional(),
+        color: z.string().max(40).optional(),
+        q: z.string().max(120).optional(),
+        offset: z.coerce.number().int().min(0).max(500).optional(),
+        limit: z.coerce.number().int().min(1).max(40).optional(),
+      }),
+    })
+    query: {
+      category?: 'product' | 'service';
+      style?: string;
+      color?: string;
+      q?: string;
+      offset?: number;
+      limit?: number;
+    },
+  ) {
+    return this.workspaceTemplates.listCatalogPage(query);
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Get('template-catalog/:presetId')
+  getTemplateCatalogPreset(
+    @Param('presetId', { schema: z.string().trim().min(3).max(64) }) presetId: string,
+  ) {
+    return this.workspaceTemplates.getCatalogPreset(presetId);
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Get('workspace-template')
+  getWorkspaceTemplateState(@CurrentWorkspace() access: WorkspaceAccess) {
+    return this.workspaceTemplates.getWorkspaceTemplateState(access.workspaceId);
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Post('workspace-template/select')
+  @HttpCode(200)
+  selectWorkspaceTemplatePreset(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Body({ schema: z.object({ presetId: z.string().trim().min(3).max(64) }) }) body: { presetId: string },
+    @Req() req: FastifyRequest,
+  ) {
+    return this.workspaceTemplates.selectPreset(access.workspaceId, user.userId, body.presetId, String(req.id));
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Put('workspace-template')
+  saveWorkspaceCustomTemplate(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Body({
+      schema: z.object({
+        schema: workspaceQuoteTemplateInputSchema,
+        missingCompanyUpdates: missingCompanyUpdatesSchema,
+      }),
+    })
+    body: {
+      schema: z.infer<typeof workspaceQuoteTemplateInputSchema>;
+      missingCompanyUpdates?: z.infer<typeof missingCompanyUpdatesSchema>;
+    },
+    @Req() req: FastifyRequest,
+  ) {
+    return this.workspaceTemplates.saveCustomTemplate(
+      access.workspaceId,
+      user.userId,
+      body.schema,
+      body.missingCompanyUpdates,
+      String(req.id),
+    );
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Post('workspace-template/preview')
+  @HttpCode(200)
+  renderWorkspaceTemplateDemoPreview(
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Body({
+      schema: z.object({
+        presetId: z.string().trim().min(3).max(64).optional(),
+        customSchema: workspaceQuoteTemplateInputSchema.optional(),
+        companyPreviewOverrides: missingCompanyUpdatesSchema,
+      }),
+    })
+    body: {
+      presetId?: string;
+      customSchema?: z.infer<typeof workspaceQuoteTemplateInputSchema>;
+      companyPreviewOverrides?: z.infer<typeof missingCompanyUpdatesSchema>;
+    },
+  ) {
+    return this.workspaceTemplates.renderDemoHtml(access.workspaceId, body);
+  }
 
   @RequireWorkspace('quotes.review')
   @Get('templates')
@@ -68,7 +175,7 @@ export class QuotationsController {
     return this.brandAssets.resolveSellerLogo(access.workspaceId);
   }
 
-  @RequireWorkspace('workspace.update')
+  @RequireWorkspace('quotes.review')
   @Post('brand/logo')
   @HttpCode(201)
   async uploadSellerLogo(
@@ -88,7 +195,7 @@ export class QuotationsController {
     return this.brandAssets.uploadSellerLogo(access.workspaceId, user.userId, buf, String(req.id));
   }
 
-  @RequireWorkspace('workspace.update')
+  @RequireWorkspace('quotes.review')
   @Delete('brand/logo')
   removeSellerLogo(
     @CurrentUser() user: AuthContext,
@@ -96,6 +203,42 @@ export class QuotationsController {
     @Req() req: FastifyRequest,
   ) {
     return this.brandAssets.removeActiveSellerLogo(access.workspaceId, user.userId, String(req.id));
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Get('brand/signature')
+  getSellerSignature(@CurrentWorkspace() access: WorkspaceAccess) {
+    return this.brandAssets.resolveSellerSignature(access.workspaceId);
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Post('brand/signature')
+  @HttpCode(201)
+  async uploadSellerSignature(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Req() req: FastifyRequest,
+  ) {
+    const raw = req.body;
+    let buf: Buffer;
+    if (Buffer.isBuffer(raw)) {
+      buf = raw;
+    } else if (raw && typeof raw === 'object' && 'dataBase64' in raw && typeof (raw as { dataBase64: unknown }).dataBase64 === 'string') {
+      buf = Buffer.from((raw as { dataBase64: string }).dataBase64, 'base64');
+    } else {
+      throw apiError(HttpStatus.BAD_REQUEST, 'invalid_signature_payload', 'Provide raw image bytes or { dataBase64 }.');
+    }
+    return this.brandAssets.uploadSellerSignature(access.workspaceId, user.userId, buf, String(req.id));
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Delete('brand/signature')
+  removeSellerSignature(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Req() req: FastifyRequest,
+  ) {
+    return this.brandAssets.removeActiveSellerSignature(access.workspaceId, user.userId, String(req.id));
   }
 
   @RequireWorkspace('quotes.review')
@@ -291,7 +434,7 @@ export class QuotationsController {
       access.workspaceId,
       reviewId,
       resolveAudience(access, query.audience),
-      query.templateId,
+      query.templateId as QuoteTemplateId | undefined,
       actorScopeFromAccess(user.userId, access),
     );
   }

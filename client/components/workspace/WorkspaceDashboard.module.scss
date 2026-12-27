@@ -48,6 +48,14 @@
   }
 }
 
+.workspaceBackdropFullBleed {
+  padding: 0 !important;
+  gap: 0 !important;
+  width: 100vw;
+  height: 100dvh;
+  max-height: 100dvh;
+}
+
 // Subtle warm corner glows matching the signature aesthetic
 .ambientCornerTop {
   position: fixed;
@@ -139,6 +147,10 @@
   pointer-events: auto;
 }
 
+.drawerBackdropForceVisible {
+  display: block !important;
+}
+
 .drawerLeft {
   position: fixed;
   top: 10px;
@@ -180,6 +192,10 @@
   opacity: 1;
   pointer-events: auto;
   transform: translate3d(0, 0, 0);
+}
+
+.drawerForceVisible {
+  display: flex !important;
 }
 
 .drawerRight {

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
+import { HttpStatus, Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { Decimal } from 'decimal.js';
 import { sql } from 'drizzle-orm';
 import type { z } from 'zod';
@@ -45,11 +45,16 @@ import {
 } from '../templates/quote-document.model.js';
 import { buildRunningHeaderFooterTemplates } from '../templates/template-primitives.js';
 import {
+  getCatalogPresetById,
+  renderWorkspaceQuoteTemplateHtml,
+  type WorkspaceQuoteTemplateSchema,
+} from '../templates/custom-template-schema.js';
+import {
   getQuoteTemplate,
   renderQuoteDocumentHtml,
-  selectQuoteTemplate,
 } from '../templates/template-registry.js';
 import { BrandAssetsService } from './brand-assets.service.js';
+import { WorkspaceTemplateService } from './workspace-template.service.js';
 
 const CHALLENGE_TTL_MS = 10 * 60 * 1000;
 const TITLE_MEASURE_UNIT_RE = /\b(rft|running\s*feet|sq\.?\s*ft|sqft|sq\.?\s*m|sqm|mtrs?|meters?|metres?|kg|kgs|litres?|liters?)\b/i;
@@ -247,7 +252,16 @@ export class QuotationsService {
     @Inject(PdfService) private readonly pdf: PdfService,
     @Inject(StorageService) private readonly storage: StorageService,
     @Inject(BrandAssetsService) private readonly brandAssets: BrandAssetsService,
-  ) {}
+    @Optional() @Inject(WorkspaceTemplateService) private readonly workspaceTemplates?: WorkspaceTemplateService,
+  ) {
+    this.workspaceTemplates?.registerCompanyInfoSyncListener((ws) => {
+      this.sellerProfileCache.delete(ws);
+    });
+  }
+
+  invalidateSellerProfileCache(ws: string): void {
+    this.sellerProfileCache.delete(ws);
+  }
 
   /* ------------------- Trusted Seller Profile (Company Info) ------------- */
 
@@ -321,98 +335,190 @@ export class QuotationsService {
   }
 
   /**
-   * Resolves the optimal PDF template deterministically from the full current
-   * quotation state (lines, totals, seller/buyer tax & geography, terms, RFQ).
-   * Always runs automatically unless an explicit API override was requested.
+   * Resolves the quotation template directly from the workspace's user-selected
+   * or Studio-customized template (ZERO AI auto-selection overhead).
+   *
+   * Priority:
+   *  1. Always check the workspace's live active customized template FIRST.
+   *     If `preferWorkspaceActive` is set OR no conflicting preset was explicitly
+   *     requested OR `requestedTemplateId` matches the active template's `id` or
+   *     underlying `presetId` (e.g. review stored `'prod-005'` before customization
+   *     saved `'custom-xxxx-prod-005'`), ALWAYS return the customized active schema!
+   *  2. Only fall back to an uncustomized global catalog preset when the caller
+   *     explicitly requests a different template override.
    */
-  private selectOptimalTemplateForState(params: {
-    lines: Array<{
-      ordinal: number;
-      itemCode: string | null;
-      itemTitle: string | null;
-      itemKind: string;
-      requirementText: string;
-      requestedQuantity: string | null;
-      quotedQuantity: string | null;
-      unit: string | null;
-      billingBasis: string | null;
-      unitPrice: string | null;
-      currency: string | null;
-      discountPct: string | number;
-      lineSubtotal: string | null;
-      stockStatus: string;
-      siteName?: string | null;
-      location?: string | null;
-      excluded: boolean;
-      gapReason?: string | null;
-      overrideReason?: string | null;
-    }>;
-    totals: QuoteDocument['totals'];
-    buyerName: string | null | undefined;
-    buyerDetails?: Record<string, unknown> | null;
-    seller?: QuotePartyBlock | null;
-    terms?: Record<string, unknown> | null;
-    fromRfq?: boolean;
-    requestedTemplateId?: string | null;
-  }) {
-    const bd = (params.buyerDetails ?? {}) as Record<string, string | null | undefined>;
-    const tr = (params.terms ?? {}) as Partial<QuoteDocument['terms']>;
-    return selectQuoteTemplate(
-      {
-        includedLines: params.lines
-          .filter((l) => !l.excluded)
-          .map((l) => ({
-            ordinal: l.ordinal,
-            itemCode: l.itemCode,
-            itemTitle: l.itemTitle || l.requirementText,
-            itemKind: l.itemKind,
-            requirementText: l.requirementText,
-            requestedQuantity: l.requestedQuantity,
-            quotedQuantity: l.quotedQuantity,
-            unit: l.unit,
-            billingBasis: l.billingBasis,
-            unitPrice: l.unitPrice,
-            currency: l.currency,
-            discountPct: String(l.discountPct ?? '0'),
-            lineGross: null,
-            lineDiscount: null,
-            lineSubtotal: l.lineSubtotal,
-            stockStatus: l.stockStatus,
-            siteName: l.siteName ?? null,
-            location: l.location ?? 'default',
-          })),
-        excludedLines: params.lines
-          .filter((l) => l.excluded)
-          .map((l) => ({
-            ordinal: l.ordinal,
-            requirementText: l.requirementText,
-            reason: l.gapReason || l.overrideReason || 'Excluded',
-          })),
-        totals: params.totals,
-        seller: params.seller ?? null,
-        buyer: {
-          legalName: params.buyerName?.trim() || 'Buyer',
-          contactName: bd.contactName ?? null,
-          email: bd.email ?? null,
-          phone: bd.phone ?? null,
-          address: bd.address ?? null,
-          cityStateZip: bd.cityStateZip ?? null,
-          country: bd.country ?? null,
-          taxId: bd.taxId ?? null,
-        },
-        shipTo:
-          bd.shipToName || bd.shipToAddress
-            ? {
-                legalName: bd.shipToName || params.buyerName || 'Ship-To',
-                address: bd.shipToAddress ?? null,
-              }
-            : null,
-        projectTitle: bd.projectTitle ?? null,
-        referenceNumber: bd.referenceNumber ?? null,
-        terms: tr,
-      },
-      { requestedTemplateId: params.requestedTemplateId ?? null, fromRfq: Boolean(params.fromRfq) },
-    );
+  private async resolveWorkspaceTemplateSelection(
+    ws: string,
+    requestedTemplateId?: string | null,
+    opts?: { preferWorkspaceActive?: boolean },
+  ): Promise<{
+    selectedId: QuoteTemplateId;
+    version: string;
+    name: string;
+    mode: 'user_selected';
+    reason: string;
+    orientation: 'portrait' | 'landscape';
+    schema: WorkspaceQuoteTemplateSchema | null;
+  }> {
+    const active = this.workspaceTemplates ? await this.workspaceTemplates.getActiveTemplate(ws) : null;
+    const matchesActive =
+      active !== null &&
+      (Boolean(opts?.preferWorkspaceActive) ||
+        !requestedTemplateId ||
+        requestedTemplateId === active.id ||
+        requestedTemplateId === active.presetId);
+
+    if (active && matchesActive) {
+      return {
+        selectedId: active.id as QuoteTemplateId,
+        version: String(active.version || 1),
+        name: active.name,
+        mode: 'user_selected',
+        reason: `Workspace template: ${active.name}`,
+        orientation: 'portrait',
+        schema: active,
+      };
+    }
+
+    if (requestedTemplateId) {
+      const preset = getCatalogPresetById(requestedTemplateId);
+      if (preset) {
+        return {
+          selectedId: preset.id as QuoteTemplateId,
+          version: String(preset.schema.version || 1),
+          name: preset.name,
+          mode: 'user_selected',
+          reason: `Selected template: ${preset.name}`,
+          orientation: 'portrait',
+          schema: preset.schema,
+        };
+      }
+      if (/^(?:0[1-9]|1\d|20)-/.test(requestedTemplateId)) {
+        const legacy = getQuoteTemplate(requestedTemplateId as QuoteTemplateId);
+        return {
+          selectedId: legacy.id,
+          version: legacy.version,
+          name: legacy.name,
+          mode: 'user_selected',
+          reason: `Selected template: ${legacy.name}`,
+          orientation: legacy.orientation,
+          schema: null,
+        };
+      }
+    }
+
+    if (active) {
+      return {
+        selectedId: active.id as QuoteTemplateId,
+        version: String(active.version || 1),
+        name: active.name,
+        mode: 'user_selected',
+        reason: `Workspace template: ${active.name}`,
+        orientation: 'portrait',
+        schema: active,
+      };
+    }
+
+    // Fallback only for isolated backend unit tests that bypass workspace template setup
+    const fallback = getQuoteTemplate('01-executive-letter');
+    return {
+      selectedId: fallback.id,
+      version: fallback.version,
+      name: fallback.name,
+      mode: 'user_selected',
+      reason: `Default template: ${fallback.name}`,
+      orientation: fallback.orientation,
+      schema: null,
+    };
+  }
+
+  /**
+   * Single deterministic tax-resolution cascade used across createReview,
+   * patchReview, renderReviewPreviewHtml, prepareConfirmation, and confirmDraft:
+   *  1. Explicit prompt / per-quote override (`docConfig.taxOverride`)
+   *  2. Active template's fixed tax default (`activeSchema.taxDefaults.mode === 'fixed'`)
+   *  3. Workspace tax settings (`this.pricing.getTaxSettings(ws)`)
+   *
+   * Note: Discount is NEVER defaulted here — it is strictly prompt-driven.
+   */
+  private resolveEffectiveTaxSettings(
+    baseTaxSettings: WorkspaceTaxSettingsView,
+    docConfig?: QuoteDocumentConfig | null,
+    activeSchema?: WorkspaceQuoteTemplateSchema | null,
+  ): WorkspaceTaxSettingsView {
+    if (docConfig?.taxOverride?.enabled === true && typeof docConfig.taxOverride.ratePct === 'number') {
+      const label = docConfig.taxOverride.label?.trim() || baseTaxSettings.taxLabel || 'GST';
+      return {
+        ...baseTaxSettings,
+        configured: true,
+        defaultRate: new Decimal(docConfig.taxOverride.ratePct).div(100).toFixed(),
+        taxLabel: label,
+        taxInclusive: Boolean(docConfig.taxOverride.inclusive),
+        taxMode: /gst/i.test(label) ? 'gst' : 'flat',
+      };
+    }
+    if (docConfig?.taxOverride?.enabled === false) {
+      return {
+        ...baseTaxSettings,
+        configured: false,
+        defaultRate: null,
+        taxLabel: 'Tax excluded',
+        taxInclusive: false,
+        taxMode: 'none',
+      };
+    }
+    const tplTax = activeSchema?.taxDefaults;
+    if (tplTax?.mode === 'fixed' && tplTax.ratePct != null && Number.isFinite(tplTax.ratePct)) {
+      const label = tplTax.label?.trim() || `GST (${tplTax.ratePct}%)`;
+      return {
+        ...baseTaxSettings,
+        configured: true,
+        defaultRate: new Decimal(tplTax.ratePct).div(100).toFixed(),
+        taxLabel: label,
+        taxInclusive: Boolean(tplTax.inclusive),
+        taxMode: /gst/i.test(label) ? 'gst' : 'flat',
+      };
+    }
+    return baseTaxSettings;
+  }
+
+  /**
+   * Renders quotation HTML using the workspace's active Canva/preset schema
+   * in a single fast (<2ms) pass without any AI template scoring.
+   */
+  private async renderDocumentHtmlFast(
+    ws: string,
+    doc: QuoteDocument,
+    explicitSchema?: WorkspaceQuoteTemplateSchema | null,
+  ): Promise<{ html: string; templateName: string; orientation: 'portrait' | 'landscape' }> {
+    if (explicitSchema) {
+      const res = renderWorkspaceQuoteTemplateHtml(doc, explicitSchema);
+      return { html: res.html, templateName: res.templateName, orientation: 'portrait' };
+    }
+
+    const active = this.workspaceTemplates ? await this.workspaceTemplates.getActiveTemplate(ws) : null;
+    if (active && (doc.templateId === active.id || !/^(?:0[1-9]|1\d|20)-/.test(String(doc.templateId)))) {
+      const res = renderWorkspaceQuoteTemplateHtml(doc, active);
+      return { html: res.html, templateName: res.templateName, orientation: 'portrait' };
+    }
+
+    const catalogPreset = getCatalogPresetById(String(doc.templateId));
+    if (catalogPreset) {
+      const res = renderWorkspaceQuoteTemplateHtml(doc, catalogPreset.schema);
+      return { html: res.html, templateName: res.templateName, orientation: 'portrait' };
+    }
+
+    if (active) {
+      const res = renderWorkspaceQuoteTemplateHtml(doc, active);
+      return { html: res.html, templateName: res.templateName, orientation: 'portrait' };
+    }
+
+    const legacy = renderQuoteDocumentHtml(doc);
+    return {
+      html: legacy.html,
+      templateName: legacy.template.name,
+      orientation: legacy.template.orientation,
+    };
   }
 
   /* ------------------- Authoritative Line & Review Evaluation ------------ */
@@ -1485,16 +1591,27 @@ export class QuotationsService {
       });
     }
 
-    const [activeLogo, sellerProfile, evaluatedInitial] = await Promise.all([
+    // Resolve workspace active template first (cached 0ms) so template taxDefaults apply seamlessly
+    const templatePick = await this.resolveWorkspaceTemplateSelection(ws, input.templateId ?? null, {
+      preferWorkspaceActive: !input.templateId,
+    });
+    const initialDocConfig =
+      ((input.terms as { documentConfig?: QuoteDocumentConfig | null } | undefined)?.documentConfig ?? null);
+    const effectiveTaxSettings = this.resolveEffectiveTaxSettings(
+      taxSettings,
+      initialDocConfig,
+      templatePick.schema,
+    );
+
+    const [activeLogo, evaluatedInitial] = await Promise.all([
       this.brandAssets.resolveSellerLogo(ws),
-      this.resolveSellerProfile(ws),
       this.evaluateLines(
         ws,
         effectiveAudience,
         input.buyerScope ?? null,
         input.currency ?? null,
         seedLines,
-        taxSettings,
+        effectiveTaxSettings,
         {
           freightCharge: input.freightCharge ?? rfqCarriedFacts?.freightCharge ?? null,
           orderDiscount: input.orderDiscount ?? null,
@@ -1521,18 +1638,6 @@ export class QuotationsService {
       ...(initialOrderDiscount && initialOrderDiscount.mode !== 'none' ? { orderDiscount: initialOrderDiscount } : {}),
     };
 
-    // Autonomous enterprise template selection based on complete quotation data
-    const templatePick = this.selectOptimalTemplateForState({
-      lines: evaluatedInitial.lines,
-      totals: evaluatedInitial.totals,
-      buyerName: resolvedBuyerName,
-      buyerDetails: resolvedBuyerDetails,
-      seller: sellerProfile,
-      terms: initialTerms,
-      fromRfq: Boolean(input.rfqJobId),
-      requestedTemplateId: input.templateId ?? null,
-    });
-
     const evaluated = {
       ...evaluatedInitial,
       dependencyVersions: {
@@ -1558,7 +1663,7 @@ export class QuotationsService {
               ) VALUES (
                 ${ws}, ${input.threadId ?? null}, ${input.rfqJobId ?? null}, ${resolvedBuyerName},
                 ${input.buyerScope ?? null}, ${effectiveAudience}, ${evaluated.currency}, ${evaluated.reviewStatus},
-                1, ${JSON.stringify(taxSettings)}::jsonb, ${JSON.stringify(initialTerms)}::jsonb,
+                1, ${JSON.stringify(effectiveTaxSettings)}::jsonb, ${JSON.stringify(initialTerms)}::jsonb,
                 ${JSON.stringify(evaluated.unresolved)}::jsonb, ${JSON.stringify(evaluated.totals)}::jsonb,
                 ${JSON.stringify(evaluated.dependencyVersions)}::jsonb,
                 ${templatePick.selectedId}, ${templatePick.version}, ${templatePick.reason}, ${templatePick.mode},
@@ -2178,11 +2283,10 @@ export class QuotationsService {
       input.sellerLogoSkipped !== undefined ? input.sellerLogoSkipped : existing.sellerLogoSkipped;
     const nextLogoAssetId =
       input.sellerLogoAssetId !== undefined ? input.sellerLogoAssetId : existing.sellerLogoAssetId;
-    const [taxSettings, sellerProfile, resolvedLogo] = await Promise.all([
+    const [taxSettings, resolvedLogo] = await Promise.all([
       this.pricing.getTaxSettings(ws),
-      this.resolveSellerProfile(ws),
       !nextLogoSkipped
-        ? this.brandAssets.resolveSellerLogo(ws, nextLogoAssetId)
+        ? this.brandAssets.resolveSellerLogo(ws, input.sellerLogoAssetId ?? null)
         : Promise.resolve({ status: 'absent' as const }),
     ]);
     const effectiveLogoId = resolvedLogo.status === 'present' ? resolvedLogo.metadata.id : nextLogoAssetId;
@@ -2231,27 +2335,18 @@ export class QuotationsService {
                   : existingDocConfig?.taxOverride,
             };
 
-    const effectiveTaxSettings =
-      nextDocConfig?.taxOverride?.enabled === true &&
-      typeof nextDocConfig.taxOverride.ratePct === 'number'
-        ? {
-            ...taxSettings,
-            configured: true,
-            defaultRate: new Decimal(nextDocConfig.taxOverride.ratePct).div(100).toFixed(),
-            taxLabel: nextDocConfig.taxOverride.label?.trim() || taxSettings.taxLabel || 'GST',
-            taxInclusive: Boolean(nextDocConfig.taxOverride.inclusive),
-            taxMode: 'flat',
-          }
-        : nextDocConfig?.taxOverride?.enabled === false
-          ? {
-              ...taxSettings,
-              configured: false,
-              defaultRate: null,
-              taxLabel: 'Tax excluded',
-              taxInclusive: false,
-              taxMode: 'none',
-            }
-          : taxSettings;
+    // Strictly use workspace's live active customized template unless caller explicitly overrides
+    const explicitTemplateId = input.templateId ?? null;
+    const resolvedTpl = await this.resolveWorkspaceTemplateSelection(
+      ws,
+      explicitTemplateId ?? existing.templateId ?? null,
+      { preferWorkspaceActive: !explicitTemplateId },
+    );
+    const effectiveTaxSettings = this.resolveEffectiveTaxSettings(
+      taxSettings,
+      nextDocConfig,
+      resolvedTpl.schema,
+    );
 
     const evaluatedInitial = await this.evaluateLines(
       ws,
@@ -2288,30 +2383,17 @@ export class QuotationsService {
       : existing.buyerDetails;
     const nextLocale = input.locale ?? existing.locale ?? 'en-IN';
 
-    // Re-evaluate optimal template automatically on EVERY review update so the layout
-    // adapts to added lines, tax/GSTIN, multi-site, services, freight, or international terms.
-    const explicitTemplateId = input.templateId ?? null;
-    const autoPick = this.selectOptimalTemplateForState({
-      lines: evaluatedInitial.lines,
-      totals: evaluatedInitial.totals,
-      buyerName: nextBuyerName,
-      buyerDetails: nextBuyerDetails as Record<string, unknown> | null,
-      seller: sellerProfile,
-      terms: nextTerms as Record<string, unknown>,
-      fromRfq: Boolean(existing.rfqJobId),
-      requestedTemplateId: explicitTemplateId,
-    });
-    const nextTemplateId: QuoteTemplateId = autoPick.selectedId;
-    const nextTplDef = getQuoteTemplate(nextTemplateId);
-    const nextTemplateMode = explicitTemplateId ? 'user_selected' : 'auto';
-    const nextTemplateReason = autoPick.reason;
+    const nextTemplateId: QuoteTemplateId = resolvedTpl.selectedId;
+    const nextTemplateVersion = resolvedTpl.version;
+    const nextTemplateMode = 'user_selected' as const;
+    const nextTemplateReason = resolvedTpl.reason;
 
     const evaluated = {
       ...evaluatedInitial,
       dependencyVersions: {
         ...evaluatedInitial.dependencyVersions,
         templateId: nextTemplateId,
-        templateVersion: nextTplDef.version,
+        templateVersion: nextTemplateVersion,
       },
     };
 
@@ -2335,14 +2417,14 @@ export class QuotationsService {
               currency = ${evaluated.currency},
               locale = ${nextLocale},
               template_id = ${nextTemplateId},
-              template_version = ${nextTplDef.version},
+              template_version = ${nextTemplateVersion},
               template_selection_mode = ${nextTemplateMode},
               template_selection_reason = ${nextTemplateReason},
               seller_logo_asset_id = ${effectiveLogoId},
               seller_logo_skipped = ${nextLogoSkipped},
               status = ${evaluated.reviewStatus},
               revision = ${nextRev},
-              tax_settings_snapshot = ${JSON.stringify(taxSettings)}::jsonb,
+              tax_settings_snapshot = ${JSON.stringify(effectiveTaxSettings)}::jsonb,
               terms_json = ${JSON.stringify(nextTerms)}::jsonb,
               unresolved_decisions = ${JSON.stringify(evaluated.unresolved)}::jsonb,
               totals_json = ${JSON.stringify(evaluated.totals)}::jsonb,
@@ -2541,15 +2623,23 @@ export class QuotationsService {
       );
     }
 
-    // Re-evaluate live prices, stock, visibility, tax, template & logo hash in parallel
-    const [taxSettings, resolvedLogo, sellerProfile] = await Promise.all([
+    // Re-evaluate live prices, stock, visibility, tax, active template & latest workspace logo in parallel
+    const [taxSettings, resolvedLogo, sellerProfile, finalTemplatePick] = await Promise.all([
       this.pricing.getTaxSettings(ws),
       !review.sellerLogoSkipped
-        ? this.brandAssets.resolveSellerLogo(ws, review.sellerLogoAssetId)
+        ? this.brandAssets.resolveSellerLogo(ws)
         : Promise.resolve({ status: 'absent' as const }),
       this.resolveSellerProfile(ws),
+      this.resolveWorkspaceTemplateSelection(ws, review.templateId ?? null, { preferWorkspaceActive: true }),
     ]);
     const logoAssetHash = resolvedLogo.status === 'present' ? resolvedLogo.metadata.sha256 : null;
+    const reviewDocCfg =
+      (review.terms as { documentConfig?: QuoteDocumentConfig | null } | null)?.documentConfig ?? null;
+    const effectiveTaxSettings = this.resolveEffectiveTaxSettings(
+      taxSettings,
+      reviewDocCfg,
+      finalTemplatePick.schema,
+    );
 
     const fresh = await this.evaluateLines(
       ws,
@@ -2578,33 +2668,10 @@ export class QuotationsService {
         overrideReason: l.overrideReason,
         metadata: l.metadata,
       })),
-      (() => {
-        const docCfg = (review.terms as { documentConfig?: QuoteDocumentConfig | null } | null)?.documentConfig ?? null;
-        if (docCfg?.taxOverride?.enabled === true && typeof docCfg.taxOverride.ratePct === 'number') {
-          return {
-            ...taxSettings,
-            configured: true,
-            defaultRate: new Decimal(docCfg.taxOverride.ratePct).div(100).toFixed(),
-            taxLabel: docCfg.taxOverride.label?.trim() || taxSettings.taxLabel || 'GST',
-            taxInclusive: Boolean(docCfg.taxOverride.inclusive),
-            taxMode: 'flat',
-          };
-        }
-        if (docCfg?.taxOverride?.enabled === false) {
-          return {
-            ...taxSettings,
-            configured: false,
-            defaultRate: null,
-            taxLabel: 'Tax excluded',
-            taxInclusive: false,
-            taxMode: 'none',
-          };
-        }
-        return taxSettings;
-      })(),
+      effectiveTaxSettings,
       {
-        templateId: review.templateId,
-        templateVersion: review.templateVersion,
+        templateId: finalTemplatePick.selectedId,
+        templateVersion: finalTemplatePick.version,
         logoAssetHash,
         freightCharge: (review.terms as { freightCharge?: FreightChargeInput } | null)?.freightCharge ?? null,
         orderDiscount: (review.terms as { orderDiscount?: OrderDiscountInput } | null)?.orderDiscount ?? null,
@@ -2639,9 +2706,17 @@ export class QuotationsService {
       );
     }
 
+    const isTemplateTaxDefaultSyncOnly =
+      finalTemplatePick.schema?.taxDefaults?.mode === 'fixed' &&
+      (review.dependencyVersions as { taxRevision?: unknown } | null)?.taxRevision ===
+        (fresh.dependencyVersions as { taxRevision?: unknown } | null)?.taxRevision;
+
     const diffs = this.diffDependencies(review.dependencyVersions, fresh.dependencyVersions).filter(
-      // Logo uploads/removals performed on the review right before opening confirmation are captured into this fresh confirmation snapshot
-      (d) => d.kind !== 'branding' && d.kind !== 'template',
+      // Logo uploads/removals, template switches, and workspace template taxDefaults updates are captured cleanly
+      (d) =>
+        d.kind !== 'branding' &&
+        d.kind !== 'template' &&
+        !(d.kind === 'tax' && isTemplateTaxDefaultSyncOnly),
     );
     if (diffs.length > 0) {
       // Update the review to the latest live data with incremented revision and return 409 so human inspects changes!
@@ -2652,7 +2727,7 @@ export class QuotationsService {
             UPDATE quote_reviews
             SET revision = revision + 1,
                 status = ${fresh.reviewStatus},
-                tax_settings_snapshot = ${JSON.stringify(taxSettings)}::jsonb,
+                tax_settings_snapshot = ${JSON.stringify(effectiveTaxSettings)}::jsonb,
                 unresolved_decisions = ${JSON.stringify(fresh.unresolved)}::jsonb,
                 totals_json = ${JSON.stringify(fresh.totals)}::jsonb,
                 dependency_versions = ${JSON.stringify(fresh.dependencyVersions)}::jsonb,
@@ -2679,17 +2754,7 @@ export class QuotationsService {
       );
     }
 
-    // Final autonomous template verification against the complete, live-verified quotation state
-    const finalTemplatePick = this.selectOptimalTemplateForState({
-      lines: fresh.lines,
-      totals: fresh.totals,
-      buyerName: review.buyerName,
-      buyerDetails: review.buyerDetails as Record<string, unknown> | null,
-      seller: sellerProfile,
-      terms: review.terms as Record<string, unknown> | null,
-      fromRfq: Boolean(review.rfqJobId),
-      requestedTemplateId: review.templateSelectionMode === 'user_selected' ? review.templateId : null,
-    });
+    // Strictly use workspace-selected/designed template (zero AI auto-selection)
     const finalTemplateId = finalTemplatePick.selectedId;
     const finalTemplateVersion = finalTemplatePick.version;
 
@@ -2706,16 +2771,17 @@ export class QuotationsService {
       templateId: finalTemplateId,
       templateVersion: finalTemplateVersion,
       templateSelectionReason: finalTemplatePick.reason,
+      templateSchema: finalTemplatePick.schema ?? null,
       locale: review.locale ?? 'en-IN',
       currency: fresh.currency,
       terms: review.terms,
       taxSettings: {
-        configured: taxSettings.configured,
-        taxMode: taxSettings.taxMode,
-        defaultRate: taxSettings.defaultRate,
-        taxLabel: taxSettings.taxLabel,
-        taxInclusive: taxSettings.taxInclusive,
-        revision: taxSettings.revision,
+        configured: effectiveTaxSettings.configured,
+        taxMode: effectiveTaxSettings.taxMode,
+        defaultRate: effectiveTaxSettings.defaultRate,
+        taxLabel: effectiveTaxSettings.taxLabel,
+        taxInclusive: effectiveTaxSettings.taxInclusive,
+        revision: effectiveTaxSettings.revision,
       },
       includedLines: includedLines.map((l) => ({
         id: l.id,
@@ -2851,37 +2917,21 @@ export class QuotationsService {
       }
       throw apiError(HttpStatus.NOT_FOUND, 'quote_review_not_found', 'Quote review not found.');
     }
-    const [liveTaxSettings, liveLogoRes] = await Promise.all([
+    const [liveTaxSettings, liveLogoRes, liveTemplatePick] = await Promise.all([
       this.pricing.getTaxSettings(ws),
       !reviewForCheck.sellerLogoSkipped
-        ? this.brandAssets.resolveSellerLogo(ws, reviewForCheck.sellerLogoAssetId)
+        ? this.brandAssets.resolveSellerLogo(ws)
         : Promise.resolve({ status: 'absent' as const }),
+      this.resolveWorkspaceTemplateSelection(ws, reviewForCheck.templateId ?? null, { preferWorkspaceActive: true }),
     ]);
     const liveLogoAssetHash = liveLogoRes.status === 'present' ? liveLogoRes.metadata.sha256 : null;
-    const effectiveLiveTaxSettings = (() => {
-      const docCfg = (reviewForCheck.terms as { documentConfig?: QuoteDocumentConfig | null } | null)?.documentConfig ?? null;
-      if (docCfg?.taxOverride?.enabled === true && typeof docCfg.taxOverride.ratePct === 'number') {
-        return {
-          ...liveTaxSettings,
-          configured: true,
-          defaultRate: new Decimal(docCfg.taxOverride.ratePct).div(100).toFixed(),
-          taxLabel: docCfg.taxOverride.label?.trim() || liveTaxSettings.taxLabel || 'GST',
-          taxInclusive: Boolean(docCfg.taxOverride.inclusive),
-          taxMode: 'flat',
-        };
-      }
-      if (docCfg?.taxOverride?.enabled === false) {
-        return {
-          ...liveTaxSettings,
-          configured: false,
-          defaultRate: null,
-          taxLabel: 'Tax excluded',
-          taxInclusive: false,
-          taxMode: 'none',
-        };
-      }
-      return liveTaxSettings;
-    })();
+    const liveDocCfg =
+      (reviewForCheck.terms as { documentConfig?: QuoteDocumentConfig | null } | null)?.documentConfig ?? null;
+    const effectiveLiveTaxSettings = this.resolveEffectiveTaxSettings(
+      liveTaxSettings,
+      liveDocCfg,
+      liveTemplatePick.schema,
+    );
     const liveEval = await this.evaluateLines(
       ws,
       reviewForCheck.effectiveAudience,
@@ -4297,8 +4347,14 @@ export class QuotationsService {
     const seller = snapSeller?.legalName ? snapSeller : await this.resolveSellerProfile(ws);
     const buyerDetails = (snap.buyerDetails ?? {}) as Record<string, string | null | undefined>;
     const logoAssetId = typeof snap.sellerLogoAssetId === 'string' ? snap.sellerLogoAssetId : null;
-    const logoRes = logoAssetId ? await this.brandAssets.resolveSellerLogo(ws, logoAssetId) : { status: 'absent' as const };
+    const [logoRes, sigRes] = await Promise.all([
+      logoAssetId ? this.brandAssets.resolveSellerLogo(ws, logoAssetId) : Promise.resolve({ status: 'absent' as const }),
+      this.brandAssets.resolveSellerSignature
+        ? this.brandAssets.resolveSellerSignature(ws)
+        : Promise.resolve({ status: 'absent' as const }),
+    ]);
     const sellerLogo = logoRes.status === 'present' ? logoRes.logo : null;
+    const sellerSignature = sigRes.status === 'present' ? sigRes.logo : null;
 
     const rawLines = (Array.isArray(snap.includedLines) ? snap.includedLines : []) as Array<Record<string, unknown>>;
     const includedLines = rawLines.map((l, idx) => {
@@ -4369,6 +4425,7 @@ export class QuotationsService {
         projectTitle: buyerDetails.projectTitle ?? null,
         seller,
         sellerLogo,
+        sellerSignature,
         buyer: {
           legalName: draft.buyerName?.trim() || '',
           contactName: buyerDetails.contactName ?? null,
@@ -4529,15 +4586,17 @@ export class QuotationsService {
 
     try {
       const doc = await this.buildQuoteDocumentFromDraft(ws, draft);
-      const { html, template } = renderQuoteDocumentHtml(doc);
+      const snapshotSchema =
+        (draft.snapshot as { templateSchema?: WorkspaceQuoteTemplateSchema | null } | null)?.templateSchema ?? null;
+      const renderedDoc = await this.renderDocumentHtmlFast(ws, doc, snapshotSchema);
       const hf = buildRunningHeaderFooterTemplates(doc);
-      const result = await this.pdf.renderHtmlToPdfDetailed(html, {
-        landscape: template.orientation === 'landscape',
+      const result = await this.pdf.renderHtmlToPdfDetailed(renderedDoc.html, {
+        landscape: renderedDoc.orientation === 'landscape',
         displayHeaderFooter: true,
         headerTemplate: hf.headerTemplate,
         footerTemplate: hf.footerTemplate,
         margin:
-          template.orientation === 'landscape'
+          renderedDoc.orientation === 'landscape'
             ? { top: '14mm', right: '10mm', bottom: '15mm', left: '10mm' }
             : { top: '16mm', right: '12mm', bottom: '16mm', left: '12mm' },
       });
@@ -4689,40 +4748,21 @@ export class QuotationsService {
 
   async getTemplatesForReview(
     ws: string,
-    effectiveAudience: Projection,
-    reviewId?: string,
-    actor?: ConversationActorScope,
+    _effectiveAudience: Projection,
+    _reviewId?: string,
+    _actor?: ConversationActorScope,
   ) {
-    if (!reviewId) {
-      const emptyPick = selectQuoteTemplate({
-        includedLines: [],
-        excludedLines: [],
-        totals: normalizeCanonicalTotals(null),
-        buyer: { legalName: 'Buyer' },
-      });
-      return {
-        selectedId: emptyPick.selectedId,
-        reason: emptyPick.reason,
-        alternatives: emptyPick.alternatives,
-        gallery: emptyPick.gallery,
-      };
-    }
-    const review = await this.getReview(ws, reviewId, effectiveAudience, actor);
-    const seller = await this.resolveSellerProfile(ws);
-    return this.selectOptimalTemplateForState({
-      lines: review.lines,
-      totals: review.totals,
-      buyerName: review.buyerName,
-      buyerDetails: review.buyerDetails as Record<string, unknown> | null,
-      seller,
-      terms: review.terms as Record<string, unknown> | null,
-      fromRfq: Boolean(review.rfqJobId),
-      requestedTemplateId: review.templateSelectionMode === 'user_selected' ? review.templateId : null,
-    });
+    const resolved = await this.resolveWorkspaceTemplateSelection(ws, null);
+    return {
+      selectedId: resolved.selectedId,
+      reason: resolved.reason,
+      alternatives: [],
+      gallery: [],
+    };
   }
 
   /**
-   * Lightweight internal HTML preview for the auto-selected optimal design.
+   * Fast HTML preview rendered strictly with the workspace's active template.
    * Carries NO official quotation number until explicit confirmation.
    */
   async renderReviewPreviewHtml(
@@ -4731,24 +4771,32 @@ export class QuotationsService {
     effectiveAudience: Projection,
     templateIdOverride?: QuoteTemplateId,
     actor?: ConversationActorScope,
-  ): Promise<{ templateId: QuoteTemplateId; templateName: string; orientation: 'portrait' | 'landscape'; html: string }> {
+  ): Promise<{
+    templateId: QuoteTemplateId;
+    templateName: string;
+    orientation: 'portrait' | 'landscape';
+    html: string;
+    totals: QuoteDocument['totals'];
+  }> {
     const review = await this.getReview(ws, reviewId, effectiveAudience, actor);
     const seller = await this.resolveSellerProfile(ws);
-    const logoRes = !review.sellerLogoSkipped
-      ? await this.brandAssets.resolveSellerLogo(ws, review.sellerLogoAssetId)
-      : { status: 'absent' as const };
+    const [logoRes, sigRes] = await Promise.all([
+      !review.sellerLogoSkipped
+        ? this.brandAssets.resolveSellerLogo(ws)
+        : Promise.resolve({ status: 'absent' as const }),
+      this.brandAssets.resolveSellerSignature
+        ? this.brandAssets.resolveSellerSignature(ws)
+        : Promise.resolve({ status: 'absent' as const }),
+    ]);
     const buyerDetails = (review.buyerDetails ?? {}) as Record<string, string | null | undefined>;
-    const autoPick = this.selectOptimalTemplateForState({
-      lines: review.lines,
-      totals: review.totals,
-      buyerName: review.buyerName,
-      buyerDetails: review.buyerDetails as Record<string, unknown> | null,
-      seller,
-      terms: review.terms as Record<string, unknown> | null,
-      fromRfq: Boolean(review.rfqJobId),
-      requestedTemplateId: templateIdOverride ?? (review.templateSelectionMode === 'user_selected' ? review.templateId : null),
-    });
-    const tplDef = getQuoteTemplate(autoPick.selectedId);
+    const [resolvedTpl, baseTaxSettings] = await Promise.all([
+      this.resolveWorkspaceTemplateSelection(
+        ws,
+        templateIdOverride ?? review.templateId ?? null,
+        { preferWorkspaceActive: !templateIdOverride },
+      ),
+      this.pricing.getTaxSettings(ws),
+    ]);
 
     const includedLines = review.lines
       .filter((l) => !l.excluded)
@@ -4791,6 +4839,43 @@ export class QuotationsService {
         ? new Date(new Date(review.updatedAt).getTime() + previewTerms.validityDays * 86_400_000).toISOString()
         : null;
 
+    // Keep live preview totals in sync with active template's taxDefaults even for drafts opened before customization
+    const previewEffectiveTax = this.resolveEffectiveTaxSettings(
+      baseTaxSettings,
+      previewDocConfig,
+      resolvedTpl.schema,
+    );
+    const previewTotals: QuoteDocument['totals'] =
+      !previewDocConfig?.taxOverride &&
+      resolvedTpl.schema?.taxDefaults?.mode === 'fixed' &&
+      includedLines.length > 0 &&
+      (!review.totals.taxConfirmed ||
+        review.totals.taxLabel !== previewEffectiveTax.taxLabel ||
+        Boolean(review.totals.taxInclusive) !== Boolean(previewEffectiveTax.taxInclusive))
+        ? normalizeCanonicalTotals(
+            computeCommercialTotals(
+              includedLines.map((l) => ({
+                lineId: String(l.ordinal),
+                quantity: l.quotedQuantity,
+                unitPrice: l.unitPrice,
+                discountPct: String(l.discountPct ?? '0'),
+                currency: l.currency,
+                excluded: false,
+              })),
+              {
+                configured: previewEffectiveTax.configured,
+                defaultRate: previewEffectiveTax.defaultRate,
+                taxLabel: previewEffectiveTax.taxLabel,
+                taxInclusive: previewEffectiveTax.taxInclusive,
+                taxMode: previewEffectiveTax.taxMode,
+              },
+              (review.terms as { freightCharge?: FreightChargeInput } | null)?.freightCharge ?? null,
+              (review.terms as { orderDiscount?: OrderDiscountInput } | null)?.orderDiscount ?? null,
+            ) as unknown as Record<string, unknown>,
+            includedLines,
+          )
+        : review.totals;
+
     const doc: QuoteDocument = {
       draftCode: 'DRAFT-PREVIEW',
       versionNumber: review.revision,
@@ -4802,12 +4887,13 @@ export class QuotationsService {
       effectiveAudience: review.effectiveAudience,
       approvalStatus: 'preview_only',
       snapshotDigest: 'preview',
-      templateId: tplDef.id,
-      templateVersion: tplDef.version,
+      templateId: resolvedTpl.selectedId,
+      templateVersion: resolvedTpl.version,
       referenceNumber: buyerDetails.referenceNumber ?? null,
       projectTitle: buyerDetails.projectTitle ?? null,
       seller,
       sellerLogo: logoRes.status === 'present' ? logoRes.logo : null,
+      sellerSignature: sigRes.status === 'present' ? sigRes.logo : null,
       buyer: {
         legalName: review.buyerName?.trim() || '',
         contactName: buyerDetails.contactName ?? null,
@@ -4827,7 +4913,7 @@ export class QuotationsService {
           : null,
       includedLines,
       excludedLines: [],
-      totals: review.totals,
+      totals: previewTotals,
       terms: previewTerms,
       signatory: {
         name: buyerDetails.signatoryName?.trim() || null,
@@ -4836,12 +4922,13 @@ export class QuotationsService {
       documentConfig: previewDocConfig,
     };
 
-    const { html } = renderQuoteDocumentHtml(doc);
+    const rendered = await this.renderDocumentHtmlFast(ws, doc, resolvedTpl.schema);
     return {
-      templateId: tplDef.id,
-      templateName: tplDef.name,
-      orientation: tplDef.orientation,
-      html,
+      templateId: resolvedTpl.selectedId,
+      templateName: rendered.templateName,
+      orientation: rendered.orientation,
+      html: rendered.html,
+      totals: previewTotals,
     };
   }
 
@@ -4854,7 +4941,9 @@ export class QuotationsService {
   ): Promise<{ fileName: string; pdf: Buffer; html: string }> {
     let draft = await this.getDraft(ws, draftId, effectiveAudience, actor);
     const doc = await this.buildQuoteDocumentFromDraft(ws, draft);
-    const { html } = renderQuoteDocumentHtml(doc);
+    const snapshotSchema =
+      (draft.snapshot as { templateSchema?: WorkspaceQuoteTemplateSchema | null } | null)?.templateSchema ?? null;
+    const { html } = await this.renderDocumentHtmlFast(ws, doc, snapshotSchema);
 
     // Serve cached immutable private PDF bytes when already rendered (reauthorized above!).
     // Issued drafts serve their immutable issued artifact; unissued drafts serve their DRAFT-watermarked PDF.
@@ -5165,15 +5254,15 @@ export class QuotationsService {
       lifecycleState: 'issued',
       issuedAt: issuedAtIso,
     });
-    const { html, template } = renderQuoteDocumentHtml(doc);
+    const renderedDoc = await this.renderDocumentHtmlFast(ws, doc);
     const hf = buildRunningHeaderFooterTemplates(doc);
-    const result = await this.pdf.renderHtmlToPdfDetailed(html, {
-      landscape: template.orientation === 'landscape',
+    const result = await this.pdf.renderHtmlToPdfDetailed(renderedDoc.html, {
+      landscape: renderedDoc.orientation === 'landscape',
       displayHeaderFooter: true,
       headerTemplate: hf.headerTemplate,
       footerTemplate: hf.footerTemplate,
       margin:
-        template.orientation === 'landscape'
+        renderedDoc.orientation === 'landscape'
           ? { top: '14mm', right: '10mm', bottom: '15mm', left: '10mm' }
           : { top: '16mm', right: '12mm', bottom: '16mm', left: '12mm' },
     });

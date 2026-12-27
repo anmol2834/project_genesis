@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Inject, Param, Post, Put, Query, Req, Res } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpStatus, Inject, Optional, Param, Post, Put, Query, Req, Res } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import type { FastifyReply, FastifyRequest } from 'fastify';
@@ -16,6 +16,7 @@ import {
   ConversationWorkflowService,
   startQuoteFromSelectionSchema,
 } from '../services/conversation-workflow.service.js';
+import { WorkspaceTemplateService } from '../../quotations/services/workspace-template.service.js';
 import { ConversationService } from '../services/conversation.service.js';
 import { ResultSessionService } from '../services/result-session.service.js';
 import { actorScopeFromAccess } from '../thread-access.js';
@@ -45,6 +46,7 @@ export class ConversationsController {
     @Inject(ConversationAttachmentService) private readonly attachments: ConversationAttachmentService,
     @Inject(ResultSessionService) private readonly resultSessions: ResultSessionService,
     @Inject(ConversationWorkflowService) private readonly workflows: ConversationWorkflowService,
+    @Optional() @Inject(WorkspaceTemplateService) private readonly workspaceTemplates?: WorkspaceTemplateService,
   ) {}
 
   /* ------------------------------------------------------ Threads ------- */
@@ -164,11 +166,22 @@ export class ConversationsController {
   @RequireWorkspace('knowledge.read')
   @Throttle({ default: { limit: 40, ttl: 60_000 } })
   @Post('turns')
-  submitTurn(
+  async submitTurn(
     @CurrentUser() user: AuthContext,
     @CurrentWorkspace() access: WorkspaceAccess,
     @Body({ schema: turnInputSchema }) body: TurnInput,
   ) {
+    // Strict compulsory gate: workspace must select or design a quotation template before using chat
+    if (this.workspaceTemplates) {
+      const hasTemplate = await this.workspaceTemplates.hasSelectedTemplate(access.workspaceId);
+      if (!hasTemplate) {
+        throw apiError(
+          HttpStatus.PRECONDITION_REQUIRED,
+          'template_selection_required',
+          'Please select or design a quotation template on the Templates page before using ProxiPilot Chat.',
+        );
+      }
+    }
     const effectiveAudience = authorizeAudience(access, body.requestedAudience);
     return this.conversations.submitTurn(
       {

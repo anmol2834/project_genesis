@@ -1474,12 +1474,28 @@ export class ConversationService {
       !/\b(?:continue|resume|skip|drop|ignore|omit|leave\s+out|without|chhod|rehne|baaki|baki|undo|revert|hatao|remove|sirf|only|agar|what\s+if|kya\s+baaki|net\s+kitna|delivery\s+address\s+.*kar|sirf\s+is\s+quote)\b/i.test(
         ctx.message,
       );
+    // Independent catalog lookup / fresh product-price question must NEVER be hijacked by an earlier quotation!
+    // (e.g. "Give me the price of the automatic sensor-operated tap." -> fresh catalog price lookup, NOT Quotation 2's discounted total!)
+    const explicitlyReferencesActiveQuote =
+      /\b(?:this\s+quot(?:e|ation)|my\s+quot(?:e|ation)|the\s+quot(?:e|ation)|current\s+quot(?:e|ation)|quot(?:e|ation)\s*\d+|qtn?-[a-z0-9-]+|active\s+quote|net\s+total|grand\s+total|sub[\s-]?total|bill\s+to|ship\s+to|billing\s+address|delivery\s+address|preview|draft\s+pdf)\b/i.test(
+        ctx.message,
+      );
+    const isFreshIndependentCatalogLookup =
+      !explicitlyReferencesActiveQuote &&
+      (parsed.task === 'exact_lookup' || parsed.task === 'catalog_browse' || parsed.task === 'compare_options') &&
+      /^(?:please\s+|pls\s+)?(?:give\s+me|what(?:'s|\s+is)|tell\s+me|show\s+me|find|search|look\s+up|check|suggest|recommend|compare)\b/i.test(
+        ctx.message.trim(),
+      ) &&
+      !/\b(?:add|apply|change|update|remove|delete|drop|undo|revert|skip|confirm|discount|gst|tax|shipping|freight)\b/i.test(
+        ctx.message,
+      );
     const hasCaseContext = nextCases.length > 0 || Boolean(ctx.memory.activeReviewId);
 
     if (
       ctx.attachmentIds.length === 0 &&
       hasCaseContext &&
       !isFreshNewQuoteCreation &&
+      !isFreshIndependentCatalogLookup &&
       parsed.task !== 'greeting' &&
       parsed.task !== 'platform_help' &&
       parsed.task !== 'schedule_action' &&
@@ -2248,7 +2264,7 @@ export class ConversationService {
                 updated.id,
                 scope.effectiveAudience,
                 scope.capabilities,
-                { turnId: ctx.turnId, prefetchedReview: updated, readOnly: true },
+                { turnId: ctx.turnId, prefetchedReview: updated },
               );
             }
             upsertThreadCase({
@@ -3993,8 +4009,17 @@ export class ConversationService {
         const canSaveToCatalog =
           scope.capabilities.includes('knowledge.import') &&
           scope.capabilities.includes('knowledge.publish');
-        if (compatNotes.length === 0) {
-          nextPendingMissingCatalogItems = requirements.map((r) => ({
+        // Distinguish concise concrete product/SKU names vs broad narrative/functional scenarios:
+        // NEVER offer to index an abstract goal or multi-item business scenario into pgvector!
+        const ABSTRACT_OR_BROAD_NEED_RE =
+          /\b(?:we\s+are|i\s+want\s+to|suggest\s+|prepare\s+a\s+quot|find\s+relevant|allows?\s+\w+\s+to|without\s+requiring|improving\s+|managing\s+|organizing\s+|keeping\s+|maintaining\s+|setting\s+up|furnishing\s+|equipping\s+|essential\s+\w+\s+equipment|for\s+all\s+(?:rooms|floors|offices|branches|areas|departments)|(?:products?|items?|solutions?|equipment|services?)\s+for\s+|complete\s+(?:product|service)\s+list)\b/i;
+        const concreteMissingReqs = requirements.filter((r) => {
+          const label = (r.normalizedQuery ?? r.rawText).trim();
+          const wordCount = label.split(/\s+/).filter(Boolean).length;
+          return !r.isIndirectNeed && wordCount >= 1 && wordCount <= 8 && !ABSTRACT_OR_BROAD_NEED_RE.test(label);
+        });
+        if (compatNotes.length === 0 && concreteMissingReqs.length > 0 && concreteMissingReqs.length === requirements.length) {
+          nextPendingMissingCatalogItems = concreteMissingReqs.map((r) => ({
             title: (r.normalizedQuery ?? r.rawText).trim(),
             quantity: r.quantity ?? null,
             unit: r.unit ?? null,
@@ -4003,13 +4028,20 @@ export class ConversationService {
             requestedAt: anchorNowIso,
           }));
         }
+        const reqLabels = requirements
+          .map((r) => (r.normalizedQuery ?? r.rawText).trim())
+          .filter(Boolean);
+        const isNarrativeOrBroad = concreteMissingReqs.length !== requirements.length;
         directResponseText =
           compatNotes.length > 0
             ? compatNotes.join(' ')
-            : `I did not find any verified catalog items matching ${requirements.map((r) => `"${r.normalizedQuery ?? r.rawText}"`).join(', ')}. ` +
-              (canSaveToCatalog
-                ? `Please share the **unit price** and a short **description/specs** (plus optional SKU) — I’ll save it to your **Product Catalog & AI search index (pgvector)** for future quotes and prepare your quotation right away (or say *"quote only"* to use it just for this quote).`
-                : `Share an exact catalog code, or tell me the unit price if you want to add it as a quote-only custom item.`);
+            : isNarrativeOrBroad
+              ? `I searched your organization's catalog but did not find verified products matching ${reqLabels.map((l) => `"${l}"`).join(', ')}. ` +
+                `Could you specify which product categories or models from your catalog you want included (or share an exact SKU / product name)?`
+              : `I did not find any verified catalog items matching ${reqLabels.map((l) => `"${l}"`).join(', ')}. ` +
+                (canSaveToCatalog
+                  ? `Please share the **unit price** and a short **description/specs** (plus optional SKU) — I’ll save it to your **Product Catalog & AI search index (pgvector)** for future quotes and prepare your quotation right away (or say *"quote only"* to use it just for this quote).`
+                  : `Share an exact catalog code, or tell me the unit price if you want to add it as a quote-only custom item.`);
       } else if (scope.actorId && scope.capabilities.includes('quotes.review')) {
         const shippingCharge = requirements.find((r) => r.shippingCharges)?.shippingCharges ?? null;
         const freightCharge =
@@ -4050,18 +4082,54 @@ export class ConversationService {
         }
         if (buyerTaxId) initialBuyerDetails.taxId = buyerTaxId;
 
-        const reviewLines = resolvedEntries.map(({ req, resolution }) => {
-          if (resolution.status === 'resolved') {
-            const hit = resolution.chosen;
+        // Commercial quotation safety invariant (Section 15):
+        // ONLY verified canonical catalog entities (with a real tenant-verified entityId) may enter
+        // normal quotation lines! Never convert an unresolved free-text requirement sentence (e.g.
+        // "A system that allows hotel guests to use cards to access their rooms") into a quotation line.
+        const reviewLines = resolvedEntries
+          .filter(({ req, resolution }) => {
+            if (resolution.status === 'resolved') return true;
+            // Allow an explicit short SKU / concise named product placeholder ONLY when mixed with
+            // other resolved lines in a structured multi-item RFQ (never long narrative/functional sentences!)
+            const label = (req.normalizedQuery ?? req.rawText).trim();
+            const wordCount = label.split(/\s+/).filter(Boolean).length;
+            return (
+              !req.isIndirectNeed &&
+              resolvedCount > 0 &&
+              wordCount <= 8 &&
+              !/\b(?:allows?\s+\w+\s+to|system\s+that|find\s+relevant|prepare\s+a\s+quot|suggest\s+matching)\b/i.test(
+                label,
+              )
+            );
+          })
+          .map(({ req, resolution }) => {
+            if (resolution.status === 'resolved') {
+              const hit = resolution.chosen;
+              return {
+                requirementText: req.rawText,
+                requestedCode: hit.code,
+                entityId: hit.entityId,
+                itemCode: hit.code,
+                itemTitle: hit.title,
+                itemKind: (hit.entityKind === 'service_offering' ? 'service_offering' : 'product_variant') as
+                  | 'product_variant'
+                  | 'service_offering',
+                requestedQuantity: req.quantity ?? null,
+                quotedQuantity: req.quantity ?? null,
+                unit: req.unit ?? null,
+                location: 'default',
+                discountPct: commercialFacts?.discountPct ?? 0,
+                excluded: false,
+                excludedAcknowledged: false,
+              };
+            }
             return {
               requirementText: req.rawText,
-              requestedCode: hit.code,
-              entityId: hit.entityId,
-              itemCode: hit.code,
-              itemTitle: hit.title,
-              itemKind: (hit.entityKind === 'service_offering' ? 'service_offering' : 'product_variant') as
-                | 'product_variant'
-                | 'service_offering',
+              requestedCode: req.entityRefs[0]?.raw ?? null,
+              entityId: null,
+              itemCode: null,
+              itemTitle: req.normalizedQuery ?? req.rawText,
+              itemKind: 'product_variant' as const,
               requestedQuantity: req.quantity ?? null,
               quotedQuantity: req.quantity ?? null,
               unit: req.unit ?? null,
@@ -4070,23 +4138,7 @@ export class ConversationService {
               excluded: false,
               excludedAcknowledged: false,
             };
-          }
-          return {
-            requirementText: req.rawText,
-            requestedCode: req.entityRefs[0]?.raw ?? null,
-            entityId: null,
-            itemCode: null,
-            itemTitle: req.normalizedQuery ?? req.rawText,
-            itemKind: 'product_variant' as const,
-            requestedQuantity: req.quantity ?? null,
-            quotedQuantity: req.quantity ?? null,
-            unit: req.unit ?? null,
-            location: 'default',
-            discountPct: commercialFacts?.discountPct ?? 0,
-            excluded: false,
-            excludedAcknowledged: false,
-          };
-        });
+          });
 
         if (hasExistingThreadContext) {
           await this.workflows.retireOpenSelectionActions(ws, ctx.threadId);
@@ -4191,6 +4243,7 @@ export class ConversationService {
           const unresolvedItemEntries = resolvedEntries.filter((e) => e.resolution.status !== 'resolved');
 
           const parts: string[] = [];
+          const cur = review.totals?.currency ?? freightCharge?.currency ?? 'INR';
           if (knownQtyLines.length > 0) {
             const savedList = knownQtyLines
               .map((l) => `${l.quotedQuantity} × ${l.itemTitle ?? l.requirementText}`)
@@ -4201,7 +4254,20 @@ export class ConversationService {
                 ` with **${knownQtyLines.length}** known quantities (${savedList}).`,
             );
           } else {
-            parts.push(`I’ve saved **${activeLines.length} line(s)**${buyerName ? ` for **${buyerName}**` : ''}.`);
+            const matchedBulletList = activeLines
+              .map((l) => {
+                const label = l.itemTitle?.trim() || l.itemCode?.trim() || l.requirementText;
+                const codeTag = l.itemCode?.trim() ? ` (\`${l.itemCode.trim()}\`)` : '';
+                const priceTag =
+                  l.unitPrice && Number(l.unitPrice) > 0
+                    ? ` — ${formatBriefMoney(l.unitPrice, l.currency ?? cur)}`
+                    : '';
+                return `- **${label}**${codeTag}${priceTag}`;
+              })
+              .join('\n');
+            parts.push(
+              `I matched **${activeLines.length}** verified catalog item(s)${buyerName ? ` for **${buyerName}**` : ''}:\n\n${matchedBulletList}`,
+            );
           }
 
           if (unresolvedItemEntries.length > 0) {
@@ -4210,11 +4276,16 @@ export class ConversationService {
               scope.capabilities.includes('knowledge.publish');
             const gapMsgs = unresolvedItemEntries.map((e) => {
               if (e.compatGap) return `**${e.req.normalizedQuery ?? e.req.rawText}**: ${e.compatGap.message}`;
-              return `**${e.req.normalizedQuery ?? e.req.rawText}**: not found in your uploaded catalog (left unpriced)`;
+              return `**${e.req.normalizedQuery ?? e.req.rawText}**: no verified catalog match found`;
+            });
+            const hasConcreteMissing = unresolvedItemEntries.some((e) => {
+              if (e.compatGap) return false;
+              const lbl = (e.req.normalizedQuery ?? e.req.rawText).trim();
+              return !e.req.isIndirectNeed && lbl.split(/\s+/).filter(Boolean).length <= 8;
             });
             parts.push(
               `Needs confirmation:\n${gapMsgs.map((m) => `- ${m}`).join('\n')}` +
-                (unresolvedItemEntries.some((e) => !e.compatGap)
+                (hasConcreteMissing
                   ? canSaveToCatalog
                     ? `\n\nTo add the missing item(s) to your **Product Catalog & AI search index (pgvector)** for future quotes, reply with the **unit price** and a short **description/specs** (plus optional SKU). Say *"quote only"* to use it only for this quotation, or *"skip"* to generate the quotation with the verified items.`
                     : `\n\nShare an exact catalog code or quote-only unit price (or say *"skip"* to generate the quotation with the verified items).`
@@ -4224,12 +4295,57 @@ export class ConversationService {
 
           if (missingQtyLines.length > 0) {
             const missingNames = missingQtyLines
-              .map((l) => l.requirementText || l.itemTitle || `Line #${l.ordinal}`)
+              .map((l) => {
+                const title = l.itemTitle?.trim() || l.itemCode?.trim() || l.requirementText || `Line #${l.ordinal}`;
+                return l.itemCode?.trim() && !title.includes(l.itemCode.trim())
+                  ? `${title} (${l.itemCode.trim()})`
+                  : title;
+              })
               .join(', ');
             parts.push(
               `What quantities do you need for the remaining **${missingQtyLines.length}** item(s): ${missingNames}? ` +
                 `(You can reply with the numbers in order or name each item.)`,
             );
+          }
+
+          // Never leave the user at a silent dead-end when all lines & quantities are known
+          // but a commercial blocker (e.g. missing catalog unit price or unconfirmed line) prevented draft generation!
+          if (missingQtyLines.length === 0 && unresolvedItemEntries.length === 0) {
+            const unpricedLines = activeLines.filter((l) => !l.unitPrice || Number(l.unitPrice) <= 0);
+            const otherBlockers = (review.unresolvedDecisions ?? []).filter((d) => d.severity === 'blocking');
+            if (unpricedLines.length > 0) {
+              const unpricedBullets = unpricedLines
+                .map((l) => {
+                  const lbl = l.itemTitle?.trim() || l.itemCode?.trim() || l.requirementText;
+                  const codeTag = l.itemCode?.trim() ? ` (\`${l.itemCode.trim()}\`)` : '';
+                  return `- **${lbl}**${codeTag}: no verified unit price in your catalog`;
+                })
+                .join('\n');
+              parts.push(
+                `Needs confirmation before generating the draft:\n${unpricedBullets}\n\n` +
+                  `Share the unit price(s) to include them, or say *"skip"* to exclude unpriced line(s) and open your quotation preview.`,
+              );
+            } else if (otherBlockers.length > 0) {
+              parts.push(
+                `Needs confirmation before generating the draft:\n${otherBlockers.map((b) => `- ${b.message}`).join('\n')}`,
+              );
+            } else {
+              // No real blocker remains — mount the live Draft Preview card immediately!
+              workflowContract = await this.workflows.computeContractForReview(
+                ws,
+                ctx.threadId,
+                review.id,
+                scope.effectiveAudience,
+                scope.capabilities,
+                { turnId: ctx.turnId, prefetchedReview: review },
+              );
+              const totalAmt = review.totals?.grandTotal ?? review.totals?.subtotal ?? null;
+              const taxSuffix = review.totals?.taxConfirmed ? ' incl. tax' : ' before tax';
+              parts.push(
+                `${totalAmt && Number(totalAmt) > 0 ? `Total: **${formatBriefMoney(totalAmt, cur)}**${taxSuffix}. ` : ''}` +
+                  `Click **Open** below to preview or edit any field, send changes here in chat, or click **Confirm** to generate your downloadable PDF.`,
+              );
+            }
           }
 
           directResponseText = parts.join('\n\n');

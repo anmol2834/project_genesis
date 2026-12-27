@@ -26,6 +26,13 @@ export type RequestedOfferingRole =
   | 'service'
   | 'consumable';
 
+export interface NumericSpecConstraint {
+  kind: 'magnification' | 'volume_ml' | 'power_w' | 'weight_kg';
+  operator: '>=' | '>' | '<=' | '<' | '=';
+  value: number;
+  raw: string;
+}
+
 export interface AnalyzedDemand {
   rawQuery: string;
   normalizedQuery: string;
@@ -39,12 +46,16 @@ export interface AnalyzedDemand {
     wallHung: boolean;
     wallMountedPreferred: boolean;
     commercialGrade: boolean;
+    dualSided: boolean;
+    oneSided: boolean;
+    cordlessOrWireless: boolean;
     standaloneUnit: boolean;
     excludeConcealedBody: boolean;
     excludeWaterCloset: boolean;
     excludeToiletPaper: boolean;
     requiresCompatibilityProof: boolean;
   };
+  numericConstraints: NumericSpecConstraint[];
   explicitPreferences: string[];
   softPreferences: string[];
 }
@@ -77,7 +88,16 @@ export interface VerifiableCandidate {
 }
 
 export type CandidateRelevanceVerdict =
-  | { accepted: true; matchStrength: 'exact' | 'strong' | 'standard'; role: CapabilityRole; reasons: string[] }
+  | {
+      accepted: true;
+      matchStrength: 'exact' | 'strong' | 'standard';
+      role: CapabilityRole;
+      /** Higher means the candidate explicitly confirms more requested polarity/numeric/spec constraints. */
+      constraintScore: number;
+      /** True when source metadata explicitly marks this item as Finish Goods / complete_equipment (not noisy Spare Parts). */
+      isPrimaryCompleteGoods: boolean;
+      reasons: string[];
+    }
   | { accepted: false; reasonCode: string; reason: string; needsCompatibilityClarification?: boolean };
 
 const SELECTABLE_KINDS = new Set(['product_variant', 'service_offering', 'product_family', 'offer']);
@@ -95,7 +115,7 @@ const STOP_WORDS = new Set([
   'quote', 'quotation', 'quotations', 'qoute', 'qoutation', 'quation', 'qutation', 'price', 'prices', 'pricing', 'rate', 'rates', 'cost', 'costs', 'budget', 'estimate',
   'under', 'below', 'above', 'over', 'between', 'upto', 'less', 'more', 'than', 'max', 'min', 'maximum', 'minimum', 'around', 'approx', 'only', 'just',
   'rs', 'inr', 'usd', 'rupee', 'rupees', 'dollar', 'dollars',
-  'all', 'some', 'any', 'good', 'best', 'new', 'top', 'available', 'verified', 'matching', 'options', 'option',
+  'all', 'some', 'any', 'good', 'best', 'new', 'top', 'available', 'verified', 'matching', 'options', 'option', 'suitable', 'relevant', 'known', 'called', 'also', 'carry', 'materials', 'supplies', 'hotel', 'hotels', 'room', 'rooms', 'guest', 'guests', 'entrance', 'entrances', 'washroom', 'washrooms', 'bathroom', 'bathrooms', 'office', 'offices', 'building', 'facility', 'functionality', 'feature', 'features', 'least', 'magnification', 'zoom', 'power', 'capacity', 'weight',
   'model', 'models', 'type', 'types', 'kind', 'kinds', 'item', 'items', 'product', 'products', 'unit', 'units', 'pcs', 'pc', 'piece', 'pieces', 'nos', 'no', 'qty', 'quantity', 'quantities',
   'mujhe', 'hume', 'hamein', 'hum', 'mera', 'meri', 'mere', 'chahiye', 'chaiye', 'dikhao', 'dikhaiye', 'batao', 'bataiye', 'sirf', 'aur', 'ka', 'ki', 'ke', 'ko', 'se', 'par', 'pe', 'mein', 'me', 'hai', 'hain', 'ek', 'koi', 'kya', 'karo', 'kar',
 ]);
@@ -109,7 +129,7 @@ const SYNONYM_GROUPS: ReadonlyArray<readonly string[]> = [
   ['dispenser', 'dispensers'],
   ['soap', 'sanitizer', 'sanitiser', 'liquid'],
   ['paper', 'towel', 'towels', 'napkin', 'napkins', 'tissue', 'hrt', 'jrt', 'mfold', 'cfold', 'multifold'],
-  ['automatic', 'auto', 'sensor', 'touchless', 'infrared', 'handsfree'],
+  ['automatic', 'auto', 'sensor', 'touchless', 'infrared', 'handsfree', 'contactless', 'contactfree'],
   ['stainless', 'steel', 'ss', 'ss304', '304', 'ss202', '202'],
   ['mounting', 'mount', 'mounted', 'bracket', 'brackets', 'clip', 'clips', 'fixing', 'clamp'],
   ['kit', 'kits', 'set', 'sets', 'bracket', 'brackets', 'clip', 'clips'],
@@ -120,6 +140,13 @@ const SYNONYM_GROUPS: ReadonlyArray<readonly string[]> = [
   ['curve', 'curved'],
   ['brush', 'brushed', 'brushless'],
   ['rectangle', 'rectangular'],
+  ['cart', 'carts', 'trolley', 'trolleys', 'caddy', 'caddies'],
+  ['refrigerator', 'refrigerators', 'fridge', 'fridges', 'minibar', 'minibars', 'chiller', 'cooler'],
+  ['barrier', 'barriers', 'stanchion', 'stanchions', 'queue', 'qmanager', 'manager', 'post', 'posts'],
+  ['polisher', 'polishers', 'shiner', 'shining', 'cleaner', 'cleaners', 'cleaning'],
+  ['shoe', 'shoes', 'sole', 'soles', 'footwear'],
+  ['lock', 'locks', 'keycard', 'rfid', 'access'],
+  ['combined', 'combo', 'recessed', 'integrated', 'panel'],
 ];
 
 const SYNONYM_LOOKUP = new Map<string, string[]>();
@@ -226,6 +253,21 @@ export function expandQuerySynonymsForSearch(rawQuery: string, maxVariants = 4):
     ['brush-motor', 'brushless'],
     ['brush motor', 'brushless'],
     ['wash basin', 'basin'],
+    ['mini refrigerator', 'minibar'],
+    ['mini fridge', 'minibar'],
+    ['refrigerator', 'minibar'],
+    ['queue barrier', 'queue manager'],
+    ['queue manager', 'queue barrier'],
+    ['housekeeping cart', 'housekeeping trolley'],
+    ['housekeeping carts', 'housekeeping trolley'],
+    ['cleaning cart', 'housekeeping trolley'],
+    ['cleaning trolley', 'housekeeping trolley'],
+    ['shoe sole', 'shoe shining'],
+    ['cleaning shoe', 'shoe shining'],
+    ['shoe cleaner', 'shoe shining'],
+    ['card access', 'rfid lock'],
+    ['key card', 'rfid lock'],
+    ['cards to access', 'rfid hotel lock'],
     ['hand drier', 'hand dryer'],
     ['drier', 'dryer'],
     ['infrared sensor', 'automatic sensor'],
@@ -307,7 +349,7 @@ export function extractCoreLexicalPhrases(rawQuery: string): string[] {
 
 function isQualifierWord(tok: string): boolean {
   if (
-    /^(?:automatic|auto|manual|non|push|press|lever|sensor|touchless|infrared|electric|battery|brush|brushed|brushless|motor|motors|dc|ac|ss|ss304|304|stainless|steel|brass|copper|abs|plastic|ceramic|glass|acrylic|pvd|coated|finish|polished|satin|wall|hung|mounted|mount|counter|table|under|top|deck|pillar|recessed|behind|mirror|commercial|industrial|heavy|low|traffic|duty|high|speed|white|black|silver|gold|bronze|matte|glossy|chrome|rose|grey|gray|compact|mini|large|small|long|short|square|round|curve|curved|neck|shape|shaped|single|double|dual|slim|slimmest|ultra|thin|jet|blade|hrt|jrt|handicap|safety|standard|universal|\d+(?:ml|l|w|kw|mm|cm|m|ft)?)$/i.test(
+    /^(?:automatic|auto|manual|non|push|press|lever|sensor|touchless|infrared|electric|battery|operated|powered|driven|activated|controlled|enabled|equipped|based|grade|rated|proof|resistant|free|friendly|dual|double|single|one|two|sided|side|sides|cordless|wireless|wired|corded|combined|combo|integrated|modular|multi|brush|brushed|brushless|motor|motors|dc|ac|ss|ss304|304|stainless|steel|brass|copper|abs|plastic|ceramic|glass|acrylic|pvd|coated|finish|polished|satin|wall|hung|mounted|mount|counter|table|under|top|deck|pillar|recessed|behind|mirror|commercial|industrial|heavy|low|traffic|duty|high|speed|white|black|silver|gold|bronze|matte|glossy|chrome|rose|grey|gray|compact|mini|large|small|long|short|square|round|curve|curved|neck|shape|shaped|slim|slimmest|ultra|thin|jet|blade|hrt|jrt|handicap|safety|standard|universal|\d+(?:\.\d+)?(?:x|ml|l|ltr|w|kw|mm|cm|m|ft|kg|g|inch)?)$/i.test(
       tok,
     )
   ) {
@@ -345,10 +387,16 @@ export function analyzeRequestedDemand(rawQuery: string): AnalyzedDemand {
     /\b(?:mounting\s+kits?|wall\s+mount(?:ing)?\s+kits?|mounting\s+brackets?|brackets?|clips?|fixing\s+kits?|stands?\s+only|adapters?|hoses?|accessory|accessories|covers?\s+only)\b/i.test(
       normalizedQuery,
     );
+  const describesPhysicalCleaningEquipment =
+    /\b(?:product|machine|equipment|device|unit|system|cart|carts|trolley|trolleys|cleaner|cleaners|polisher|shiner|vacuum|sweeper|scrubber|mop|bucket|station|dispenser)\b/i.test(
+      normalizedQuery,
+    );
   const wantsService =
     /\b(?:service|installation|commissioning|maintenance|amc|repair|visit|visits|consultation|consulting|audit|inspection|cleaning|calibration|training)\b/i.test(
       normalizedQuery,
-    ) && !/\b(?:service\s+cart|trolley)\b/i.test(normalizedQuery);
+    ) &&
+    !/\b(?:service\s+cart|service\s+trolley|trolley|trolleys|cart|carts)\b/i.test(normalizedQuery) &&
+    !(describesPhysicalCleaningEquipment && !/\b(?:amc|maintenance|visit|visits|consultation|consulting|audit|inspection|training|repair|calibration)\b/i.test(normalizedQuery));
   const wantsConsumable =
     /\b(?:refill|liquid\s+soap|foam\s+soap|sanitizer\s+liquid|paper\s+roll|tissue\s+roll|soap\s+solution|detergent)\b/i.test(
       normalizedQuery,
@@ -385,7 +433,87 @@ export function analyzeRequestedDemand(rawQuery: string): AnalyzedDemand {
     /\b(?:commercial|industrial|heavy[\s-]?duty|high[\s-]?traffic)\b/i.test(normalizedQuery) ||
     hasFuzzyQualifierToken(tokens, ['commercial', 'industrial']);
 
-  const asksComboPanel = /\b(?:3\s*in\s*1|3-in-1|combined|combo|recessed\s+panel|recessed\s+washroom|cabinet|behind\s+mirror|multi[\s-]?function)\b/i.test(
+  const dualSided = /\b(?:dual[\s-]?sided?|double[\s-]?sided?|2[\s-]?sided?|two[\s-]?sided?|both\s+sides?)\b/i.test(
+    normalizedQuery,
+  );
+  const oneSided =
+    !dualSided && /\b(?:one[\s-]?sided?|single[\s-]?sided?|1[\s-]?sided?)\b/i.test(normalizedQuery);
+  const cordlessOrWireless = /\b(?:cordless|wireless)\b/i.test(normalizedQuery);
+
+  // Extract universal numeric specification constraints (e.g. "at least 5X magnification", "minimum 1000ml", ">= 1800W", "up to 30L")
+  const numericConstraints: NumericSpecConstraint[] = [];
+  const parseOp = (rawOp: string | undefined): NumericSpecConstraint['operator'] => {
+    const s = (rawOp ?? '').toLowerCase().trim();
+    if (/^(?:at\s+least|min(?:imum)?|>=|or\s+more|\+)$/.test(s)) return '>=';
+    if (/^(?:more\s+than|above|over|greater\s+than|>)$/.test(s)) return '>';
+    if (/^(?:at\s+most|max(?:imum)?|up\s*to|upto|<=)$/.test(s)) return '<=';
+    if (/^(?:less\s+than|below|under|<)$/.test(s)) return '<';
+    return '=';
+  };
+  // 1) Magnification (e.g., "at least 5X magnification", "5x zoom", "minimum 7×")
+  const magRe =
+    /\b(?:(at\s+least|min(?:imum)?|more\s+than|above|over|greater\s+than|at\s+most|max(?:imum)?|up\s*to|upto|less\s+than|below|under|>=|<=|>|<)\s+)?(\d+(?:\.\d+)?)\s*[x×](?:\s*(?:magnif(?:ication|ying)?|zoom))?\b/gi;
+  const hasMagnifContext = /\b(?:magnif|mirror|lens|loupe|microscope|zoom|binocular|optical)\b/i.test(normalizedQuery);
+  if (hasMagnifContext) {
+    for (const m of normalizedQuery.matchAll(magRe)) {
+      const val = Number(m[2]);
+      if (Number.isFinite(val) && val > 0 && val <= 100) {
+        numericConstraints.push({
+          kind: 'magnification',
+          operator: m[1] ? parseOp(m[1]) : '=',
+          value: val,
+          raw: m[0].trim(),
+        });
+      }
+    }
+  }
+  // 2) Volume / capacity ("at least 1000ml", "minimum 30L", "up to 50 ltr")
+  const volRe =
+    /\b(at\s+least|min(?:imum)?|more\s+than|above|over|greater\s+than|at\s+most|max(?:imum)?|up\s*to|upto|less\s+than|below|under|>=|<=|>|<)\s+(\d+(?:\.\d+)?)\s*(ml|l|ltrs?|liters?|litres?)\b/gi;
+  for (const m of normalizedQuery.matchAll(volRe)) {
+    const val = Number(m[2]);
+    const unit = m[3].toLowerCase();
+    if (Number.isFinite(val) && val > 0) {
+      numericConstraints.push({
+        kind: 'volume_ml',
+        operator: parseOp(m[1]),
+        value: unit === 'ml' ? val : val * 1000,
+        raw: m[0].trim(),
+      });
+    }
+  }
+  // 3) Power ("at least 1800W", "minimum 2kW")
+  const powRe =
+    /\b(at\s+least|min(?:imum)?|more\s+than|above|over|greater\s+than|at\s+most|max(?:imum)?|up\s*to|upto|less\s+than|below|under|>=|<=|>|<)\s+(\d+(?:\.\d+)?)\s*(w|watts?|kw)\b/gi;
+  for (const m of normalizedQuery.matchAll(powRe)) {
+    const val = Number(m[2]);
+    const unit = m[3].toLowerCase();
+    if (Number.isFinite(val) && val > 0) {
+      numericConstraints.push({
+        kind: 'power_w',
+        operator: parseOp(m[1]),
+        value: unit === 'kw' ? val * 1000 : val,
+        raw: m[0].trim(),
+      });
+    }
+  }
+  // 4) Weight ("at least 10kg", "up to 5kg")
+  const wtRe =
+    /\b(at\s+least|min(?:imum)?|more\s+than|above|over|greater\s+than|at\s+most|max(?:imum)?|up\s*to|upto|less\s+than|below|under|>=|<=|>|<)\s+(\d+(?:\.\d+)?)\s*(kg|kgs?|g|grams?)\b/gi;
+  for (const m of normalizedQuery.matchAll(wtRe)) {
+    const val = Number(m[2]);
+    const unit = m[3].toLowerCase();
+    if (Number.isFinite(val) && val > 0) {
+      numericConstraints.push({
+        kind: 'weight_kg',
+        operator: parseOp(m[1]),
+        value: unit.startsWith('k') ? val : val / 1000,
+        raw: m[0].trim(),
+      });
+    }
+  }
+
+  const asksComboPanel = /\b(?:2\s*in\s*1|2-in-1|3\s*in\s*1|3-in-1|4\s*in\s*1|combined|combo|all[\s-]?in[\s-]?one|recessed\s+panel|recessed\s+washroom|cabinet|behind\s+mirror|multi[\s-]?function|multiple\s+facilities)\b/i.test(
     normalizedQuery,
   );
   const asksConcealed = /\b(?:concealed|rough[\s-]?in|flush\s+valve|body\s+only)\b/i.test(normalizedQuery);
@@ -396,7 +524,23 @@ export function analyzeRequestedDemand(rawQuery: string): AnalyzedDemand {
   const isFaucetRequest = /\b(?:faucet|faucets|tap|taps|mixer|mixers)\b/i.test(normalizedQuery);
   const isPaperTowelRequest = /\b(?:paper\s+towel|hand\s+towel|towel\s+dispenser)\b/i.test(normalizedQuery);
 
-  const coreTokens = tokens.filter((t) => !isQualifierWord(t) && !/^\d+(?:\.\d+)?$/.test(t));
+  // When a concrete equipment head noun precedes a functional-purpose infinitive tail
+  // (e.g., "housekeeping carts to carry cleaning materials, towels and room supplies",
+  // "racks to store network switches and cables"), derive headTokens from the equipment head
+  // so auxiliary nouns inside the purpose tail don't cause false head-token rejection.
+  const purposeSplitMatch =
+    /^(.+?)\s+(?:to|used\s+to|designed\s+to|meant\s+to)\s+(?:carry|hold|store|transport|move|organize|keep|collect|dispense|manage|support|handle|house)\b/i.exec(
+      normalizedQuery,
+    );
+  const purposePrefixCore = purposeSplitMatch?.[1]
+    ? tokenizeNormalized(purposeSplitMatch[1]).filter(
+        (t) => !STOP_WORDS.has(t) && !isQualifierWord(t) && !/^\d+(?:\.\d+)?$/.test(t),
+      )
+    : [];
+  const coreTokens =
+    purposePrefixCore.length > 0
+      ? purposePrefixCore
+      : tokens.filter((t) => !isQualifierWord(t) && !/^\d+(?:\.\d+)?$/.test(t));
   const headTokens = coreTokens.length > 0 ? coreTokens : tokens.filter((t) => !/^\d+(?:\.\d+)?$/.test(t));
   const headTokenGroups = headTokens.map(expandTokenGroup);
 
@@ -424,6 +568,9 @@ export function analyzeRequestedDemand(rawQuery: string): AnalyzedDemand {
       wallHung,
       wallMountedPreferred,
       commercialGrade,
+      dualSided,
+      oneSided,
+      cordlessOrWireless,
       standaloneUnit: requestedRole === 'complete_equipment' && !asksComboPanel,
       excludeConcealedBody: isFaucetRequest && !asksConcealed,
       excludeWaterCloset: isBasinRequest && !asksCloset,
@@ -431,6 +578,7 @@ export function analyzeRequestedDemand(rawQuery: string): AnalyzedDemand {
       requiresCompatibilityProof:
         requestedRole === 'accessory' && /\b(?:mounting\s+kits?|brackets?|clips?|fixing\s+kits?)\b/i.test(normalizedQuery),
     },
+    numericConstraints,
     explicitPreferences,
     softPreferences,
   };
@@ -573,18 +721,23 @@ export function verifyCandidateRelevance(
     }
   }
 
-  // 3) Structural Exclusion Guards (Combo Panels, Recessed Mounts, Concealed Bodies, Closets, Toilet Paper)
+  // 3) Structural Exclusion Guards (Combo Panels, Multi-Product Bundles, Recessed Mounts, Concealed Bodies, Closets, Toilet Paper)
   if (demand.qualifiers.standaloneUnit) {
-    if (
-      /\b(?:3\s*in\s*1|3-in-1|combined\s+cabinet|recessed\s+washroom\s+panel|recessed\s+panel|recessed\s+mount(?:ed)?|in[\s-]?wall\s+recessed|multi[\s-]?function\s+recessed|behind\s+mirror)\b/i.test(
+    const isMultiProductBundle =
+      /\b(?:2\s*in\s*1|2-in-1|3\s*in\s*1|3-in-1|4\s*in\s*1|4-in-1|all[\s-]?in[\s-]?one|combined\s+cabinet|recessed\s+washroom\s+panel|recessed\s+panel|recessed\s+mount(?:ed)?|in[\s-]?wall\s+recessed|multi[\s-]?function\s+recessed|behind\s+mirror)\b/i.test(
         titleLower,
       ) ||
-      (/\brecessed\s+panel\b/i.test(`${factText} ${snippetText}`) && !/\brecessed\b/i.test(demand.normalizedQuery))
-    ) {
+      // Universal multi-appliance bundle detector: e.g. "Paper Dispenser With Hand Dryer & Waste Bin", "Hand Dryer + Paper Dispenser + Waste Bin"
+      /\bwith\s+(?:hand\s+dryer|soap\s+dispenser|paper\s+dispenser|waste\s+bin|dustbin|sensor\s+tap)\s*(?:&|\+|and)\s*(?:hand\s+dryer|soap\s+dispenser|paper\s+dispenser|waste\s+bin|dustbin|sensor\s+tap)\b/i.test(
+        titleLower,
+      ) ||
+      /\([^)]*\+\s*[^)]*\+[^)]*\)/.test(titleLower) ||
+      (/\brecessed\s+panel\b/i.test(`${factText} ${snippetText}`) && !/\brecessed\b/i.test(demand.normalizedQuery));
+    if (isMultiProductBundle) {
       return {
         accepted: false,
         reasonCode: 'combo_or_recessed_panel_mismatch',
-        reason: `"${title}" is a recessed/combined washroom panel rather than a standard standalone unit.`,
+        reason: `"${title}" is a multi-unit combo/recessed panel rather than a standard standalone unit.`,
       };
     }
   }
@@ -764,14 +917,110 @@ export function verifyCandidateRelevance(
     }
   }
 
+  // 5b) Universal Opposing Structural Polarity & Numeric Spec Threshold Proof
+  let constraintScore = 0;
+  const specText = `${title} ${factText}`.toLowerCase();
+  const candIsDualSided = /\b(?:dual[\s-]?sided?|double[\s-]?sided?|2[\s-]?sided?|two[\s-]?sided?|both\s+sides?)\b/i.test(
+    specText,
+  );
+  const candIsOneSided =
+    !candIsDualSided && /\b(?:one[\s-]?sided?|single[\s-]?sided?|1[\s-]?sided?)\b/i.test(specText);
+
+  if (demand.qualifiers.dualSided) {
+    if (candIsOneSided) {
+      return {
+        accepted: false,
+        reasonCode: 'polarity_mismatch_one_sided',
+        reason: `"${title}" is one-sided, which contradicts the dual-sided requirement.`,
+      };
+    }
+    if (candIsDualSided) constraintScore += 3;
+  }
+  if (demand.qualifiers.oneSided) {
+    if (candIsDualSided) {
+      return {
+        accepted: false,
+        reasonCode: 'polarity_mismatch_dual_sided',
+        reason: `"${title}" is dual-sided, which contradicts the one-sided requirement.`,
+      };
+    }
+    if (candIsOneSided) constraintScore += 3;
+  }
+  if (demand.qualifiers.cordlessOrWireless) {
+    const isExplicitlyWiredOnly =
+      /\b(?:wired|corded)\b/i.test(titleLower) && !/\b(?:wireless|cordless|battery)\b/i.test(specText);
+    if (isExplicitlyWiredOnly) {
+      return {
+        accepted: false,
+        reasonCode: 'polarity_mismatch_wired',
+        reason: `"${title}" is wired/corded, which contradicts the cordless/wireless requirement.`,
+      };
+    }
+    if (/\b(?:wireless|cordless|battery)\b/i.test(specText)) constraintScore += 2;
+  }
+
+  const satisfiesNumeric = (actual: number, op: NumericSpecConstraint['operator'], target: number): boolean => {
+    if (op === '>=') return actual >= target;
+    if (op === '>') return actual > target;
+    if (op === '<=') return actual <= target;
+    if (op === '<') return actual < target;
+    return Math.abs(actual - target) < 1e-6;
+  };
+
+  for (const nc of demand.numericConstraints ?? []) {
+    const extractedVals: number[] = [];
+    if (nc.kind === 'magnification') {
+      // Matches "3X", "5X", "3×", AND compact ERP format "5x8 Inch" (meaning 5X magnification, 8 Inch diameter)
+      const candMagRe = /\b(\d+(?:\.\d+)?)\s*[x×](?=\s|$|[^\da-z]|\d+\s*(?:inch|in|cm|mm)\b)/gi;
+      for (const m of specText.matchAll(candMagRe)) {
+        const v = Number(m[1]);
+        if (Number.isFinite(v) && v > 0 && v <= 100) extractedVals.push(v);
+      }
+    } else if (nc.kind === 'volume_ml') {
+      const candVolRe = /\b(\d+(?:\.\d+)?)\s*(ml|l|ltrs?|liters?|litres?)\b/gi;
+      for (const m of specText.matchAll(candVolRe)) {
+        const v = Number(m[1]);
+        const u = m[2].toLowerCase();
+        if (Number.isFinite(v) && v > 0) extractedVals.push(u === 'ml' ? v : v * 1000);
+      }
+    } else if (nc.kind === 'power_w') {
+      const candPowRe = /\b(\d+(?:\.\d+)?)\s*(w|watts?|kw)\b/gi;
+      for (const m of specText.matchAll(candPowRe)) {
+        const v = Number(m[1]);
+        const u = m[2].toLowerCase();
+        if (Number.isFinite(v) && v > 0) extractedVals.push(u === 'kw' ? v * 1000 : v);
+      }
+    } else if (nc.kind === 'weight_kg') {
+      const candWtRe = /\b(\d+(?:\.\d+)?)\s*(kg|kgs?|g|grams?)\b/gi;
+      for (const m of specText.matchAll(candWtRe)) {
+        const v = Number(m[1]);
+        const u = m[2].toLowerCase();
+        if (Number.isFinite(v) && v > 0) extractedVals.push(u.startsWith('k') ? v : v / 1000);
+      }
+    }
+
+    if (extractedVals.length > 0) {
+      const anySatisfies = extractedVals.some((v) => satisfiesNumeric(v, nc.operator, nc.value));
+      if (!anySatisfies) {
+        return {
+          accepted: false,
+          reasonCode: 'spec_threshold_mismatch',
+          reason: `"${title}" states ${nc.kind} (${extractedVals.join('/')}), which does not satisfy "${nc.raw}".`,
+        };
+      }
+      constraintScore += 3;
+    }
+  }
+
   // Exact title/code match vs strong head+qualifier match
   const exactNorm = titleLower.replace(/[^a-z0-9]+/g, ' ').trim();
   const reqNorm = demand.normalizedQuery.replace(/[^a-z0-9]+/g, ' ').trim();
   const matchStrength: 'exact' | 'strong' | 'standard' =
     exactNorm === reqNorm || code.toLowerCase() === reqNorm
       ? 'exact'
-      : demand.explicitPreferences.length > 0 &&
-          demand.explicitPreferences.every((pref) => allCandTokens.has(pref) || combinedText.includes(pref))
+      : constraintScore >= 3 ||
+          (demand.explicitPreferences.length > 0 &&
+            demand.explicitPreferences.every((pref) => allCandTokens.has(pref) || combinedText.includes(pref)))
         ? 'strong'
         : 'standard';
 
@@ -784,6 +1033,8 @@ export function verifyCandidateRelevance(
         : effectiveRole === 'service' || effectiveRole === 'unknown'
           ? 'complete_equipment'
           : effectiveRole,
+    constraintScore,
+    isPrimaryCompleteGoods: factRole === 'complete_equipment' || (factRole !== 'spare_part' && !isNoisyErpSpareLabel),
     reasons: ['head_item_verified', 'role_verified', 'qualifiers_verified'],
   };
 }
@@ -860,8 +1111,21 @@ export function resolveVariantForDemand<T extends VerifiableCandidate>(
 
   // 3) Explicit user preference matching (supports both descriptive text AND standard industry SKU finish suffixes like -RG, -G, -B, -BZ, -W, -S)
   const isComboTitle = (title?: string | null): boolean =>
-    /\b(?:2\s*in\s*1|2-in-1|3\s*in\s*1|3-in-1|cum\s+(?:auto\s+)?(?:soap|sanitizer|hand\s+dryer|dispenser)|combined\s+cabinet|recessed\s+washroom\s+panel)\b/i.test(
+    /\b(?:2\s*in\s*1|2-in-1|3\s*in\s*1|3-in-1|4\s*in\s*1|all[\s-]?in[\s-]?one|cum\s+(?:auto\s+)?(?:soap|sanitizer|hand\s+dryer|dispenser)|combined\s+cabinet|recessed\s+washroom\s+panel)\b/i.test(
       title ?? '',
+    ) ||
+    /\bwith\s+(?:hand\s+dryer|soap\s+dispenser|paper\s+dispenser|waste\s+bin|dustbin|sensor\s+tap)\s*(?:&|\+|and)\s*(?:hand\s+dryer|soap\s+dispenser|paper\s+dispenser|waste\s+bin|dustbin|sensor\s+tap)\b/i.test(
+      title ?? '',
+    );
+  const isCustomLogoTitle = (title?: string | null): boolean =>
+    /\b(?:with\s+[a-z0-9]+\s+logo|custom\s+logo|co[\s-]?branded)\b/i.test(title ?? '');
+  const hasPositivePrice = (c: T): boolean =>
+    (c.observations ?? []).some(
+      (o) =>
+        o.kind === 'price' &&
+        o.amount !== null &&
+        o.valueState !== 'unknown' &&
+        Number(o.amount) > 0,
     );
 
   const candidateMatchesPreferences = (c: T, prefs: string[]): boolean => {
@@ -916,12 +1180,21 @@ export function resolveVariantForDemand<T extends VerifiableCandidate>(
   };
 
   const userAskedToiletPaper = /\b(?:toilet|jumbo|bath\s+tissue)\b/i.test(demand.normalizedQuery);
+  const userAskedLogo = /\blogo\b/i.test(demand.normalizedQuery);
   const sortPool = (items: T[]): T[] =>
     items.slice().sort((a, b) => {
+      const aPriced = hasPositivePrice(a);
+      const bPriced = hasPositivePrice(b);
+      if (aPriced !== bPriced) return aPriced ? -1 : 1;
       if (demand.qualifiers.standaloneUnit) {
         const aCombo = isComboTitle(a.title);
         const bCombo = isComboTitle(b.title);
         if (aCombo !== bCombo) return aCombo ? 1 : -1;
+      }
+      if (!userAskedLogo) {
+        const aLogo = isCustomLogoTitle(a.title);
+        const bLogo = isCustomLogoTitle(b.title);
+        if (aLogo !== bLogo) return aLogo ? 1 : -1;
       }
       if (!userAskedToiletPaper && /\bpaper\b/i.test(demand.normalizedQuery)) {
         const aToilet = /\b(?:toilet\s+paper|toilet\s+roll|jumbo\s+roll)\b/i.test(a.title ?? '');

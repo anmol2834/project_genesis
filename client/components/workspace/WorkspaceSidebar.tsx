@@ -7,6 +7,7 @@ import { motion } from "motion/react";
 import {
   Calendar,
   FolderKanban,
+  LayoutTemplate,
   Library,
   Lock,
   MessageSquare,
@@ -24,6 +25,7 @@ export type CenterViewMode =
   | "chat"
   | "library"
   | "projects"
+  | "templates"
   | "schedules"
   | "integrations"
   | "tax"
@@ -34,6 +36,7 @@ interface WorkspaceSidebarProps {
   workspaceSlug?: string;
   isWorkspaceUnlocked?: boolean;
   isVerifyingWorkspace?: boolean;
+  hasSelectedTemplate?: boolean;
   canManageKnowledge?: boolean;
   canManageIntegrations?: boolean;
   canManageTax?: boolean;
@@ -49,12 +52,14 @@ interface WorkspaceSidebarProps {
   onCloseSidebar: () => void;
   isDrawer?: boolean;
   drawerOpen?: boolean;
+  forceDrawerVisible?: boolean;
 }
 
 export function WorkspaceSidebar({
   workspaceSlug = "workspace",
   isWorkspaceUnlocked = true,
   isVerifyingWorkspace = false,
+  hasSelectedTemplate = true,
   canManageKnowledge = true,
   canManageIntegrations = true,
   canManageTax = true,
@@ -69,10 +74,13 @@ export function WorkspaceSidebar({
   onCloseSidebar,
   isDrawer = false,
   drawerOpen = false,
+  forceDrawerVisible = false,
 }: WorkspaceSidebarProps) {
   const showLocked = !isWorkspaceUnlocked && !isVerifyingWorkspace;
   const asideClassName = isDrawer
-    ? `${styles.drawerLeft} ${drawerOpen ? styles.drawerLeftOpen : ""}`
+    ? `${styles.drawerLeft} ${drawerOpen ? styles.drawerLeftOpen : ""} ${
+        forceDrawerVisible ? styles.drawerForceVisible : ""
+      }`
     : styles.leftSidebarCard;
 
   return (
@@ -131,9 +139,9 @@ export function WorkspaceSidebar({
           }`}
           title={
             isVerifyingWorkspace
-              ? "Verifying workspace knowledge…"
+              ? "Verifying workspace setup…"
               : showLocked
-                ? "Add Company Info and Products & Services first to start chatting"
+                ? "Complete Company Info, Catalog & Quotation Template first to start chatting"
                 : "Start a new chat"
           }
         >
@@ -175,6 +183,34 @@ export function WorkspaceSidebar({
           >
             <FolderKanban size={15} aria-hidden="true" />
             <span>RFQ &amp; Draft Quotes</span>
+          </Link>
+
+          <Link
+            href={`/w/${encodeURIComponent(workspaceSlug)}/templates`}
+            onClick={() => {
+              if (isDrawer) onCloseSidebar();
+            }}
+            className={`${styles.navActionRow} ${
+              activeView === "templates" ? styles.navActionRowActive : ""
+            }`}
+          >
+            <LayoutTemplate size={15} aria-hidden="true" />
+            <span>Templates</span>
+            {!hasSelectedTemplate && !isVerifyingWorkspace ? (
+              <span
+                style={{
+                  marginLeft: "auto",
+                  fontSize: "0.62rem",
+                  fontWeight: 700,
+                  padding: "1px 6px",
+                  borderRadius: "999px",
+                  background: "rgba(245, 158, 11, 0.16)",
+                  color: "#d97706",
+                }}
+              >
+                Required
+              </span>
+            ) : null}
           </Link>
 
           <Link

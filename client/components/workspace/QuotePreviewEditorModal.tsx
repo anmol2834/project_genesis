@@ -340,7 +340,7 @@ export function QuotePreviewEditorModal({
         getQuoteReview(workspaceId, reviewId, audience),
         getQuoteReviewPreview(workspaceId, reviewId, audience),
       ]);
-      hydrateFromReview(rev);
+      hydrateFromReview(prev.totals ? { ...rev, totals: prev.totals } : rev);
       setPreviewHtml(prev.html);
       setTemplateName(prev.templateName);
     } catch (err) {

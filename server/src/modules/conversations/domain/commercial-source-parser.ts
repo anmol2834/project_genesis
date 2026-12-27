@@ -694,8 +694,21 @@ function findRecipientSpans(norm: string): Array<{
     if (results.some((r) => start < r.end && end > r.start)) continue;
     const candidateName = m[1].trim();
     const extraTail = (m[2] ?? '').trim();
-    // Do NOT treat "for delivery to...", "for 10 air curtains", "for my client", "for me" as a buyer name
+    const prefixBeforeFor = norm.slice(Math.max(0, start - 32), start).trim().toLowerCase();
+    // Do NOT treat functional product-purpose clauses ("product for cleaning shoe soles at hotel entrances",
+    // "suitable for a commercial washroom", "system for guest rooms") or delivery/quantity tails as a buyer name!
+    const precededByFunctionalAnchor =
+      /\b(?:product|products|item|items|equipment|device|devices|machine|machines|system|systems|solution|solutions|model|models|suitable|ideal|used|designed|built|made|meant)\s*$/i.test(
+        prefixBeforeFor,
+      );
+    const looksLikeFunctionalPurposePhrase =
+      /^[a-z]+ing\b/.test(candidateName) ||
+      /\b(?:and\s+quote|quote\s+\d|units?|pcs?|pieces?|nos?|entrances?|washrooms?|bathrooms?|corridors?|lobbies?|rooms?|cleaning|drying|carrying|holding|improving|storing|monitoring|accessing)\b/i.test(
+        candidateName,
+      );
     if (
+      precededByFunctionalAnchor ||
+      looksLikeFunctionalPurposePhrase ||
       /^(?:me|us|this|that|these|them|my|our|the|a|an|delivery|shipping|quote|quotation|installation|service|models?|units?|pcs?|pieces?|hours?|days?)$/i.test(
         candidateName,
       ) ||
@@ -704,7 +717,7 @@ function findRecipientSpans(norm: string): Array<{
     ) {
       continue;
     }
-    // Only claim unquoted "for <Name>" when followed by contact details OR corporate suffix OR at end after a SKU/product
+    // Only claim unquoted "for <Name>" when followed by contact details OR corporate suffix on a clean entity name
     const hasContactOrCorp = Boolean(extraTail) || CORP_SUFFIX_RE.test(candidateName);
     if (hasContactOrCorp) {
       const content = `${candidateName}${extraTail}`.trim();
@@ -1372,6 +1385,31 @@ export function isNonOfferingConversationalClause(text: string): boolean {
   ) {
     return true;
   }
+  // Pure discovery / suggestion / quote meta-instructions without a product/service noun
+  if (
+    /^(?:please\s+|pls\s+)?(?:find|search|suggest|recommend|show|list|give|share|provide)\s+(?:me\s+|us\s+)?(?:the\s+)?(?:matching|relevant|suitable|available|best|right|top)?\s*(?:catalog\s+)?(?:products?|items?|models?|options?|solutions?|equipment|services?)(?:\s+(?:from|in)\s+(?:your|our|the)\s+(?:catalog|catalogue|inventory|store))?(?:\s*(?:,|and|&)\s*(?:prepare|create|make|generate|draft|give|send)?\s*(?:a\s+|an\s+|the\s+)?(?:quot(?:e|ation)|estimate|proforma)(?:\s+(?:for\s+)?\d+(?:\.\d+)?\s*(?:units?|pcs?|pieces?|nos?|sets?|rooms?(?:'s?)?\s*requirements?)?)?)?$/i.test(
+      s,
+    )
+  ) {
+    return true;
+  }
+  // Standalone trailing "quote 12 units" / "quote 20 rooms' requirements" command clause
+  if (
+    /^(?:please\s+|pls\s+)?(?:and\s+)?quot(?:e|ation)\s+(?:for\s+)?\d+(?:,\d+)*(?:\.\d+)?\s*(?:units?|pcs?|pieces?|nos?|sets?|boxes?|packs?|rooms?(?:'s?)?(?:\s+requirements?)?|items?|models?)?$/i.test(
+      s,
+    )
+  ) {
+    return true;
+  }
+  // Pure business-context opener ("We are opening a 50-room hotel", "We have a 20-bed clinic", "Our office has 100 employees")
+  if (
+    /^(?:we|i|our\s+(?:company|team|organization|firm|group|client))\s+(?:are|am|is)\s+(?:opening|starting|setting\s+up|building|renovating|launching|running|expanding)\s+(?:a\s+|an\s+|the\s+)?[^.!?\n]{2,80}$/i.test(
+      s,
+    ) &&
+    !/\b(?:need|needs|want|wants|require|requires|looking\s+for|buy|purchase|quote|quotation)\b/i.test(s)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -1440,11 +1478,37 @@ export function splitPlainOfferingRequirements(rawDesc: string): PlainOfferingRe
     return false;
   };
 
+  // Capture standalone trailing "quote N units" / "Find matching products and quote N pieces" quantity
+  // so it binds cleanly to the preceding single offering instead of becoming a fake item!
+  let trailingQuoteQty: string | null = null;
+  let trailingQuoteUnit: string | null = null;
+  const trailingQuoteQtyRe = new RegExp(
+    `(?:^|\\b(?:and|&|,)\\s*)quot(?:e|ation)\\s+(?:for\\s+)?(\\d+(?:,\\d+)*(?:\\.\\d+)?)\\s*(${UNIT_INLINE_SRC})\\b(?!\\s*rooms?\\b)`,
+    'i',
+  );
+
   for (const part of sentenceBlocks) {
     if (!part) continue;
+    const tqMatch = trailingQuoteQtyRe.exec(part);
+    if (tqMatch?.[1] && isNonOfferingConversationalClause(part)) {
+      const parsed = parseNumToken(tqMatch[1]);
+      if (parsed && new Decimal(parsed).greaterThan(0)) {
+        trailingQuoteQty = parsed;
+        if (tqMatch[2] && UNIT_TOKEN_RE.test(tqMatch[2])) trailingQuoteUnit = tqMatch[2].toLowerCase();
+      }
+      continue;
+    }
+    if (isNonOfferingConversationalClause(part)) {
+      continue;
+    }
     // Split coordinated lists across commas and final "and / aur" (supports BOTH quantified AND unquantified items,
     // e.g. 5-of-10 missing quantities: "8 wall hung wash basins, basin faucets, paper towel dispensers and commercial hand dryers"!)
-    if (isCoordinatedListPart(part) && !COMPOUND_AND_PROTECT_RE.test(part)) {
+    // Guard: do NOT split natural-language functional descriptions containing commas (e.g. "carts to carry cleaning materials, towels and room supplies")
+    const looksLikeFunctionalPurposeClause =
+      /\b(?:to\s+(?:carry|hold|store|clean|dry|cool|heat|keep|protect|manage|dispense|access|allow|improve|prevent|stop)|for\s+(?:cleaning|drying|cooling|heating|carrying|holding|improving|managing|guest|hotel|office|commercial)|allows?\s+\w+\s+to\b|without\s+requiring\b|also\s+known\s+as\b)\b/i.test(
+        part,
+      );
+    if (isCoordinatedListPart(part) && !COMPOUND_AND_PROTECT_RE.test(part) && !looksLikeFunctionalPurposeClause) {
       const pieces = part
         .split(/\s*(?:,\s*(?:and\s+|aur\s+)?|\s+\band\b\s+|\s+\baur\b\s+|\s+\+\s+)\s*/i)
         .map((s) => s.trim())
@@ -1470,12 +1534,40 @@ export function splitPlainOfferingRequirements(rawDesc: string): PlainOfferingRe
   for (const seg of rawSegments) {
     let work = seg
       .replace(
-        /^(?:(?:they|we|he|she|i|client|buyer|customer)\s+(?:also\s+)?(?:need|needs|want|wants|require|requires|would\s+like)\s+)/i,
+        /^(?:(?:they|we|he|she|i|client|buyer|customer|our\s+(?:hotel|office|company|business|team|facility|hospital|store|school|warehouse))\s+(?:also\s+)?(?:need|needs|want|wants|require|requires|would\s+like)\s+(?:to\s+(?:install|buy|purchase|get|order|source)\s+)?)/i,
         '',
       )
+      .replace(
+        /^(?:please\s+|pls\s+)?(?:find|search\s+for|look\s+for|suggest|recommend|show(?:\s+me)?|give(?:\s+me)?)\s+(?:the\s+|a\s+|an\s+|matching\s+|relevant\s+|suitable\s+)?(?:(?:catalog\s+)?(?:products?|items?|models?|equipment)\s+(?:that\s+(?:is|are)\s+(?:also\s+)?known\s+as\s+(?:a\s+|an\s+)?|(?:also\s+)?called\s+(?:a\s+|an\s+)?|named\s+|for\s+))?/i,
+        '',
+      )
+      .replace(/^(?:a|an|the)\s+/i, '')
       .trim();
     let qty: string | null = null;
     let unit: string | null = null;
+
+    // 0) Inline trailing "and quote N units" / ", quote N pieces" inside the same sentence
+    const inlineQuoteQtyRe = new RegExp(
+      `(?:\\s*(?:,|;|\\band\\b|&)\\s*)?(?:find\\s+(?:the\\s+)?(?:matching|relevant|suitable)?\\s*(?:catalog\\s+)?(?:products?|items?|models?)\\s+(?:and\\s+)?)?(?:suggest\\s+(?:matching|suitable)?\\s*(?:models?|products?|options?)\\s+(?:and\\s+)?)?(?:prepare|create|make|draft)?\\s*(?:a\\s+)?quot(?:e|ation)\\s+(?:for\\s+)?(\\d+(?:,\\d+)*(?:\\.\\d+)?)\\s*(${UNIT_INLINE_SRC})\\b(?!\\s*rooms?\\b).*$`,
+      'i',
+    );
+    const iqm = inlineQuoteQtyRe.exec(work);
+    if (iqm?.[1]) {
+      const parsed = parseNumToken(iqm[1]);
+      if (parsed && new Decimal(parsed).greaterThan(0)) {
+        qty = parsed;
+        if (iqm[2] && UNIT_TOKEN_RE.test(iqm[2])) unit = iqm[2].toLowerCase();
+        work = work.slice(0, iqm.index).trim();
+      }
+    } else {
+      // Strip trailing "... and prepare a quotation" / "... and suggest matching models" meta tails
+      work = work
+        .replace(
+          /(?:\s*(?:,|;|\band\b|&)\s*)(?:find\s+(?:relevant|matching|suitable)?\s*(?:catalog\s+)?(?:items?|products?|models?)\s*(?:and\s+)?)?(?:suggest\s+(?:matching|suitable)?\s*(?:products?|models?|options?)\s*(?:from\s+(?:your|our)\s+catalog\s*)?(?:and\s+)?)?(?:prepare|create|make|generate|draft)\s+(?:a\s+|an\s+|the\s+)?quot(?:e|ation).*$/i,
+          '',
+        )
+        .trim();
+    }
 
     // 1) Inline or trailing explicit quantity phrase: "the quantity would be 200 units", "quantity is 200 pcs", "qty 50"
     const verboseQtyRe = new RegExp(
@@ -1554,6 +1646,12 @@ export function splitPlainOfferingRequirements(rawDesc: string): PlainOfferingRe
         rawSegment: seg,
       });
     }
+  }
+
+  // Bind standalone trailing "Quote N units" quantity cleanly to a single extracted offering
+  if (trailingQuoteQty && out.length === 1 && out[0].quantity === null) {
+    out[0].quantity = trailingQuoteQty;
+    if (trailingQuoteUnit && !out[0].unit) out[0].unit = trailingQuoteUnit;
   }
 
   return out;

@@ -199,7 +199,7 @@ export function renderSellerLogoOrMark(doc: QuoteDocument, opts?: { maxHeightPx?
   const textColor = opts?.inverted ? '#ffffff' : '#0f172a';
   if (logo && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(logo.dataUri)) {
     return `<div style="display:inline-flex;align-items:center;gap:10px;max-width:100%;">
-      <img src="${logo.dataUri}" alt="${esc(doc.seller.legalName)}" style="max-height:${maxH}px;max-width:150px;width:auto;height:auto;object-fit:contain;display:block;flex-shrink:0;" />
+      <span style="display:inline-flex;align-items:center;justify-content:center;width:${maxH}px;height:${maxH}px;border-radius:7px;overflow:hidden;flex-shrink:0;background:${opts?.inverted ? 'rgba(255,255,255,0.12)' : '#ffffff'};"><img src="${logo.dataUri}" alt="${esc(doc.seller.legalName)}" style="width:100%;height:100%;object-fit:cover;display:block;" /></span>
       <span style="font-weight:700;font-size:14px;line-height:1.2;letter-spacing:-0.01em;color:${textColor};">${esc(doc.seller.legalName)}</span>
     </div>`;
   }

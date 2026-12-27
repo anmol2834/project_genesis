@@ -269,8 +269,24 @@ export class ClaimVerifierService {
             }
             return await this.verifyDiscovery(scope, req, onProgress, options);
           }
-          // A price_lookup with zero entity references must NEVER be reported as 'verified' without retrieval!
+          // Natural-language price lookups WITHOUT an exact SKU/code (e.g. "Give me the price of the automatic sensor-operated tap",
+          // "What is the price of a commercial hand dryer?") MUST run hybrid discovery instead of demanding a product identifier!
           if (req.intent === 'price_lookup') {
+            const descriptiveText = (req.normalizedQuery ?? req.rawText ?? '')
+              .replace(
+                /\b(?:what|which|give|tell|show|find|get|check|please|pls|me|us|the|a|an|of|for|is|are|price|prices|pricing|rate|rates|cost|costs|mrp|daam|dam|kimat|keemat|kitna|kitne|ka|ki|ke|quote|quotation|current|latest|unit|units|pcs|pieces)\b/gi,
+                ' ',
+              )
+              .replace(/[^a-z0-9\s]+/gi, ' ')
+              .trim();
+            const hasDescriptiveSubject =
+              req.queryMode === 'discovery' ||
+              Boolean(req.catalogSearchQueries?.length) ||
+              Boolean(req.hypotheticalCatalogText?.trim()) ||
+              descriptiveText.length >= 3;
+            if (hasDescriptiveSubject) {
+              return await this.verifyDiscovery(scope, req, onProgress, options);
+            }
             return {
               requirement: req,
               status: 'unverified',
@@ -1481,8 +1497,51 @@ export class ClaimVerifierService {
       .replace(/(?:₹|rs\.?|inr|usd|\$)\s*[\d,]+(?:\.\d+)?\s*(?:k|lakh|lakhs|hazaar|hazar)?\s*(?:tak|ke\s+andar|se\s+kam)\b/gi, ' ')
       .replace(/\s+/g, ' ')
       .trim();
+    // If AI #1 reasoned over the isolated workspace taxonomy that this indirect need has NO offering
+    // in this organization's catalog, refuse to hallucinate unrelated items!
+    if (req.isIndirectNeed && req.taxonomyMatchConfidence === 'none') {
+      return {
+        requirement: req,
+        status: 'unverified',
+        branchOutcomes: [
+          {
+            requirementId: req.id,
+            route: 'capability',
+            status: 'empty',
+            candidates: 0,
+            coverage: 'complete',
+            duration: 0,
+            safeError: null,
+          },
+        ],
+        supportedClaims: [],
+        conditionalClaims: [],
+        gaps: [
+          {
+            requirementId: req.id,
+            kind: 'no_verified_fit',
+            message: `No matching product or service was found in your workspace catalog for "${req.rawText}".`,
+            retryable: false,
+          },
+        ],
+        clarification: null,
+        actions: [],
+        displayedItems: [],
+        allEligibleCandidates: [],
+        sourceVersions: [],
+        recoveryReason: 'taxonomy_grounded_absence',
+      };
+    }
+
     const searchQuery = strippedBudget.length >= 2 ? strippedBudget : baseQuery;
+    const lexicalQueries = (req.catalogSearchQueries ?? [])
+      .map((q) => q.trim())
+      .filter((q) => q.length >= 2 && q.toLowerCase() !== searchQuery.toLowerCase())
+      .slice(0, 3);
     const semanticQuerySet = new Set<string>();
+    if (req.hypotheticalCatalogText?.trim() && req.hypotheticalCatalogText.trim().length >= 8) {
+      semanticQuerySet.add(req.hypotheticalCatalogText.trim());
+    }
     for (const q of req.catalogSearchQueries ?? []) {
       const clean = q.trim();
       if (clean.length >= 2 && clean.toLowerCase() !== searchQuery.toLowerCase()) {
@@ -1495,10 +1554,11 @@ export class ClaimVerifierService {
     if (searchQuery.toLowerCase() !== req.rawText.trim().toLowerCase()) {
       semanticQuerySet.add(req.rawText.trim());
     }
-    const extraSemanticQueries = semanticQuerySet.size > 0 ? [...semanticQuerySet].slice(0, 3) : undefined;
+    const extraSemanticQueries = semanticQuerySet.size > 0 ? [...semanticQuerySet].slice(0, 4) : undefined;
 
     const discovery = await this.retrieval.discover(scope.workspaceId, {
       query: searchQuery,
+      lexicalQueries: lexicalQueries.length > 0 ? lexicalQueries : undefined,
       semanticQueries: extraSemanticQueries,
       projection: scope.effectiveAudience,
       categoryHint: req.categoryHint,
@@ -1866,8 +1926,51 @@ export class ClaimVerifierService {
       .replace(/(?:₹|rs\.?|inr|usd|\$)\s*[\d,]+(?:\.\d+)?\s*(?:k|lakh|lakhs|hazaar|hazar)?\s*(?:tak|ke\s+andar|se\s+kam)\b/gi, ' ')
       .replace(/\s+/g, ' ')
       .trim();
+    // If AI #1 reasoned over the isolated workspace taxonomy that this indirect need has NO offering
+    // in this organization's catalog, refuse to hallucinate unrelated items!
+    if (req.isIndirectNeed && req.taxonomyMatchConfidence === 'none') {
+      return {
+        requirement: req,
+        status: 'unverified',
+        branchOutcomes: [
+          {
+            requirementId: req.id,
+            route: 'capability',
+            status: 'empty',
+            candidates: 0,
+            coverage: 'complete',
+            duration: 0,
+            safeError: null,
+          },
+        ],
+        supportedClaims: [],
+        conditionalClaims: [],
+        gaps: [
+          {
+            requirementId: req.id,
+            kind: 'no_verified_fit',
+            message: `No matching product or service was found in your workspace catalog for "${req.rawText}".`,
+            retryable: false,
+          },
+        ],
+        clarification: null,
+        actions: [],
+        displayedItems: [],
+        allEligibleCandidates: [],
+        sourceVersions: [],
+        recoveryReason: 'taxonomy_grounded_absence',
+      };
+    }
+
     const searchQuery = strippedBudget.length >= 2 ? strippedBudget : baseQuery;
+    const lexicalQueries = (req.catalogSearchQueries ?? [])
+      .map((q) => q.trim())
+      .filter((q) => q.length >= 2 && q.toLowerCase() !== searchQuery.toLowerCase())
+      .slice(0, 3);
     const semanticQuerySet = new Set<string>();
+    if (req.hypotheticalCatalogText?.trim() && req.hypotheticalCatalogText.trim().length >= 8) {
+      semanticQuerySet.add(req.hypotheticalCatalogText.trim());
+    }
     for (const q of req.catalogSearchQueries ?? []) {
       const clean = q.trim();
       if (clean.length >= 2 && clean.toLowerCase() !== searchQuery.toLowerCase()) {
@@ -1880,7 +1983,7 @@ export class ClaimVerifierService {
     if (searchQuery.toLowerCase() !== req.rawText.trim().toLowerCase()) {
       semanticQuerySet.add(req.rawText.trim());
     }
-    const extraSemanticQueries = semanticQuerySet.size > 0 ? [...semanticQuerySet].slice(0, 3) : undefined;
+    const extraSemanticQueries = semanticQuerySet.size > 0 ? [...semanticQuerySet].slice(0, 4) : undefined;
 
     const wantsSpareOrAccessory = /\b(spare|replacement\s*part|refill|cartridge|gasket|o-?ring|seal\s*kit|accessory|accessories|bracket|component)\b/i.test(req.rawText);
 
@@ -1913,6 +2016,7 @@ export class ClaimVerifierService {
               : ['product_variant', 'service_offering', 'product_family', 'offer'];
       const discovery = await this.retrieval.discover(scope.workspaceId, {
         query: searchQuery,
+        lexicalQueries: lexicalQueries.length > 0 ? lexicalQueries : undefined,
         semanticQueries: extraSemanticQueries,
         projection: scope.effectiveAudience,
         categoryHint,
@@ -1946,26 +2050,72 @@ export class ClaimVerifierService {
         return true;
       });
 
+      const hasTaxonomyResolvedConcept = Boolean(
+        req.isIndirectNeed &&
+          (req.normalizedQuery?.trim() || (req.catalogSearchQueries?.length ?? 0) > 0) &&
+          req.taxonomyMatchConfidence !== 'none',
+      );
       const isOfferingSearch =
         req.intent === 'quote_workflow' ||
+        req.intent === 'price_lookup' ||
         req.intent === 'general_lookup' ||
         req.intent === 'compare_options' ||
         req.intent === 'measure_filter' ||
-        req.intent === 'offer_eligibility';
-      const analyzedDemand = isOfferingSearch ? analyzeRequestedDemand(searchQuery) : null;
+        req.intent === 'offer_eligibility' ||
+        (req.intent === 'capability_discovery' && hasTaxonomyResolvedConcept);
+      const demandBasis = hasTaxonomyResolvedConcept
+        ? (req.normalizedQuery?.trim() || req.catalogSearchQueries?.[0]?.trim() || searchQuery)
+        : searchQuery;
+      const analyzedDemand = isOfferingSearch ? analyzeRequestedDemand(demandBasis) : null;
+      const altDemands = isOfferingSearch
+        ? (req.catalogSearchQueries ?? [])
+            .map((q) => q.trim())
+            .filter((q) => q.length >= 2 && q.toLowerCase() !== demandBasis.toLowerCase())
+            .slice(0, 3)
+            .map((q) => analyzeRequestedDemand(q))
+        : [];
       const compatibilityNotes: string[] = [];
 
+      const relevanceMeta = new Map<string, { constraintScore: number; isPrimaryCompleteGoods: boolean }>();
       let filtered = nonExcluded.filter((c) => {
         // Strict shared relevance proof for offering searches: verifies head-item, inventory role,
-        // mandatory qualifiers, standalone vs 3-in-1 panel, concealed body, closet vs basin, toilet vs towel,
-        // mounting-kit compatibility, and accounting-row exclusion!
+        // mandatory qualifiers, opposing polarity, numeric spec thresholds, standalone vs combo/3-in-1 panel,
+        // concealed body, closet vs basin, toilet vs towel, mounting-kit compatibility, and accounting-row exclusion!
         if (analyzedDemand && isSelectableCatalogKind(c.entityKind)) {
           const verdict = verifyCandidateRelevance(analyzedDemand, c);
-          if (!verdict.accepted) {
+          if (verdict.accepted) {
+            if (c.entityId) {
+              relevanceMeta.set(c.entityId, {
+                constraintScore: verdict.constraintScore,
+                isPrimaryCompleteGoods: verdict.isPrimaryCompleteGoods,
+              });
+            }
+            return true;
+          }
+          const matchedAlt =
+            !verdict.needsCompatibilityClarification &&
+            verdict.reasonCode !== 'non_sellable_accounting_row' &&
+            verdict.reasonCode !== 'role_mismatch' &&
+            verdict.reasonCode !== 'polarity_mismatch_one_sided' &&
+            verdict.reasonCode !== 'polarity_mismatch_dual_sided' &&
+            verdict.reasonCode !== 'polarity_mismatch_wired' &&
+            verdict.reasonCode !== 'spec_threshold_mismatch' &&
+            verdict.reasonCode !== 'combo_or_recessed_panel_mismatch'
+              ? altDemands
+                  .map((alt) => verifyCandidateRelevance(alt, c))
+                  .find((v): v is Extract<typeof v, { accepted: true }> => v.accepted)
+              : undefined;
+          if (!matchedAlt) {
             if (verdict.needsCompatibilityClarification) {
               compatibilityNotes.push(verdict.reason);
             }
             return false;
+          }
+          if (c.entityId) {
+            relevanceMeta.set(c.entityId, {
+              constraintScore: matchedAlt.constraintScore,
+              isPrimaryCompleteGoods: matchedAlt.isPrimaryCompleteGoods,
+            });
           }
           return true;
         }
@@ -2004,6 +2154,8 @@ export class ClaimVerifierService {
         currency: string | null;
         basis: string | null;
         priceEvidenceId: string | null;
+        constraintScore: number;
+        isPrimaryCompleteGoods: boolean;
       }> = [];
 
       // Evaluate ALL candidates against hard predicates (e.g. priceCeiling) BEFORE slicing to page size 6!
@@ -2011,6 +2163,7 @@ export class ClaimVerifierService {
         const evaluated = this.evaluateCandidateAgainstPredicates(cand, req, priceCeiling, scope.currentTime);
         if (evaluated.rejected) continue;
         const pClaim = evaluated.claims.find((cl) => cl.field === 'price');
+        const meta = cand.entityId ? relevanceMeta.get(cand.entityId) : undefined;
         evaluatedAll.push({
           cand,
           verified: evaluated.verified,
@@ -2019,15 +2172,21 @@ export class ClaimVerifierService {
           currency: pClaim?.currency ?? null,
           basis: pClaim?.basis ?? null,
           priceEvidenceId: pClaim?.evidenceRefs[0]?.evidenceId ?? cand.evidenceIds[0] ?? null,
+          constraintScore: meta?.constraintScore ?? 0,
+          isPrimaryCompleteGoods: meta?.isPrimaryCompleteGoods ?? true,
         });
       }
 
-      // Rank verified matches first, then lower-cost preference if requested, preserving RRF order & stable entityId tie-break
+      // Rank verified matches first, then explicit polarity/spec constraint confirmation (e.g. dual-sided + 5X),
+      // then primary Finish Goods ahead of noisy ERP Spare Parts rows, then lower-cost preference if requested,
+      // preserving RRF order & stable entityId tie-break.
       const prefersLowerCost =
         req.preferences.some((p) => p.kind === 'price' && p.value === 'lower') ||
         /\b(budget\s+kam|cheaper|sasta|low\s+budget|affordable|economical)\b/i.test(req.rawText);
       evaluatedAll.sort((a, b) => {
         if (a.verified !== b.verified) return a.verified ? -1 : 1;
+        if (b.constraintScore !== a.constraintScore) return b.constraintScore - a.constraintScore;
+        if (a.isPrimaryCompleteGoods !== b.isPrimaryCompleteGoods) return a.isPrimaryCompleteGoods ? -1 : 1;
         if (prefersLowerCost && a.priceAmount && b.priceAmount) {
           const cmp = new Decimal(a.priceAmount).comparedTo(new Decimal(b.priceAmount));
           if (cmp !== 0) return cmp;
@@ -2645,8 +2804,13 @@ export class ClaimVerifierService {
           }),
         ],
       });
-    } else if (req.intent === 'capability_discovery' && !cand.routes.exact && !cand.routes.lexical) {
-      // Semantic-only hit without approved capability or lexical match stays conditional
+    } else if (
+      req.intent === 'capability_discovery' &&
+      !cand.routes.exact &&
+      !cand.routes.lexical &&
+      !(req.isIndirectNeed && (req.taxonomyMatchConfidence === 'high' || req.taxonomyMatchConfidence === 'medium'))
+    ) {
+      // Unverified semantic-only hit without approved capability, lexical match, or taxonomy-grounded HyDE verification stays conditional
       verified = false;
     }
 

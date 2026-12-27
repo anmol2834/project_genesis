@@ -1315,7 +1315,13 @@ function isClearDirectCatalogQuery(text: string, requirements: Requirement[]): b
   if (r.intent !== 'general_lookup') return false;
   const norm = text.trim();
   if (norm.length > 90) return false;
-  if (/\b(for\s+my|to\s+(?:stop|prevent|avoid|solve|block|reduce|clean|dry|protect)|rokn[aei]|bhagan[aei]|kya\s+lagega|which\s+one\s+should|suggest\s+something\s+for)\b/i.test(norm)) {
+  // Indirect / functional / problem-based queries ("something that does XYZ", "don't know the name",
+  // "aisa product jo ... kaam karta hai") MUST go to AI #1 deep taxonomy-grounded reasoning + HyDE!
+  if (
+    /\b(for\s+my|something\s+(?:that|which|to|for)|anything\s+(?:that|which|to|for)|(?:product|device|machine|equipment|service|solution)\s+(?:that|which|to|for)|don'?t\s+know\s+(?:the\s+)?(?:name|what\s+it'?s?\s+called)|naam\s+nahi\s+pata|kaam\s+kart[aei]|aisa\s+(?:product|machine|kuch|koi)|jo\s+.+\s+(?:kare|karta|karti|karne)|to\s+(?:stop|prevent|avoid|solve|block|reduce|clean|dry|protect|remove|kill|keep|help|wash|sanitize|flush|dispense)|rokn[aei]|bhagan[aei]|sukhan[aei]|kya\s+lagega|which\s+one\s+should|suggest\s+something\s+for|at\s+least|minimum|dual[\s-]?sided?|double[\s-]?sided?|without\s+requiring|setting\s+up|essential|complete\s+product\s+list)\b/i.test(
+      norm,
+    )
+  ) {
     return false;
   }
   return /^(?:please\s+|pls\s+)?(?:show(?:\s+me)?|list|give(?:\s+me)?|find|get(?:\s+me)?|display|fetch|i\s+(?:want|need)|we\s+(?:want|need)|looking\s+for)\s+(?:all\s+|top\s+|some\s+|any\s+)?(?:\d{1,2}\s+)?(?:types?\s+of\s+|models?\s+of\s+|options?\s+for\s+)?[a-z0-9][a-z0-9\s\-/&]{2,60}[.?!\s]*$/i.test(
@@ -1371,6 +1377,16 @@ function isQuoteWorkflowRequest(text: string): boolean {
   if (
     new RegExp(`^(?:please\\s+|pls\\s+)?${quoteWordSrc}`, 'i').test(norm) &&
     !/\b(?:how|what|why|when|where|explain|policy|status|kaise)\b/i.test(norm)
+  ) {
+    return true;
+  }
+  // Imperative quote verb anywhere in a multi-sentence or compound discovery request:
+  // e.g. "Find the product called a queue barrier and quote 20 units.", "Quote 12 units.", "Suggest models and quote 8 units."
+  if (
+    /(?:^|[.!?;,]\s*|\b(?:and|then|&)\s+)(?:please\s+|pls\s+)?quot(?:e|ation)\s+(?:me\s+|us\s+)?(?:for\s+)?(?:\d+(?:,\d+)*(?:\.\d+)?\s*(?:units?|pcs?|pieces?|nos?\.?|sets?|boxes?|packs?|rooms?(?:'s?)?(?:\s+requirements?)?|hours?|hrs?|days?|months?|items?|models?)?\b|[a-z]{2,})/i.test(
+      norm,
+    ) &&
+    !/\b(?:how|what\s+is\s+(?:a\s+)?quote|explain|policy|status\s+of|kaise)\b/i.test(norm)
   ) {
     return true;
   }
@@ -1535,6 +1551,9 @@ export const plannerOutputSchema = z.object({
         rawText: z.string(),
         normalizedQuery: z.string().nullable(),
         catalogSearchQueries: z.array(z.string()),
+        isIndirectNeed: z.boolean().nullable(),
+        hypotheticalCatalogText: z.string().nullable(),
+        taxonomyMatchConfidence: z.enum(['high', 'medium', 'low', 'none']).nullable(),
         intent: z.enum([
           'platform_help',
           'compose_email',
@@ -3285,14 +3304,19 @@ export class RequestParserService {
       requirements.push(req);
     }
 
-    // 4) Optional schema-constrained planner ONLY for genuinely ambiguous discovery/lookup clauses
+    // 4) Optional schema-constrained planner for ambiguous discovery, indirect-need, and natural-language price lookups
     //    Skip planner on clear direct catalog browse ("show me 10 hand dryers") so retrieval starts immediately (§3.4)!
     const skipForClearBrowse = isClearDirectCatalogQuery(trimmed, requirements);
     const needsPlanner =
       this.ai.provider === 'openai' &&
       !isEmail &&
       !skipForClearBrowse &&
-      requirements.some((r) => r.intent === 'general_lookup' || r.intent === 'capability_discovery') &&
+      requirements.some(
+        (r) =>
+          r.intent === 'general_lookup' ||
+          r.intent === 'capability_discovery' ||
+          (r.intent === 'price_lookup' && r.queryMode === 'discovery'),
+      ) &&
       requirements.every(
         (r) =>
           r.queryMode !== 'no_retrieval' &&
@@ -3303,7 +3327,7 @@ export class RequestParserService {
       );
 
     if (needsPlanner) {
-      const plannerTimeout = runtime?.budget ? runtime.budget.childTimeoutMs(4_500, 500) : 4_500;
+      const plannerTimeout = runtime?.budget ? runtime.budget.childTimeoutMs(6_500, 700) : 6_500;
       if (plannerTimeout !== null) {
         try {
           const plannerOutcome = await this.enrichWithSchemaPlanner(trimmed, requirements, {
@@ -3748,8 +3772,18 @@ export class RequestParserService {
       requestedFields.push('measure', 'price');
       categoryHint = 'products-services';
     } else if (asksPrice && !asksPolicy && !asksSupport) {
+      // If the user described a product/service in natural language without an exact SKU/code
+      // (e.g. "Give me the price of the automatic sensor-operated tap"), route to hybrid discovery
+      // instead of failing an exact-identifier gate!
+      const subjectRemainder = text
+        .replace(
+          /\b(?:what|which|give|tell|show|find|get|check|please|pls|me|us|the|a|an|of|for|is|are|price|prices|pricing|rate|rates|cost|costs|mrp|daam|dam|kimat|keemat|kitna|kitne|ka|ki|ke|quote|quotation|current|latest)\b/gi,
+          ' ',
+        )
+        .replace(/[^a-z0-9\s]+/gi, ' ')
+        .trim();
       intent = 'price_lookup';
-      queryMode = 'exact';
+      queryMode = subjectRemainder.length >= 3 ? 'discovery' : 'exact';
       requestedFields.push('price');
       categoryHint = 'products-services';
     } else if (asksStock && quantity) {
@@ -3864,8 +3898,16 @@ export class RequestParserService {
       'intent="offer_eligibility" for coupons/discounts/schemes; intent="support_troubleshooting" for troubleshooting/FAQs/install procedures; ' +
       'intent="general_lookup" when naming a product/service/category directly (even with typos); ' +
       'intent="capability_discovery" ONLY when describing an indirect problem/application without naming the product.\n' +
-      '5. Set normalizedQuery to a concise, spelling- and OCR-corrected search phrase (strip buyer names, quantities, addresses, and conversational filler; fix obvious spelling mistakes like "hand dyer" -> "hand dryer", "soab dispensor" -> "soap dispenser", "sensr tap" -> "sensor tap", "stanless steel" -> "stainless steel" while keeping exact numeric capacities/models like "1000ml" or "SS304" untouched).\n' +
-      '6. Set catalogSearchQueries to 1-3 short, high-recall spelling-corrected search phrases aligned with the workspace\'s actual catalog terminology shown below (for example, mapping customer synonyms like "faucet" -> "sensor tap" or "dustbin" -> "waste bin" if that vocabulary appears in the workspace profile). Never invent or substitute a different product when the requested item is absent. ' +
+      '5. Set normalizedQuery to a concise, spelling- and OCR-corrected search phrase (strip buyer names, quantities, addresses, and conversational filler; fix obvious spelling mistakes while keeping exact numeric capacities/models untouched).\n' +
+      '6. INDIRECT / ZERO-OVERLAP PROBLEM-TO-SOLUTION REASONING (WORKS FOR ANY INDUSTRY & 100K+ CATALOGS): If the customer describes a problem, use-case, outcome, or function WITHOUT knowing or naming the product/service (e.g., "I need something that does XYZ, I don\'t know its name" in English, Hindi, or Hinglish) so ZERO literal words overlap with the database:\n' +
+      '   - Set `isIndirectNeed=true` and `intent="capability_discovery"` (or `"quote_workflow"` if they explicitly asked for a quotation).\n' +
+      '   - Inspect the Isolated Workspace Knowledge Profile below (its actual uploaded categories and representative offerings) and reason carefully which exact product/service category in THIS workspace solves that functional requirement.\n' +
+      '   - Set `normalizedQuery` to the resolved canonical offering name from this workspace\'s taxonomy (so retrieval & verification target the real offering, NOT the raw problem sentence).\n' +
+      '   - Set `catalogSearchQueries` to 1-3 short high-recall phrases matching this workspace\'s exact category/offering terminology.\n' +
+      '   - Set `hypotheticalCatalogText` (HyDE) to a crisp 1-sentence catalog product/service specification describing the ideal matching item in this workspace\'s domain so pgvector HNSW cosine search finds the exact offering even with zero keyword overlap.\n' +
+      '   - Set `taxonomyMatchConfidence` to `"high"` / `"medium"` / `"low"` when the workspace sells a relevant offering, or `"none"` when the workspace\'s uploaded catalog genuinely has NO offering for that need (NEVER force an unrelated product!).\n' +
+      '   - BROAD BUSINESS SETUP & MULTI-CATEGORY NEED DECOMPOSITION (WORKS FOR BOTH BROWSE AND QUOTATION REQUESTS): When the customer describes a multi-item facility, project, or outcome-driven need (e.g., "We are opening a 50-room hotel and need essential washroom equipment", "Suggest products for improving guest bathroom hygiene without requiring manual contact", "We are setting up a shopping mall and need products for visitor hygiene, washroom maintenance and entrance management", "Setting up a 20-seat office", "Equipping a clinic"), NEVER copy narrative context sentences ("We are opening a 50-room hotel") or abstract goal phrases ("improving guest bathroom hygiene without requiring manual contact", "essential washroom equipment for all rooms") as a single raw requirement! Instead, inspect the `Distinct product/service families in this workspace` list below and emit one clean requirement per distinct matching offering family that ACTUALLY EXISTS in THIS organization\'s catalog (3 to 7 core offerings covering every area asked by the user). For touchless/contactless hygiene requests, emit ONLY automatic/sensor/touchless offering families from this workspace. Set `taxonomyMatchConfidence="high"` or `"medium"` whenever matching families exist in the workspace profile — NEVER set `taxonomyMatchConfidence="none"` if relevant families appear in the profile! For quantities: if the user explicitly says "each room needs A, B, C" for N rooms, you MAY bind quantity="N" per item; if they only mention a facility size ("50-room hotel", "20 rooms\' requirements") without specifying exact per-item counts, leave `quantity=null` so we match the verified catalog items first and ask for quantities.\n' +
+      '7. For direct product/service queries, set `isIndirectNeed=false`, `hypotheticalCatalogText=null`, `taxonomyMatchConfidence="high"`, and `catalogSearchQueries` to 1-3 workspace-aligned search phrases. ' +
       'Return empty arrays [] and null for unused fields.' +
       knowledgeBlock +
       threadBlock
@@ -3989,10 +4031,17 @@ export class RequestParserService {
           .map((q) => q.trim())
           .filter((q) => q.length >= 2)
           .slice(0, 3);
+        const hydeText =
+          p.hypotheticalCatalogText && p.hypotheticalCatalogText.trim().length >= 8
+            ? p.hypotheticalCatalogText.trim().slice(0, 320)
+            : r.hypotheticalCatalogText;
         return {
           ...r,
           normalizedQuery: cleanNorm,
           catalogSearchQueries: searchQueries.length > 0 ? searchQueries : r.catalogSearchQueries,
+          isIndirectNeed: p.isIndirectNeed === true ? true : r.isIndirectNeed,
+          hypotheticalCatalogText: hydeText,
+          taxonomyMatchConfidence: p.taxonomyMatchConfidence ?? r.taxonomyMatchConfidence,
           quantity: cleanQty,
           unit: cleanUnit,
           shippingCharges: idx === 0 ? mergedShipping : r.shippingCharges,
@@ -4011,12 +4060,15 @@ export class RequestParserService {
       const normQuery = (p.normalizedQuery?.trim() || p.rawText.trim()).replace(/\s+/g, ' ');
       const parsedQty =
         (p.quantity && /^\d+(?:\.\d+)?$/.test(p.quantity.trim()) ? p.quantity.trim() : null) ??
-        fallback?.quantity ??
-        null;
+        (plannedItems.length === 1 ? fallback?.quantity ?? null : null);
       const searchQueries = (p.catalogSearchQueries ?? [])
         .map((q) => q.trim())
         .filter((q) => q.length >= 2)
         .slice(0, 3);
+      const hydeText =
+        p.hypotheticalCatalogText && p.hypotheticalCatalogText.trim().length >= 8
+          ? p.hypotheticalCatalogText.trim().slice(0, 320)
+          : undefined;
       return {
         id: `req-quote-discover-${idx + 1}`,
         originalSpans: [{ start: 0, end: message.length, text: p.rawText || normQuery }],
@@ -4033,8 +4085,11 @@ export class RequestParserService {
         categoryHint: p.categoryHint ?? 'products-services',
         normalizedQuery: normQuery,
         catalogSearchQueries: searchQueries.length > 0 ? searchQueries : undefined,
+        isIndirectNeed: p.isIndirectNeed === true ? true : undefined,
+        hypotheticalCatalogText: hydeText,
+        taxonomyMatchConfidence: p.taxonomyMatchConfidence ?? undefined,
         quantity: parsedQty,
-        unit: p.unit?.trim() || fallback?.unit || null,
+        unit: p.unit?.trim() || (plannedItems.length === 1 ? fallback?.unit ?? null : null),
         shippingCharges: idx === 0 ? mergedShipping : null,
         buyerName: idx === 0 ? (mergedFacts.buyerName ?? null) : null,
         buyerContactName: idx === 0 ? (mergedFacts.buyerContactName ?? null) : null,
@@ -4091,10 +4146,11 @@ export class RequestParserService {
       '  - CRITICAL DISTINCTION: When editing a quotation\'s Bill To / Buyer / Client / Billing Address / Company Name, the user means the BUYER (recipient of the quotation), NEVER the seller workspace company profile!\n' +
       '2. `action="quote_drop_unresolved"`: User wants to skip/drop/ignore missing/unmatched items and proceed with verified items.\n' +
       '3. `action="quote_confirm_pdf"`: User explicitly confirms the draft preview to generate the final downloadable PDF (e.g. "confirm", "looks good generate pdf", or "yes" directly after assistant asked to confirm PDF generation).\n' +
-      '4. `action="quote_status_or_math"`: Read-only question about the active quotation\'s totals, items, or pending gaps.\n' +
+      '4. `action="quote_status_or_math"`: ONLY when the user explicitly asks about the active quotation\'s net total, grand total, subtotal, pending items, or status (e.g. "what is the total of this quote?", "what is left in Quotation 2?"). NEVER use this for an independent product price query like "Give me the price of the automatic sensor-operated tap" — that MUST be `action="other_task"` with `otherTaskKind="catalog_lookup"`!\n' +
       '4b. `action="quote_reply"`: Whenever the user is commenting on, asking about, or giving feedback about the active quotation / preview / PDF layout, totals, discount display, tax display, or referring back to an earlier turn on the open quotation (e.g. "total discount is added but 10% is not mentioned", "why is GST so high?", "what changed in r3?"), NEVER return `other_task` / `catalog_lookup`! If a field mutation fixes it (e.g. setting discount, tax, buyerName, notes, customFieldsToAdd), use `action="quote_edit"`; otherwise use `action="quote_reply"` and write a clear, accurate, grounded `replyMessage` citing ONLY the verified figures from the Active Quotation State.\n' +
-      '5. `action="other_task"`: ONLY when the user is genuinely NOT talking about the active quotation — instead they are:\n' +
-      '  - Starting a BRAND-NEW quotation with different products/client (`otherTaskKind="quote_create_new"`)\n' +
+      '5. `action="other_task"`: Whenever the user is NOT referring to or modifying the active quotation — instead they are:\n' +
+      '  - Starting a BRAND-NEW quotation with products/requirements/quantities (`otherTaskKind="quote_create_new"`, including "Find <product> and quote 12 units", "Suggest models and quote 8 units")\n' +
+      '  - Asking for the catalog price/MRP of a product without referencing the open quote (`otherTaskKind="catalog_lookup"`, e.g. "Give me the price of the automatic sensor-operated tap")\n' +
       '  - Asking about the SELLER organization\'s own profile/address/GSTIN/hours (`otherTaskKind="company_info"`)\n' +
       '  - Asking about business policies/warranty/returns/SLA (`otherTaskKind="policy_or_sla"`), FAQs/troubleshooting (`"support_qa"`), offers/coupons (`"offer_eligibility"`)\n' +
       '  - Searching/browsing/comparing products or prices (`"catalog_lookup"` / `"compare_options"`)\n' +
@@ -4169,10 +4225,20 @@ export class RequestParserService {
       return { quoteAction: res.output.quoteAction };
     }
     const planned = res.output.requirements;
-    // Merge safe category hints, normalized search terms, workspace-grounded search queries, and indirect-vs-direct intent without dropping any deterministic slot
-    for (let i = 0; i < Math.min(planned.length, requirements.length); i += 1) {
-      const p = planned[i];
-      const r = requirements[i];
+    // Merge safe category hints, normalized search terms, workspace-grounded search queries, and indirect-vs-direct intent without dropping any deterministic slot.
+    // When a broad multi-category browse request ("setting up a shopping mall: visitor hygiene, washroom maintenance and entrance management")
+    // was parsed deterministically into 1 broad requirement with no explicit SKUs and AI #1 decomposed it into 2..8 concrete workspace offering families,
+    // expand `requirements` cleanly so EVERY decomposed offering family is retrieved in parallel!
+    const canExpandMultiCategoryBrowse =
+      planned.length > requirements.length &&
+      requirements.length >= 1 &&
+      requirements.every(
+        (r) =>
+          r.entityRefs.length === 0 &&
+          (r.intent === 'general_lookup' || r.intent === 'capability_discovery'),
+      );
+
+    const applyPlannedFields = (r: Requirement, p: (typeof planned)[number]) => {
       if (!r.categoryHint && p.categoryHint) r.categoryHint = p.categoryHint;
       if (p.normalizedQuery && p.normalizedQuery.trim().length >= 2) {
         r.normalizedQuery = p.normalizedQuery.trim();
@@ -4183,6 +4249,15 @@ export class RequestParserService {
         .slice(0, 3);
       if (searchQueries.length > 0) {
         r.catalogSearchQueries = searchQueries;
+      }
+      if (p.isIndirectNeed === true) {
+        r.isIndirectNeed = true;
+      }
+      if (p.hypotheticalCatalogText && p.hypotheticalCatalogText.trim().length >= 8) {
+        r.hypotheticalCatalogText = p.hypotheticalCatalogText.trim().slice(0, 320);
+      }
+      if (p.taxonomyMatchConfidence) {
+        r.taxonomyMatchConfidence = p.taxonomyMatchConfidence;
       }
       if (
         (r.intent === 'general_lookup' || r.intent === 'capability_discovery') &&
@@ -4201,6 +4276,40 @@ export class RequestParserService {
       }
       for (const ex of p.exclusions) {
         if (ex.trim() && !r.exclusions.includes(ex.trim())) r.exclusions.push(ex.trim());
+      }
+    };
+
+    for (let i = 0; i < Math.min(planned.length, requirements.length); i += 1) {
+      applyPlannedFields(requirements[i], planned[i]);
+    }
+    if (canExpandMultiCategoryBrowse) {
+      const base = requirements[0];
+      const maxExpanded = Math.min(planned.length, 8);
+      for (let i = requirements.length; i < maxExpanded; i += 1) {
+        const p = planned[i];
+        const normQ = (p.normalizedQuery?.trim() || p.rawText?.trim() || '').trim();
+        if (!normQ || normQ.length < 2) continue;
+        const expandedReq: Requirement = {
+          id: `${base.id}-sub-${i + 1}`,
+          originalSpans: base.originalSpans,
+          rawText: p.rawText?.trim() || normQ,
+          intent:
+            p.intent === 'capability_discovery' || p.intent === 'general_lookup'
+              ? p.intent
+              : 'general_lookup',
+          queryMode: 'discovery',
+          requestedFields: p.requestedFields.length > 0 ? p.requestedFields.slice(0, 8) : ['details', 'price'],
+          entityRefs: [],
+          hardPredicates: [...base.hardPredicates],
+          preferences: [...base.preferences],
+          alternatives: [],
+          exclusions: [...base.exclusions],
+          dependencies: [],
+          categoryHint: p.categoryHint ?? base.categoryHint ?? 'products-services',
+          normalizedQuery: normQ,
+        };
+        applyPlannedFields(expandedReq, p);
+        requirements.push(expandedReq);
       }
     }
   }

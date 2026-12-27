@@ -702,7 +702,13 @@ export function getQuoteReviewPreview(
   reviewId: string,
   audience: Audience,
   templateId?: string,
-): Promise<{ templateId: string; templateName: string; orientation: "portrait" | "landscape"; html: string }> {
+): Promise<{
+  templateId: string;
+  templateName: string;
+  orientation: "portrait" | "landscape";
+  html: string;
+  totals?: QuoteReviewDetail["totals"];
+}> {
   const qs = new URLSearchParams({ audience });
   if (templateId) qs.set("templateId", templateId);
   return apiRequest(

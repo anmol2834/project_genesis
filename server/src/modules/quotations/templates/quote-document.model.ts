@@ -13,7 +13,7 @@
  */
 import { Decimal } from 'decimal.js';
 
-export type QuoteTemplateId =
+export type LegacyQuoteTemplateId =
   | '01-executive-letter'
   | '02-precision-ledger'
   | '03-product-spotlight'
@@ -34,6 +34,12 @@ export type QuoteTemplateId =
   | '18-international-offer'
   | '19-studio-proposal'
   | '20-tender-dossier';
+
+export type QuoteTemplateId =
+  | LegacyQuoteTemplateId
+  | `prod-${string}`
+  | `serv-${string}`
+  | `custom-${string}`;
 
 export interface QuotePartyBlock {
   legalName: string;
@@ -208,6 +214,7 @@ export interface QuoteDocument {
   portOfDischarge?: string | null;
   seller: QuotePartyBlock;
   sellerLogo?: QuoteSellerLogo | null;
+  sellerSignature?: QuoteSellerLogo | null;
   buyer: QuotePartyBlock;
   shipTo?: QuotePartyBlock | null;
   includedLines: QuoteDocumentLine[];

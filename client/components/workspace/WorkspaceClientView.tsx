@@ -11,6 +11,7 @@ import {
   CheckCircle2,
   Edit2,
   FileSpreadsheet,
+  LayoutTemplate,
   Lock,
   PanelLeft,
   Paperclip,
@@ -667,6 +668,9 @@ export function WorkspaceClientView({
     setActiveView,
     knowledgeDocs,
     setKnowledgeDocs,
+    templatesRoute,
+    hasSelectedTemplate,
+    activeWorkspaceTemplate,
     missingRequiredCategories,
     isWorkspaceUnlocked,
     isVerifyingWorkspace,
@@ -856,16 +860,31 @@ export function WorkspaceClientView({
           latestTurn?.result?.presentation?.task ?? latestTurn?.result?.task ?? null;
         const latestIsNonWorkflow =
           !latestTurn?.result?.workflow && Boolean(latestTask && NON_WORKFLOW_TASKS.has(latestTask));
+        const latestPersistedWorkflow =
+          latestTurn?.result?.workflow?.nextAction?.kind === "review_quote" &&
+          !(latestTurn.artifacts && latestTurn.artifacts.length > 0)
+            ? latestTurn.result.workflow
+            : null;
         if (latestIsNonWorkflow) {
           setThreadWorkflow(null);
           setSettledReceipts([]);
           setLegacyRecoveryPreview(null);
         } else {
-          setThreadWorkflow(wf?.workflow ?? null);
+          // Prefer authoritative live workflow from /workflow; if /workflow failed transiently (wf === null)
+          // or returned empty while the latest turn still holds an unconfirmed draft preview, keep it visible!
+          const resolvedWorkflow = wf?.workflow ?? latestPersistedWorkflow ?? null;
+          setThreadWorkflow(resolvedWorkflow);
           setSettledReceipts(wf?.settledReceipts ?? []);
           setLegacyRecoveryPreview(wf?.legacyRecoveryPreview ?? null);
-          if (wf?.workflow?.reviewId) {
-            setSelectedReviewId(wf.workflow.reviewId);
+          if (resolvedWorkflow?.reviewId) {
+            setSelectedReviewId(resolvedWorkflow.reviewId);
+          }
+          if (wf === null) {
+            window.setTimeout(() => {
+              if (!cancelled && activeThreadIdRef.current === detail.id) {
+                void refreshThreadWorkflow(detail.id, audience);
+              }
+            }, 1200);
           }
         }
         setThreadLoadState({ status: "ready" });
@@ -889,7 +908,7 @@ export function WorkspaceClientView({
     return () => {
       cancelled = true;
     };
-  }, [audience, initialHandoff, routeThreadId, setActiveView, workspaceId]);
+  }, [audience, initialHandoff, refreshThreadWorkflow, routeThreadId, setActiveView, workspaceId]);
 
   // Keyboard shortcut Escape for local popovers
   React.useEffect(() => {
@@ -1201,16 +1220,28 @@ export function WorkspaceClientView({
       );
       if (idx !== -1) return idx;
     }
-    if (threadWorkflow?.workflowId) {
+    if (threadWorkflow?.workflowId || threadWorkflow?.reviewId) {
       for (let i = messages.length - 1; i >= 0; i -= 1) {
         const m = messages[i];
         if (
           m.role === "assistant" &&
           m.streamPhase !== "thinking" &&
-          m.workflow?.workflowId === threadWorkflow.workflowId
+          ((threadWorkflow.workflowId && m.workflow?.workflowId === threadWorkflow.workflowId) ||
+            (threadWorkflow.reviewId && m.workflow?.reviewId === threadWorkflow.reviewId))
         ) {
           return i;
         }
+      }
+    }
+    // Fallback for active unconfirmed draft preview cards whose review was patched/rehydrated:
+    // anchor cleanly under the latest completed assistant turn if that turn is not a non-workflow chat reply.
+    if (threadWorkflow?.nextAction?.kind === "review_quote") {
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const m = messages[i];
+        if (m.role !== "assistant" || m.streamPhase === "thinking") continue;
+        const task = m.presentation?.task ?? null;
+        if (!m.workflow && task && NON_WORKFLOW_TASKS.has(task)) return -1;
+        return i;
       }
     }
     return -1;
@@ -2104,10 +2135,10 @@ export function WorkspaceClientView({
                       </span>
                       <div>
                         <h2 style={{ margin: 0, fontSize: "1.06rem", fontWeight: 700 }}>
-                          Essential Knowledge Setup Required
+                          Complete Workspace Setup to Unlock Chat
                         </h2>
                         <p className={styles.subViewMeta} style={{ margin: "2px 0 0" }}>
-                          Complete both required categories to unlock AI Chat, Quotes, Reminders &amp; Workflows
+                          Upload your required knowledge and select a Quotation Template before starting AI Chat
                         </p>
                       </div>
                     </div>
@@ -2203,15 +2234,88 @@ export function WorkspaceClientView({
                           </div>
                         );
                       })}
+
+                      {/* Step 3: Compulsory Quotation Template Selection / Studio */}
+                      <Link
+                        href={templatesRoute}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: "10px",
+                          padding: "11px 14px",
+                          borderRadius: "12px",
+                          border: !hasSelectedTemplate
+                            ? "1.5px solid rgba(99, 102, 241, 0.45)"
+                            : "1px solid var(--border-subtle)",
+                          background: "var(--surface-sheet-muted)",
+                          textDecoration: "none",
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                          {!hasSelectedTemplate ? (
+                            <span
+                              style={{
+                                width: "22px",
+                                height: "22px",
+                                borderRadius: "9999px",
+                                border: "1.5px solid #6366f1",
+                                color: "#6366f1",
+                                fontSize: "0.72rem",
+                                fontWeight: 700,
+                                display: "inline-flex",
+                                alignItems: "center",
+                                justifyContent: "center",
+                              }}
+                            >
+                              3
+                            </span>
+                          ) : (
+                            <CheckCircle2 size={20} color="#10b981" aria-hidden="true" />
+                          )}
+                          <div>
+                            <div style={{ fontSize: "0.84rem", fontWeight: 700 }}>
+                              Quotation Template
+                            </div>
+                            <div style={{ fontSize: "0.72rem", color: "var(--text-tertiary)" }}>
+                              {hasSelectedTemplate && activeWorkspaceTemplate
+                                ? `Active: ${activeWorkspaceTemplate.name}`
+                                : "Pick from 200 Product & Service designs or build your own in Template Studio"}
+                            </div>
+                          </div>
+                        </div>
+                        <span
+                          style={{
+                            fontSize: "0.72rem",
+                            fontWeight: 700,
+                            color: hasSelectedTemplate ? "#10b981" : "#6366f1",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {hasSelectedTemplate ? "Selected ✓" : "Choose template →"}
+                        </span>
+                      </Link>
                     </div>
 
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
                       <span className={styles.messageMetaTime}>
                         {REQUIRED_KNOWLEDGE_CATEGORIES.length -
-                          missingRequiredCategories.length}
-                        /{REQUIRED_KNOWLEDGE_CATEGORIES.length} required categories completed
+                          missingRequiredCategories.length +
+                          (hasSelectedTemplate ? 1 : 0)}
+                        /{REQUIRED_KNOWLEDGE_CATEGORIES.length + 1} required steps completed
                       </span>
-                      {canManageKnowledge ? (
+                      {missingRequiredCategories.length === 0 && !hasSelectedTemplate ? (
+                        <Link
+                          href={templatesRoute}
+                          className={styles.sendActionBtn}
+                          style={{ textDecoration: "none" }}
+                        >
+                          <LayoutTemplate size={14} aria-hidden="true" />
+                          <span>Choose or Design Template</span>
+                          <ArrowRight size={14} aria-hidden="true" />
+                        </Link>
+                      ) : canManageKnowledge ? (
                         <Link
                           href={`${knowledgeRoute}/${missingRequiredCategories[0] ?? "company-info"}/upload`}
                           className={styles.sendActionBtn}

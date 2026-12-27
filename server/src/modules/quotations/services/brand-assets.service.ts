@@ -26,6 +26,10 @@ const MAX_LOGO_BYTES = 2 * 1024 * 1024; // 2 MB
 const MAX_DECODED_DIMENSION = 2048;
 const NORMALIZED_MAX_WIDTH = 600;
 const NORMALIZED_MAX_HEIGHT = 240;
+const SIGNATURE_MAX_WIDTH = 420;
+const SIGNATURE_MAX_HEIGHT = 140;
+const SIGNATURE_AUDIT_ACTION = 'workspace.brand_signature.updated';
+const SIGNATURE_TARGET_TYPE = 'workspace_brand_signature';
 
 export interface BrandLogoMetadata {
   id: string;
@@ -35,6 +39,7 @@ export interface BrandLogoMetadata {
   widthPx: number;
   heightPx: number;
   createdAt: string;
+  dataUri?: string;
 }
 
 export type ActiveLogoResolution =
@@ -86,6 +91,7 @@ function detectSafeRasterMagic(buf: Buffer): 'png' | 'jpeg' | 'webp' | null {
 export class BrandAssetsService {
   private readonly logger = new Logger(BrandAssetsService.name);
   private readonly logoCache = new Map<string, { expiresAt: number; value: ActiveLogoResolution }>();
+  private readonly signatureCache = new Map<string, { expiresAt: number; value: ActiveLogoResolution }>();
   private static readonly CACHE_TTL_MS = 60_000;
 
   constructor(
@@ -98,6 +104,7 @@ export class BrandAssetsService {
     for (const key of this.logoCache.keys()) {
       if (key.startsWith(prefix)) this.logoCache.delete(key);
     }
+    this.signatureCache.delete(ws);
   }
 
   async uploadSellerLogo(
@@ -225,6 +232,7 @@ export class BrandAssetsService {
           widthPx: inserted!.width_px,
           heightPx: inserted!.height_px,
           createdAt: inserted!.created_at,
+          dataUri: `data:${contentType};base64,${sanitizedBuf.toString('base64')}`,
         };
         this.invalidateWorkspaceCache(ws);
         return meta;
@@ -343,6 +351,249 @@ export class BrandAssetsService {
       return {
         status: 'transient_error',
         message: 'Company logo could not be loaded right now. You can retry or continue with a clean typographic header.',
+        metadata,
+      };
+    }
+  }
+
+  /* ------------------ Authorized Signature / E-Sign Asset ---------------- */
+
+  async uploadSellerSignature(
+    ws: string,
+    userId: string,
+    rawBuffer: Buffer,
+    requestId?: string,
+  ): Promise<BrandLogoMetadata> {
+    if (!Buffer.isBuffer(rawBuffer) || rawBuffer.length === 0) {
+      throw apiError(HttpStatus.BAD_REQUEST, 'empty_signature_upload', 'Signature image file is empty.');
+    }
+    if (rawBuffer.length > MAX_LOGO_BYTES) {
+      throw apiError(HttpStatus.PAYLOAD_TOO_LARGE, 'signature_too_large', 'Signature image must be 2 MB or smaller.');
+    }
+
+    const magic = detectSafeRasterMagic(rawBuffer);
+    if (!magic) {
+      throw apiError(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'unsupported_signature_format',
+        'Only PNG, JPEG, or WebP raster images are permitted for authorized signatures.',
+      );
+    }
+
+    let decodedInfo: Awaited<ReturnType<ReturnType<typeof sharp>['metadata']>>;
+    try {
+      decodedInfo = await sharp(rawBuffer, {
+        limitInputPixels: MAX_DECODED_DIMENSION * MAX_DECODED_DIMENSION,
+      }).metadata();
+    } catch {
+      throw apiError(HttpStatus.UNPROCESSABLE_ENTITY, 'corrupt_signature_image', 'Could not decode uploaded signature image.');
+    }
+
+    if (
+      !decodedInfo.width ||
+      !decodedInfo.height ||
+      decodedInfo.width > MAX_DECODED_DIMENSION ||
+      decodedInfo.height > MAX_DECODED_DIMENSION
+    ) {
+      throw apiError(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'signature_dimensions_exceeded',
+        `Signature dimensions must be at most ${MAX_DECODED_DIMENSION}×${MAX_DECODED_DIMENSION} pixels.`,
+      );
+    }
+
+    const pipeline = sharp(rawBuffer)
+      .rotate()
+      .resize({
+        width: SIGNATURE_MAX_WIDTH,
+        height: SIGNATURE_MAX_HEIGHT,
+        fit: 'inside',
+        withoutEnlargement: true,
+      });
+
+    let sanitizedBuf: Buffer;
+    let contentType: 'image/png' | 'image/jpeg' | 'image/webp';
+    let ext: string;
+
+    if (magic === 'jpeg' && !decodedInfo.hasAlpha) {
+      sanitizedBuf = await pipeline.jpeg({ quality: 90, mozjpeg: true }).toBuffer();
+      contentType = 'image/jpeg';
+      ext = 'jpg';
+    } else if (magic === 'webp') {
+      sanitizedBuf = await pipeline.webp({ quality: 90 }).toBuffer();
+      contentType = 'image/webp';
+      ext = 'webp';
+    } else {
+      sanitizedBuf = await pipeline.png({ compressionLevel: 9 }).toBuffer();
+      contentType = 'image/png';
+      ext = 'png';
+    }
+
+    const finalMeta = await sharp(sanitizedBuf).metadata();
+    const widthPx = finalMeta.width ?? decodedInfo.width;
+    const heightPx = finalMeta.height ?? decodedInfo.height;
+    const sha256 = createHash('sha256').update(sanitizedBuf).digest('hex');
+    const objectKey = `workspaces/${ws}/brand/signatures/${sha256}.${ext}`;
+    const createdAt = new Date().toISOString();
+    const dataUri = `data:${contentType};base64,${sanitizedBuf.toString('base64')}`;
+
+    await this.storage.putObject(objectKey, sanitizedBuf, contentType);
+
+    const meta: BrandLogoMetadata = {
+      id: sha256.slice(0, 32),
+      sha256,
+      contentType,
+      sizeBytes: sanitizedBuf.length,
+      widthPx,
+      heightPx,
+      createdAt,
+      dataUri,
+    };
+
+    await this.database.withTenant(
+      ws,
+      async (tx) => {
+        await audit(tx, {
+          workspaceId: ws,
+          userId,
+          action: SIGNATURE_AUDIT_ACTION,
+          targetType: SIGNATURE_TARGET_TYPE,
+          targetId: ws,
+          metadata: {
+            active: true,
+            objectKey,
+            id: meta.id,
+            sha256: meta.sha256,
+            contentType: meta.contentType,
+            sizeBytes: meta.sizeBytes,
+            widthPx: meta.widthPx,
+            heightPx: meta.heightPx,
+            createdAt: meta.createdAt,
+            // Persist compact inline dataUri fallback for zero-latency reads across restarts
+            ...(dataUri.length <= 120_000 ? { inlineDataUri: dataUri } : {}),
+          },
+          requestId,
+        });
+      },
+      { userId },
+    );
+
+    this.signatureCache.delete(ws);
+    return meta;
+  }
+
+  async removeActiveSellerSignature(ws: string, userId: string, requestId?: string): Promise<{ removed: boolean }> {
+    await this.database.withTenant(
+      ws,
+      async (tx) => {
+        await audit(tx, {
+          workspaceId: ws,
+          userId,
+          action: SIGNATURE_AUDIT_ACTION,
+          targetType: SIGNATURE_TARGET_TYPE,
+          targetId: ws,
+          metadata: { active: false },
+          requestId,
+        });
+      },
+      { userId },
+    );
+    this.signatureCache.delete(ws);
+    return { removed: true };
+  }
+
+  async resolveSellerSignature(ws: string): Promise<ActiveLogoResolution> {
+    const useCache = !process.env.VITEST && process.env.NODE_ENV !== 'test';
+    if (useCache) {
+      const hit = this.signatureCache.get(ws);
+      if (hit && hit.expiresAt > Date.now()) return hit.value;
+    }
+
+    const row = await this.database.withTenant(ws, (tx) =>
+      one<{ metadata: Record<string, unknown> | null; created_at: string }>(
+        tx,
+        sql`SELECT metadata, created_at
+            FROM audit_events
+            WHERE workspace_id = ${ws}
+              AND action = ${SIGNATURE_AUDIT_ACTION}
+              AND target_type = ${SIGNATURE_TARGET_TYPE}
+            ORDER BY created_at DESC
+            LIMIT 1`,
+      ),
+    );
+
+    const rawMeta = row?.metadata;
+    let metaObj: Record<string, unknown> | null = null;
+    if (typeof rawMeta === 'string') {
+      try {
+        metaObj = JSON.parse(rawMeta) as Record<string, unknown>;
+      } catch {
+        metaObj = null;
+      }
+    } else if (rawMeta && typeof rawMeta === 'object') {
+      metaObj = rawMeta;
+    }
+
+    if (!metaObj || metaObj.active !== true || (typeof metaObj.objectKey !== 'string' && typeof metaObj.inlineDataUri !== 'string')) {
+      const absent: ActiveLogoResolution = { status: 'absent' };
+      if (useCache) {
+        if (this.signatureCache.size > 250) this.signatureCache.clear();
+        this.signatureCache.set(ws, { expiresAt: Date.now() + BrandAssetsService.CACHE_TTL_MS, value: absent });
+      }
+      return absent;
+    }
+
+    const contentType =
+      metaObj.contentType === 'image/jpeg' || metaObj.contentType === 'image/webp'
+        ? metaObj.contentType
+        : 'image/png';
+    const metadata: BrandLogoMetadata = {
+      id: typeof metaObj.id === 'string' ? metaObj.id : 'sig',
+      sha256: typeof metaObj.sha256 === 'string' ? metaObj.sha256 : '',
+      contentType,
+      sizeBytes: Number(metaObj.sizeBytes) || 0,
+      widthPx: Number(metaObj.widthPx) || 200,
+      heightPx: Number(metaObj.heightPx) || 60,
+      createdAt: typeof metaObj.createdAt === 'string' ? metaObj.createdAt : row!.created_at,
+    };
+
+    try {
+      let dataUri: string | null =
+        typeof metaObj.inlineDataUri === 'string' && metaObj.inlineDataUri.startsWith('data:image/')
+          ? metaObj.inlineDataUri
+          : null;
+      if (!dataUri && typeof metaObj.objectKey === 'string') {
+        const bytes = await this.storage.getObjectBuffer(metaObj.objectKey);
+        dataUri = `data:${contentType};base64,${bytes.toString('base64')}`;
+      }
+      if (!dataUri) {
+        return { status: 'absent' };
+      }
+      const present: ActiveLogoResolution = {
+        status: 'present',
+        metadata,
+        logo: {
+          assetId: metadata.id,
+          sha256: metadata.sha256,
+          contentType,
+          dataUri,
+          widthPx: metadata.widthPx,
+          heightPx: metadata.heightPx,
+        },
+      };
+      if (useCache) {
+        if (this.signatureCache.size > 250) this.signatureCache.clear();
+        this.signatureCache.set(ws, { expiresAt: Date.now() + BrandAssetsService.CACHE_TTL_MS, value: present });
+      }
+      return present;
+    } catch (err) {
+      this.logger.warn(
+        { err: err instanceof Error ? err.message : 'unknown' },
+        'Transient failure reading active seller signature bytes',
+      );
+      return {
+        status: 'transient_error',
+        message: 'Authorized signature could not be loaded right now.',
         metadata,
       };
     }

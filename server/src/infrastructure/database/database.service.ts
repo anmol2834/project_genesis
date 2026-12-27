@@ -58,15 +58,18 @@ export class DatabaseService implements OnApplicationBootstrap, OnModuleDestroy 
     }
 
     installDnsFallback();
-    const poolMax = this.configService.get<number>('database.poolMax', 16);
-    const poolMin = Math.min(this.configService.get<number>('database.poolMin', 2), poolMax);
+    const isSupabaseSessionPooler = /pooler\.supabase\.com:5432\b/i.test(connectionString);
+    const configuredPoolMax = this.configService.get<number>('database.poolMax', 16);
+    // Supabase Session Pooler hard-caps total clients at 15; keep app pool safely under ceiling so bursts queue cleanly in-process.
+    const poolMax = isSupabaseSessionPooler ? Math.min(configuredPoolMax, 10) : configuredPoolMax;
+    const poolMin = Math.min(this.configService.get<number>('database.poolMin', isSupabaseSessionPooler ? 1 : 2), poolMax);
     const configuredIdleMs = this.configService.get<number>('database.poolIdleTimeoutMs', 60_000);
     this.pool = new Pool({
       connectionString,
       max: poolMax,
       min: poolMin,
       // Recycle idle connections before serverless Postgres proxies silently drop them.
-      idleTimeoutMillis: Math.min(configuredIdleMs, 60_000),
+      idleTimeoutMillis: Math.min(configuredIdleMs, isSupabaseSessionPooler ? 15_000 : 60_000),
       maxLifetimeSeconds: 15 * 60,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10_000,

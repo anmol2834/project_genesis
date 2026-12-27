@@ -35,6 +35,10 @@ import {
   type ScheduleReminderItem,
 } from "./workspace-data";
 import { useAllKnowledgeSources, useKnowledgeOverview, useKnowledgeReadiness } from "@/lib/knowledge/hooks";
+import {
+  useWorkspaceTemplateState,
+  type WorkspaceQuoteTemplateSchema,
+} from "@/lib/quotations/template-api";
 import { useConversationThreads } from "@/lib/conversations/hooks";
 import {
   useScheduleMutations,
@@ -69,6 +73,10 @@ interface WorkspaceShellContextValue {
   isKnowledgeRoute: boolean;
   rfqsRoute: string;
   isRfqsRoute: boolean;
+  templatesRoute: string;
+  isTemplatesRoute: boolean;
+  hasSelectedTemplate: boolean;
+  activeWorkspaceTemplate: WorkspaceQuoteTemplateSchema | null;
   activeThreadId: string | null;
   workspaceId: string;
   companyName: string;
@@ -166,6 +174,7 @@ export function WorkspaceShellProvider({
       : pathThreadMatch?.[1] ?? null;
   const knowledgeRoute = `${baseRoute}/knowledge`;
   const rfqsRoute = `${baseRoute}/rfqs`;
+  const templatesRoute = `${baseRoute}/templates`;
   const integrationsRoute = `${baseRoute}/integrations`;
   const scheduleRoute = `${baseRoute}/schedule`;
   const taxRoute = `${baseRoute}/tax`;
@@ -176,6 +185,9 @@ export function WorkspaceShellProvider({
   );
   const isRfqsRoute = Boolean(
     pathname?.endsWith("/rfqs") || pathname?.includes("/rfqs/")
+  );
+  const isTemplatesRoute = Boolean(
+    pathname?.endsWith("/templates") || pathname?.includes("/templates/")
   );
   const isIntegrationsRoute = Boolean(
     pathname?.endsWith("/integrations") || pathname?.includes("/integrations/")
@@ -195,6 +207,7 @@ export function WorkspaceShellProvider({
   const isRootWorkspaceRoute =
     !isKnowledgeRoute &&
     !isRfqsRoute &&
+    !isTemplatesRoute &&
     !isIntegrationsRoute &&
     !isScheduleRoute &&
     !isTaxRoute &&
@@ -287,20 +300,28 @@ export function WorkspaceShellProvider({
     [uploadedCategories]
   );
   const allRequiredSatisfied = missingRequiredCategories.length === 0;
+  const templateStateQuery = useWorkspaceTemplateState(workspaceId);
+  const hasSelectedTemplate = Boolean(templateStateQuery.data?.hasSelectedTemplate);
+  const activeWorkspaceTemplate = templateStateQuery.data?.activeTemplate ?? null;
+  const hasTemplateConfirmation = Boolean(templateStateQuery.data);
   // Never show the "Setup Required" lock screen until the server has positively
-  // confirmed workspace readiness/overview (or live sources already prove all required categories exist).
+  // confirmed workspace readiness AND template selection state.
   const hasServerConfirmation = canManageKnowledge ? Boolean(knowledgeOverview) : Boolean(knowledgeReadiness);
-  const isVerifyingWorkspace = !allRequiredSatisfied && !hasServerConfirmation;
+  const isVerifyingWorkspace =
+    (!allRequiredSatisfied && !hasServerConfirmation) ||
+    (allRequiredSatisfied && !hasTemplateConfirmation && !templateStateQuery.isError);
   const workspaceVerificationError =
-    isVerifyingWorkspace && (canManageKnowledge ? overviewQuery.isError : readinessQuery.isError);
-  const isWorkspaceUnlocked = allRequiredSatisfied;
+    isVerifyingWorkspace &&
+    ((canManageKnowledge ? overviewQuery.isError : readinessQuery.isError) || templateStateQuery.isError);
+  const isWorkspaceUnlocked = allRequiredSatisfied && hasSelectedTemplate;
   const retryWorkspaceVerification = React.useCallback(() => {
     if (canManageKnowledge) {
       void overviewQuery.refetch();
     } else {
       void readinessQuery.refetch();
     }
-  }, [canManageKnowledge, overviewQuery, readinessQuery]);
+    void templateStateQuery.refetch();
+  }, [canManageKnowledge, overviewQuery, readinessQuery, templateStateQuery]);
   const markCategoryUploaded = React.useCallback(
     (slug: KnowledgeCategorySlug) => {
       setUploadedCategories((prev) =>
@@ -527,7 +548,12 @@ export function WorkspaceShellProvider({
 
   const redirectToRequiredUpload = React.useCallback(() => {
     if (isVerifyingWorkspace) {
-      showToast("Verifying workspace knowledge, please wait…");
+      showToast("Verifying workspace setup, please wait…");
+      return;
+    }
+    if (allRequiredSatisfied && !hasSelectedTemplate) {
+      showToast("Select or design a quotation template first to unlock AI Chat");
+      router.push(templatesRoute);
       return;
     }
     if (!canManageKnowledge) {
@@ -541,7 +567,17 @@ export function WorkspaceShellProvider({
       "Upload Company Info & Products & Services first to unlock full app"
     );
     router.push(`${knowledgeRoute}/${nextReq}/upload`);
-  }, [canManageKnowledge, isVerifyingWorkspace, knowledgeRoute, missingRequiredCategories, router, showToast]);
+  }, [
+    allRequiredSatisfied,
+    canManageKnowledge,
+    hasSelectedTemplate,
+    isVerifyingWorkspace,
+    knowledgeRoute,
+    missingRequiredCategories,
+    router,
+    showToast,
+    templatesRoute,
+  ]);
 
   const askAiInWorkspace = React.useCallback(
     (prompt: string) => {
@@ -566,6 +602,10 @@ export function WorkspaceShellProvider({
       }
       if (view === "projects") {
         router.push(rfqsRoute);
+        return;
+      }
+      if (view === "templates") {
+        router.push(templatesRoute);
         return;
       }
       if (view === "integrations") {
@@ -610,6 +650,7 @@ export function WorkspaceShellProvider({
       scheduleRoute,
       settingsRoute,
       taxRoute,
+      templatesRoute,
     ]
   );
 
@@ -657,17 +698,19 @@ export function WorkspaceShellProvider({
     ? "library"
     : isRfqsRoute
       ? "projects"
-      : isIntegrationsRoute
-        ? "integrations"
-        : isScheduleRoute
-          ? "schedules"
-          : isTaxRoute
-            ? "tax"
-            : isMembersRoute
-              ? "members"
-              : isSettingsRoute
-                ? "settings"
-                : activeView;
+      : isTemplatesRoute
+        ? "templates"
+        : isIntegrationsRoute
+          ? "integrations"
+          : isScheduleRoute
+            ? "schedules"
+            : isTaxRoute
+              ? "tax"
+              : isMembersRoute
+                ? "members"
+                : isSettingsRoute
+                  ? "settings"
+                  : activeView;
 
   const commandActions = [
     {
@@ -691,6 +734,14 @@ export function WorkspaceShellProvider({
       hint: "Search uploaded RFQs, quote drafts, GSTINs & threads",
       action: () => {
         navigateView("projects");
+        setCommandOpen(false);
+      },
+    },
+    {
+      label: "Quotation Templates",
+      hint: "200 Product & Service designs + Canva-style Template Studio",
+      action: () => {
+        navigateView("templates");
         setCommandOpen(false);
       },
     },
@@ -769,6 +820,10 @@ export function WorkspaceShellProvider({
       isKnowledgeRoute,
       rfqsRoute,
       isRfqsRoute,
+      templatesRoute,
+      isTemplatesRoute,
+      hasSelectedTemplate,
+      activeWorkspaceTemplate,
       activeThreadId: activeRouteThreadId,
       workspaceId,
       companyName,
@@ -826,6 +881,10 @@ export function WorkspaceShellProvider({
       isKnowledgeRoute,
       rfqsRoute,
       isRfqsRoute,
+      templatesRoute,
+      isTemplatesRoute,
+      hasSelectedTemplate,
+      activeWorkspaceTemplate,
       activeRouteThreadId,
       workspaceId,
       companyName,
@@ -871,9 +930,17 @@ export function WorkspaceShellProvider({
   return (
     <WorkspaceShellContext.Provider value={contextValue}>
       <MotionConfig reducedMotion="user">
-        <div className={styles.workspaceBackdrop}>
-          <div className={styles.ambientCornerTop} aria-hidden="true" />
-          <div className={styles.ambientCornerBottom} aria-hidden="true" />
+        <div
+          className={`${styles.workspaceBackdrop} ${
+            isTemplatesRoute ? styles.workspaceBackdropFullBleed : ""
+          }`}
+        >
+          {!isTemplatesRoute ? (
+            <>
+              <div className={styles.ambientCornerTop} aria-hidden="true" />
+              <div className={styles.ambientCornerBottom} aria-hidden="true" />
+            </>
+          ) : null}
 
           {/* Floating Feedback Toast Pill */}
           <AnimatePresence>
@@ -893,12 +960,13 @@ export function WorkspaceShellProvider({
             ) : null}
           </AnimatePresence>
 
-          {/* Desktop Left Navigation Card */}
-          {!sidebarCollapsed ? (
+          {/* Desktop Left Navigation Card (hidden on full-screen Templates page) */}
+          {!sidebarCollapsed && !isTemplatesRoute ? (
             <WorkspaceSidebar
               workspaceSlug={rawSlug}
               isWorkspaceUnlocked={isWorkspaceUnlocked}
               isVerifyingWorkspace={isVerifyingWorkspace}
+              hasSelectedTemplate={hasSelectedTemplate}
               canManageKnowledge={canManageKnowledge}
               canManageIntegrations={canManageIntegrations}
               canManageTax={canManageTax}
@@ -916,9 +984,19 @@ export function WorkspaceShellProvider({
           ) : null}
 
           {/* Center Main Workspace / Nested Route Stage */}
-          <div className={styles.shellCenterSlot}>{children}</div>
+          <div
+            className={styles.shellCenterSlot}
+            style={
+              isTemplatesRoute
+                ? { width: "100%", height: "100%", borderRadius: 0 }
+                : undefined
+            }
+          >
+            {children}
+          </div>
 
-          {/* Desktop Right Inspector Card */}
+          {/* Desktop Right Inspector Card (hidden on full-screen Templates page) */}
+          {!isTemplatesRoute ? (
           <WorkspaceInspector
             userName={userName}
             userEmail={userEmail}
@@ -953,6 +1031,7 @@ export function WorkspaceShellProvider({
             onOpenHelp={() => setHelpOpen(true)}
             onSignOut={handleSignOut}
           />
+          ) : null}
 
           {/* Cmd+K Command Bar Overlay */}
           <AnimatePresence>
@@ -1103,7 +1182,7 @@ export function WorkspaceShellProvider({
             mobileSidebarOpen || mobileInspectorOpen
               ? styles.drawerBackdropOpen
               : ""
-          }`}
+          } ${isTemplatesRoute ? styles.drawerBackdropForceVisible : ""}`}
           style={{
             opacity: mobileSidebarOpen || mobileInspectorOpen ? 1 : 0,
             pointerEvents:
@@ -1114,9 +1193,11 @@ export function WorkspaceShellProvider({
         <WorkspaceSidebar
           isDrawer
           drawerOpen={mobileSidebarOpen}
+          forceDrawerVisible={isTemplatesRoute}
           workspaceSlug={rawSlug}
           isWorkspaceUnlocked={isWorkspaceUnlocked}
           isVerifyingWorkspace={isVerifyingWorkspace}
+          hasSelectedTemplate={hasSelectedTemplate}
           canManageKnowledge={canManageKnowledge}
           canManageIntegrations={canManageIntegrations}
           canManageTax={canManageTax}

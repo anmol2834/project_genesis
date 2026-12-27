@@ -6,7 +6,7 @@ const nonNegDecimal = z.string().regex(/^\d+(\.\d+)?$/, 'Must be a non-negative 
 
 export const audienceSchema = z.enum(['buyer', 'internal']).default('buyer');
 
-export const quoteTemplateIdSchema = z.enum([
+const LEGACY_TEMPLATE_IDS = new Set([
   '01-executive-letter',
   '02-precision-ledger',
   '03-product-spotlight',
@@ -28,6 +28,20 @@ export const quoteTemplateIdSchema = z.enum([
   '19-studio-proposal',
   '20-tender-dossier',
 ]);
+
+export const quoteTemplateIdSchema = z
+  .string()
+  .trim()
+  .min(3)
+  .max(96)
+  .refine(
+    (v) =>
+      LEGACY_TEMPLATE_IDS.has(v) ||
+      /^prod-(?:00[1-9]|0[1-9]\d|100)$/.test(v) ||
+      /^serv-(?:00[1-9]|0[1-9]\d|100)$/.test(v) ||
+      /^custom-[a-z0-9_-]{3,80}$/i.test(v),
+    'Invalid quotation template ID',
+  );
 
 export const buyerDetailsSchema = z
   .object({
