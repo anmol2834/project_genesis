@@ -1773,8 +1773,21 @@ export class ConversationService {
           } else if (scopedPlan.kind === 'status_query') {
             // Read-only status or net-total query: ZERO DB writes, ZERO focus steal!
             const cur = targetRev.totals?.currency ?? 'INR';
-            const netAmt = targetRev.totals?.grandTotal ?? targetRev.totals?.subtotal ?? null;
-            const label = targetCase.buyerName ?? targetCase.label;
+            const subtotalDec = targetRev.totals?.subtotal ? new Decimal(targetRev.totals.subtotal) : null;
+            const freightDec =
+              targetRev.totals?.freightMode === 'chargeable' &&
+              targetRev.totals?.freightAmount &&
+              Number(targetRev.totals.freightAmount) > 0
+                ? new Decimal(targetRev.totals.freightAmount)
+                : null;
+            const netAmt =
+              targetRev.totals?.grandTotal ??
+              (subtotalDec
+                ? (freightDec ? subtotalDec.plus(freightDec) : subtotalDec).toFixed(2)
+                : null);
+            const label = targetRev.buyerName ?? targetCase.buyerName ?? targetCase.label;
+            const gapNow = deriveQuoteGapModel(targetRev);
+            const wantsPreviewOpen = /\b(?:give|show|send|share|open|view|preview)\b/i.test(ctx.message);
             if (missingQtyLines.length > 0) {
               const missingNames = missingQtyLines.map((l) => l.itemTitle || l.requirementText).join(', ');
               preHandledDirectText =
@@ -1783,11 +1796,28 @@ export class ConversationService {
             } else {
               const discPart =
                 targetRev.totals?.discountTotal && Number(targetRev.totals.discountTotal) > 0
-                  ? ` (after ${formatBriefMoney(targetRev.totals.discountTotal, cur)} discount)`
-                  : '';
-              preHandledDirectText =
-                `**${label}** (${activeUnexcluded.length} line(s)) net total is **${formatBriefMoney(netAmt, cur)}**` +
-                `${targetRev.totals?.taxConfirmed ? ' incl. tax' : ' before tax'}${discPart}.`;
+                  ? ` (after ${formatBriefMoney(targetRev.totals.discountTotal, cur)} discount${freightDec ? ` + ${formatBriefMoney(freightDec.toFixed(2), cur)} freight` : ''})`
+                  : freightDec
+                    ? ` (incl. ${formatBriefMoney(freightDec.toFixed(2), cur)} freight)`
+                    : '';
+              if (wantsPreviewOpen && gapNow.canGenerate) {
+                preHandledActiveReviewId = targetRev.id;
+                preHandledWorkflow = await this.workflows.computeContractForReview(
+                  ws,
+                  ctx.threadId,
+                  targetRev.id,
+                  scope.effectiveAudience,
+                  scope.capabilities,
+                  { turnId: ctx.turnId, prefetchedReview: targetRev },
+                );
+                preHandledDirectText =
+                  `Here is your draft quotation for **${label}** (**${activeUnexcluded.length} line(s)**) — **${formatBriefMoney(netAmt, cur)}**` +
+                  `${targetRev.totals?.taxConfirmed ? ' incl. tax' : ' before tax'}${discPart}. Click **Open** below to preview or edit any field, or click **Confirm** to generate the PDF.`;
+              } else {
+                preHandledDirectText =
+                  `**${label}** (${activeUnexcluded.length} line(s)) net total is **${formatBriefMoney(netAmt, cur)}**` +
+                  `${targetRev.totals?.taxConfirmed ? ' incl. tax' : ' before tax'}${discPart}.`;
+              }
             }
           } else if (
             scopedPlan.kind === 'hypothetical_simulate' &&
@@ -1927,7 +1957,19 @@ export class ConversationService {
                   focus: true,
                 });
                 const cur = workingRev.totals?.currency ?? 'INR';
-                const totalAmt = workingRev.totals?.grandTotal ?? workingRev.totals?.subtotal ?? null;
+                const totalAmt =
+                  workingRev.totals?.grandTotal ??
+                  (workingRev.totals?.subtotal
+                    ? new Decimal(workingRev.totals.subtotal)
+                        .plus(
+                          workingRev.totals.freightMode === 'chargeable' &&
+                            workingRev.totals.freightAmount &&
+                            Number(workingRev.totals.freightAmount) > 0
+                            ? new Decimal(workingRev.totals.freightAmount)
+                            : 0,
+                        )
+                        .toFixed(2)
+                    : null);
                 if (updGap.canGenerate) {
                   preHandledDirectText =
                     `${droppedLabels.length > 0 ? `Skipped **${droppedLabels.join(', ')}**. ` : ''}` +
@@ -1987,7 +2029,16 @@ export class ConversationService {
             }
           } else if (scopedPlan.kind === 'scoped_edit' && scope.capabilities.includes('quotes.review')) {
             captureUndoSnapshot(targetRev);
-            const prevNet = new Decimal(targetRev.totals?.grandTotal ?? targetRev.totals?.subtotal ?? '0');
+            const computeDisplayTotal = (t: typeof targetRev.totals): Decimal => {
+              if (t?.grandTotal) return new Decimal(t.grandTotal);
+              const sub = new Decimal(t?.subtotal ?? '0');
+              const fr =
+                t?.freightMode === 'chargeable' && t?.freightAmount && Number(t.freightAmount) > 0
+                  ? new Decimal(t.freightAmount)
+                  : new Decimal(0);
+              return sub.plus(fr);
+            };
+            const prevNet = computeDisplayTotal(targetRev.totals);
             const lineUpdates: Array<{
               lineId: string;
               quotedQuantity?: string | null;
@@ -2235,7 +2286,7 @@ export class ConversationService {
             preHandledActiveReviewId = updated.id;
             const updGap = deriveQuoteGapModel(updated);
             const cur = updated.totals?.currency ?? 'INR';
-            const nextNet = new Decimal(updated.totals?.grandTotal ?? updated.totals?.subtotal ?? '0');
+            const nextNet = computeDisplayTotal(updated.totals);
             const delta = nextNet.minus(prevNet);
             const deltaSign = delta.gte(0) ? '+' : '';
 
@@ -4222,7 +4273,19 @@ export class ConversationService {
             { turnId: ctx.turnId, prefetchedReview: review },
           );
           const cur = review.totals?.currency ?? freightCharge?.currency ?? 'INR';
-          const totalAmt = review.totals?.grandTotal ?? review.totals?.subtotal ?? null;
+          const totalAmt =
+            review.totals?.grandTotal ??
+            (review.totals?.subtotal
+              ? new Decimal(review.totals.subtotal)
+                  .plus(
+                    review.totals.freightMode === 'chargeable' &&
+                      review.totals.freightAmount &&
+                      Number(review.totals.freightAmount) > 0
+                      ? new Decimal(review.totals.freightAmount)
+                      : 0,
+                  )
+                  .toFixed(2)
+              : null);
           const taxSuffix = review.totals?.taxConfirmed ? ' incl. tax' : ' before tax';
           const lineSummary = review.lines
             .map(

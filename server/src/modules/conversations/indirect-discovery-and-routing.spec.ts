@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   isNonOfferingConversationalClause,
+  parseCommercialMessage,
   splitPlainOfferingRequirements,
 } from './domain/commercial-source-parser.js';
+import { parseScopedCaseCommand } from './domain/multi-case-router.js';
 import {
   analyzeRequestedDemand,
   expandQuerySynonymsForSearch,
@@ -13,7 +15,12 @@ import {
   extractWorkspaceOfferingFamilies,
   formatWorkspaceKnowledgeProfileForPrompt,
 } from '../knowledge/services/knowledge-retrieval.service.js';
-import { RequestParserService } from './services/request-parser.service.js';
+import {
+  reconcilePlannerOutputWithMessage,
+  RequestParserService,
+  type PlannerStructuredOutput,
+} from './services/request-parser.service.js';
+import { isNonDemandRfqRow } from '../rfq/services/rfq-parser.service.js';
 import { ClaimVerifierService } from './services/claim-verifier.service.js';
 import type { Requirement, ThreadMemoryState, TrustedScope } from './dto/conversation.contracts.js';
 
@@ -673,5 +680,218 @@ describe('Universal Indirect Product Discovery, Normalization & Routing (All 10 
       expect(finishVerdict.isPrimaryCompleteGoods).toBe(true);
       expect(spareLabelVerdict.isPrimaryCompleteGoods).toBe(false);
     }
+  });
+
+  it('never parses street addresses, plot numbers (A/2), or company names as products, and accurately captures multi-line shipping addresses', async () => {
+    const { parser } = makeParserWithMockLlm();
+
+    // Screenshot 1 verbatim: SKU + qty + discount + freight + company name + "No. 1 A/2, North Phase, SIDCO..."
+    const s1 =
+      'create quotation for DSDR0112 23 units at 35% discount and 2500 freight charges for ACE DESIGNERS LIMITED No. 1 A/2, North Phase, SIDCO Industrial Estate, Ambattur, Old Ambattur, Chennai – 600098, Tamil Nadu, India';
+    const parsed1 = await parser.parseTurn(s1, [], EMPTY_MEMORY);
+    expect(parsed1.task).toBe('start_or_resume_quote');
+    expect(parsed1.requirements).toHaveLength(1);
+    expect(parsed1.requirements[0].entityRefs[0]?.raw).toBe('DSDR0112');
+    expect(parsed1.requirements[0].quantity).toBe('23');
+    expect(parsed1.requirements[0].shippingCharges).toBe('2500');
+    expect(parsed1.requirements[0].commercialFacts?.discountPct).toBe(35);
+    expect(parsed1.requirements[0].buyerName).toBe('ACE DESIGNERS LIMITED');
+    expect(parsed1.requirements[0].buyerAddress).toMatch(/No\. 1 A\/2.*SIDCO Industrial Estate.*600098/i);
+
+    // Screenshot 2: "A/2" is NEVER extracted as a SKU
+    const s2 =
+      'Makr quotation for 0098, ACE DESIGNERS LIMITED No. 1 A/2, North Phase, SIDCO Industrial Estate, Ambattur, Old Ambattur, Chennai – 600098, Tamil Nadu, India';
+    const comm2 = parseCommercialMessage(s2);
+    expect(comm2.lines.some((l) => l.sku === 'A/2')).toBe(false);
+
+    // Screenshot 3 & 5: active-quote commands for "Give me the quotation" and inline/multi-line shipping address
+    const mockActiveReview = {
+      id: 'rev-ace',
+      revision: 3,
+      buyerName: 'ACE DESIGNERS LIMITED',
+      lines: [
+        {
+          id: 'line-1',
+          ordinal: 1,
+          entityId: 'ent-dsdr0112',
+          itemCode: 'DSDR0112',
+          itemTitle: 'Automatic hand sanitizer dispenser 1100ml',
+          requirementText: 'DSDR0112 23 units',
+          quotedQuantity: '23',
+          unitPrice: '4290.00',
+          discountPct: 35,
+          excluded: false,
+        },
+      ],
+    };
+
+    const giveQuotePlan = parseScopedCaseCommand('Give me the quotation', mockActiveReview);
+    expect(giveQuotePlan.kind).toBe('status_query');
+
+    const inlineShipMsg =
+      'Add this shipping address also ACE DESIGNERS LIMITED Attn: Stores Department Plot No. 45, 3rd Main Road, Ambattur Industrial Estate, Ambattur, Chennai – 600058, Tamil Nadu, India';
+    const inlineShipPlan = parseScopedCaseCommand(inlineShipMsg, mockActiveReview);
+    expect(inlineShipPlan.kind).toBe('scoped_edit');
+    expect(inlineShipPlan.deliveryAddress).not.toBe('also');
+    expect(inlineShipPlan.deliveryAddress).toMatch(/ACE DESIGNERS LIMITED.*Plot No\. 45.*Chennai/i);
+
+    const multilineShipMsg =
+      'Add this shipping address also\nACE DESIGNERS LIMITED\nAttn: Stores Department\nPlot No. 45, 3rd Main Road, Ambattur Industrial Estate, Ambattur, Chennai – 600058, Tamil Nadu, India';
+    const multilineShipPlan = parseScopedCaseCommand(multilineShipMsg, mockActiveReview);
+    expect(multilineShipPlan.kind).toBe('scoped_edit');
+    expect(multilineShipPlan.deliveryAddress).not.toBe('also');
+    expect(multilineShipPlan.deliveryAddress).toMatch(/ACE DESIGNERS LIMITED.*Attn: Stores Department.*Plot No\. 45.*600058/i);
+  });
+
+  it('enforces zero-trust post-planner reconciliation (blocks non-offering leaks, hallucinated SKUs, and facility-count qty bleed) and RFQ non-demand filtering', () => {
+    const msg =
+      'create quotation for DSDR0112 23 units at 35% discount and 2500 freight charges for ACE DESIGNERS LIMITED No. 1 A/2, North Phase, SIDCO Industrial Estate, Ambattur, Old Ambattur, Chennai - 600098, Tamil Nadu, India. Urgent requirement for Phase 2.';
+    const rawPlan: PlannerStructuredOutput = {
+      discourse: {
+        userGoalSummary: 'Create a quotation for 23 units of DSDR0112 with 35% discount and ₹2,500 freight for ACE DESIGNERS LIMITED.',
+        contextLink: 'new_independent_request',
+        requestStyle: 'direct_sku_or_code',
+        nonOfferingSegments: [
+          { role: 'buyer_company', text: 'ACE DESIGNERS LIMITED' },
+          {
+            role: 'billing_address',
+            text: 'No. 1 A/2, North Phase, SIDCO Industrial Estate, Ambattur, Old Ambattur, Chennai - 600098, Tamil Nadu, India',
+          },
+          { role: 'project_context', text: 'Urgent requirement for Phase 2' },
+        ],
+      },
+      task: 'start_or_resume_quote',
+      quoteAction: 'create_quote',
+      forbidTables: false,
+      buyerName: 'ACE DESIGNERS LIMITED',
+      buyerContactName: null,
+      buyerPhone: null,
+      buyerEmail: null,
+      buyerAddress:
+        'No. 1 A/2, North Phase, SIDCO Industrial Estate, Ambattur, Old Ambattur, Chennai - 600098, Tamil Nadu, India',
+      buyerShipToAddress: null,
+      discountPct: 35,
+      shippingCharges: '2500',
+      paymentTerms: null,
+      requirements: [
+        {
+          rawText: 'DSDR0112 23 units',
+          normalizedQuery: 'DSDR0112',
+          catalogSearchQueries: ['DSDR0112'],
+          isIndirectNeed: false,
+          hypotheticalCatalogText: 'Should be stripped for direct SKU',
+          taxonomyMatchConfidence: 'high',
+          confidence: 'explicit',
+          intent: 'quote_workflow',
+          categoryHint: 'products-services',
+          quantity: '23',
+          unit: 'units',
+          requestedFields: ['price'],
+          entityRefs: ['DSDR0112', 'HALLUCINATED-999'],
+          exclusions: [],
+        },
+        // Simulated leaked non-offering segments that MUST be blocked by the zero-trust firewall
+        {
+          rawText: 'ACE DESIGNERS LIMITED',
+          normalizedQuery: 'ACE DESIGNERS LIMITED',
+          catalogSearchQueries: [],
+          isIndirectNeed: false,
+          hypotheticalCatalogText: null,
+          taxonomyMatchConfidence: 'low',
+          confidence: 'uncertain',
+          intent: 'quote_workflow',
+          categoryHint: 'products-services',
+          quantity: null,
+          unit: null,
+          requestedFields: [],
+          entityRefs: [],
+          exclusions: [],
+        },
+        {
+          rawText: 'SIDCO Industrial Estate',
+          normalizedQuery: 'SIDCO Industrial Estate',
+          catalogSearchQueries: [],
+          isIndirectNeed: false,
+          hypotheticalCatalogText: null,
+          taxonomyMatchConfidence: 'low',
+          confidence: 'uncertain',
+          intent: 'quote_workflow',
+          categoryHint: 'products-services',
+          quantity: null,
+          unit: null,
+          requestedFields: [],
+          entityRefs: [],
+          exclusions: [],
+        },
+        {
+          rawText: 'Urgent requirement for Phase 2',
+          normalizedQuery: 'Urgent requirement for Phase 2',
+          catalogSearchQueries: [],
+          isIndirectNeed: false,
+          hypotheticalCatalogText: null,
+          taxonomyMatchConfidence: 'low',
+          confidence: 'uncertain',
+          intent: 'quote_workflow',
+          categoryHint: 'products-services',
+          quantity: null,
+          unit: null,
+          requestedFields: [],
+          entityRefs: [],
+          exclusions: [],
+        },
+      ],
+    };
+
+    const reconciled = reconcilePlannerOutputWithMessage(msg, rawPlan, EMPTY_MEMORY);
+    expect(reconciled).toHaveLength(1);
+    expect(reconciled[0].normalizedQuery).toBe('DSDR0112');
+    expect(reconciled[0].quantity).toBe('23');
+    // Hallucinated SKU stripped; real SKU preserved!
+    expect(reconciled[0].entityRefs).toEqual(['DSDR0112']);
+    // HyDE stripped for direct request!
+    expect(reconciled[0].hypotheticalCatalogText).toBeNull();
+
+    // Facility count ("50-room hotel") must NOT leak into indirect per-item qty
+    const hotelMsg = 'We are opening a 50-room hotel. We need essential washroom equipment for all rooms.';
+    const hotelPlan: PlannerStructuredOutput = {
+      ...rawPlan,
+      buyerName: null,
+      buyerAddress: null,
+      discourse: {
+        userGoalSummary: 'Suggest essential washroom equipment for a new 50-room hotel.',
+        contextLink: 'new_independent_request',
+        requestStyle: 'broad_facility_or_project_setup',
+        nonOfferingSegments: [{ role: 'project_context', text: 'We are opening a 50-room hotel' }],
+      },
+      requirements: [
+        {
+          rawText: 'essential washroom equipment',
+          normalizedQuery: 'Automatic Hand Dryer',
+          catalogSearchQueries: ['Automatic Hand Dryer'],
+          isIndirectNeed: true,
+          hypotheticalCatalogText: 'Commercial automatic stainless steel high-speed hand dryer for hotel washrooms',
+          taxonomyMatchConfidence: 'high',
+          confidence: 'inferred_from_catalog',
+          intent: 'quote_workflow',
+          categoryHint: 'products-services',
+          quantity: '50',
+          unit: null,
+          requestedFields: ['price'],
+          entityRefs: [],
+          exclusions: [],
+        },
+      ],
+    };
+    const reconciledHotel = reconcilePlannerOutputWithMessage(hotelMsg, hotelPlan, EMPTY_MEMORY);
+    expect(reconciledHotel).toHaveLength(1);
+    expect(reconciledHotel[0].quantity).toBeNull();
+    expect(reconciledHotel[0].hypotheticalCatalogText).toContain('hand dryer');
+
+    // RFQ non-demand metadata filter blocks bank/terms/signatory/address rows without touching real SKU/qty rows
+    expect(isNonDemandRfqRow('Bank Name: HDFC Bank | IFSC: HDFC0001234', false, false)).toBe(true);
+    expect(isNonDemandRfqRow('Payment Terms: 50% advance with PO', false, false)).toBe(true);
+    expect(isNonDemandRfqRow('Authorized Signatory', false, false)).toBe(true);
+    expect(isNonDemandRfqRow('Plot No. 45, 3rd Main Road, Ambattur Industrial Estate, Chennai - 600058', false, false)).toBe(true);
+    expect(isNonDemandRfqRow('DSDR0112 | Automatic Sanitizer Dispenser | 23', true, true)).toBe(false);
   });
 });

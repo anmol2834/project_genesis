@@ -68,7 +68,32 @@ const TIER_HEADER_RE = /\b(tier|price[\s_-]?list|segment|buyer[\s_-]?type|channe
 const NOTES_HEADER_RE = /\b(notes?|remarks?|condition|spec|delivery|location)\b/i;
 
 const PDF_BOILERPLATE_LINE_RE =
-  /^(?:(?:rfq\s*(?:no|number|ref|date)|ref(?:erence)?\s*(?:no|number)?|quote\s*ref|enquiry\s*(?:no|date)|inquiry\s*(?:no|date)|date|dated|gstin|gst\s*no|pan\s*no|cin|tan|vat\s*(?:id|no)|tax\s*id|phone|tel(?:ephone)?|mob(?:ile)?|contact|email|e-mail|web(?:site)?|subject|attn|kind\s*attn|to|from|ship\s*to|bill\s*to|delivery\s*address|billing\s*address|payment\s*terms|validity)\s*[:#-]|page\s+\d+\s*(?:of\s+\d+)?$|dear\s+(?:sir|madam|team)\b|thank(?:s|\s+you)\b|(?:warm|best|kind)\s+regards\b|yours\s+(?:sincerely|faithfully|truly)\b|authorized\s+signatory\b|terms\s*(?:&|and)\s*conditions\b|(?:sub[\s-]?total|grand\s+total|net\s+total|total\s+(?:amount|value|payable))\b)/i;
+  /^(?:(?:rfq\s*(?:no|number|ref|date)|ref(?:erence)?\s*(?:no|number)?|quote\s*ref|enquiry\s*(?:no|date)|inquiry\s*(?:no|date)|po\s*(?:no|number|date)|date|dated|gstin|gst\s*no|pan\s*no|cin|tan|vat\s*(?:id|no)|tax\s*id|phone|tel(?:ephone)?|mob(?:ile)?|contact(?:\s*person)?|email|e-mail|web(?:site)?|subject|attn|kind\s*attn|to|from|ship\s*to|bill\s*to|consignee|buyer(?:\s*name)?|customer(?:\s*name)?|vendor(?:\s*name)?|delivery\s*address|shipping\s*address|billing\s*address|payment\s*terms|delivery\s*terms|delivery\s*schedule|warranty\s*terms|validity|freight\s*terms|packing\s*(?:&|and)\s*forwarding|bank\s*(?:name|details|account)|account\s*(?:no|number|name)|a\/c\s*no|ifsc(?:\s*code)?|swift(?:\s*code)?|branch(?:\s*name)?)\s*[:#-]|page\s+\d+\s*(?:of\s+\d+)?$|dear\s+(?:sir|madam|team)\b|thank(?:s|\s+you)\b|(?:warm|best|kind)\s+regards\b|yours\s+(?:sincerely|faithfully|truly)\b|authorized\s+signatory\b|for\s+[A-Z][A-Za-z0-9&.\s]{2,50}\b(?:pvt\.?\s*ltd\.?|private\s+limited|limited|ltd\.?|llp|inc\.?)\s*$|e\.?\s*&\s*o\.?\s*e\.?$|subject\s+to\s+[\w\s]+\s+jurisdiction\b|terms\s*(?:&|and)\s*conditions\b|(?:sub[\s-]?total|grand\s+total|net\s+total|total\s+(?:amount|value|payable))\b)/i;
+
+/**
+ * Universal non-demand row filter for uploaded RFQ spreadsheets, CSVs, PDFs, and DOCX files.
+ * Rejects commercial header/footer metadata (Bill To, Ship To, Bank Details, Payment/Delivery Terms,
+ * Tax/GSTIN, Signatory, Street Addresses) ONLY when no real SKU code or order quantity is present.
+ */
+export function isNonDemandRfqRow(rawText: string, hasExplicitCode: boolean, hasExplicitQty: boolean): boolean {
+  const trimmed = rawText.trim();
+  if (!trimmed) return true;
+  if (hasExplicitCode || hasExplicitQty) return false;
+  if (isAddressLikeLine(trimmed)) return true;
+  if (PDF_BOILERPLATE_LINE_RE.test(trimmed)) {
+    // Bank/tax/legal/terms metadata rows are ALWAYS non-demand headers/footers
+    if (
+      /^(?:bank\s*(?:name|details|account)|account\s*(?:no|number|name)|a\/c\s*no|ifsc|swift|gstin|pan\s*no|cin|tan|payment\s*terms|delivery\s*(?:terms|schedule)|warranty\s*terms|validity|authorized\s+signatory)\b/i.test(
+        trimmed,
+      )
+    ) {
+      return true;
+    }
+    if (extractSkuRefs(trimmed).length > 0 || extractQuantity(trimmed) !== null) return false;
+    return true;
+  }
+  return false;
+}
 
 const SECTION_HEADING_PREFIX_RE =
   /^(?:section|phase|floor|level|building|block|tower|wing|zone|package|category|group|part|area|location|annexure|schedule)\b/i;
@@ -423,8 +448,9 @@ export class RfqParserService {
       const rawNotes = cellAt(notesCol);
 
       const rawText = nonEmpty.map((c) => c.display.trim()).join(' | ');
-      // Skip repeated street/postal address headers inside RFQ tables when no SKU code or quantity is present
-      if (!rawCode && !rawQty && isAddressLikeLine(rawText)) {
+      // Skip non-demand commercial metadata rows (addresses, Bill/Ship To, bank details, payment/delivery terms, signatories)
+      // when no real SKU code or quantity is present!
+      if (isNonDemandRfqRow(rawText, Boolean(rawCode), Boolean(rawQty))) {
         addressRowsSkipped += 1;
         continue;
       }

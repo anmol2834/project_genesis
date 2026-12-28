@@ -478,13 +478,22 @@ function findRecipientSpans(norm: string): Array<{
   }
 
   const deliveryAddrRe =
-    /\b(?:(?:and\s+)?(?:for\s+)?(?:delivery|shipping|dispatch)\s+(?:to|address\s*(?:is\s+|[:=-]\s*)|will\s+be\s+(?:at|to)\s+)|deliver(?:y)?\s+(?:to|at)\s+|ship\s+to\s*[:=-]?\s*|address\s*[:=-]\s*)([^\n]+?)(?=(?:\s*(?:\.\s+(?:They|We|He|She|Also|Please|Add|Quote|Create|Need|Note|Items?|Include|Delivery|Shipping|Freight|Give|Apply|Payment)\b|;\s*(?:add|quote|also)\b|\b(?:and\s+(?:add|include|apply|charge)\s+(?:₹|rs\.?|inr|usd|\$)?\s*\d[\d,]*(?:\.\d+)?\s*(?:shipping|freight|delivery)|(?:shipping|freight|delivery)\s+charges?\s*[:=]?\s*(?:₹|rs\.?|inr|usd|\$)?\s*\d)|$)))/gi;
+    /\b(?:(?:and\s+)?(?:for\s+)?(?:delivery|shipping|dispatch)\s+(?:to|address\s*(?:(?:also|too|as\s+well)\s+)?(?:is\s+|[:=-]\s*|\s+)|will\s+be\s+(?:at|to)\s+)|deliver(?:y)?\s+(?:to|at)\s+|ship\s+to\s*[:=-]?\s*|address\s*[:=-]\s*)(?!\s*(?:is|same|unchanged|charges?|fees?|cost)\b)([^\n]+?)(?=(?:\s*(?:\.\s+(?:They|We|He|She|Also|Please|Add|Quote|Create|Need|Note|Items?|Include|Delivery|Shipping|Freight|Give|Apply|Payment)\b|;\s*(?:add|quote|also)\b|\b(?:and\s+(?:add|include|apply|charge)\s+(?:₹|rs\.?|inr|usd|\$)?\s*\d[\d,]*(?:\.\d+)?\s*(?:shipping|freight|delivery)|(?:shipping|freight|delivery)\s+charges?\s*[:=]?\s*(?:₹|rs\.?|inr|usd|\$)?\s*\d)|$)))/gi;
   for (const m of norm.matchAll(deliveryAddrRe)) {
     const start = m.index ?? 0;
     const end = start + m[0].length;
     if (results.some((r) => start < r.end && end > r.start)) continue;
-    const content = m[1].trim().replace(/[,;\s]+$/, '');
-    if (content.length >= 4) {
+    const content = m[1]
+      .trim()
+      .replace(/^(?:also|too|as\s+well|here|below|is|to|as|[:=-])\s+/i, '')
+      .replace(/[,;\s]+$/, '');
+    if (
+      content.length >= 4 &&
+      !/^(?:also|too|here|below|this|that|same|unchanged|charges?|fees?|cost|amount|included|free|waived)$/i.test(
+        content,
+      ) &&
+      !/^\d+(?:\.\d+)?$/.test(content)
+    ) {
       results.push({ start, end, content, isAddressOnly: true, addressKind: 'delivery' });
     }
   }
@@ -653,11 +662,11 @@ function findRecipientSpans(norm: string): Array<{
     }
   }
 
-  // 3b) Unquoted "for <BuyerName> <UnlabeledAddress>" (supports legal names WITHOUT corporate suffixes
-  //     like "for KKK Infrastructure No.176, 1st Floor, 6th street, Assisi nagar, Madhavaram, Chennai, Tamil Nadu - 600060"
-  //     or "for Example Warehousing No.501, 3rd Street, City - 600060")
+  // 3b) Unquoted "for <BuyerName> <UnlabeledAddress>" (supports BOTH legal names with or without corporate suffixes
+  //     AND space-separated door/plot numbers like "for ACE DESIGNERS LIMITED No. 1 A/2, North Phase, SIDCO Industrial Estate, Ambattur, Old Ambattur, Chennai - 600098, Tamil Nadu, India"
+  //     or "for KKK Infrastructure No.176, 1st Floor, 6th street, Assisi nagar, Madhavaram, Chennai, Tamil Nadu - 600060")
   const forBuyerWithAddrRe =
-    /\bfor\s+([A-Z][A-Za-z0-9&.'\- ]{1,80}?)(?:,\s*|\s+)((?:no\.?\s*\d+[a-z]?\s*[,/-]|plot\s*(?:no\.?)?\s*\d|door\s*(?:no\.?)?\s*\d|flat\s*(?:no\.?)?\s*\d|office\s*(?:no\.?)?\s*\d|shop\s*(?:no\.?)?\s*\d|suite\s*(?:no\.?)?\s*\d|sector\s*-?\s*\d|\d+(?:st|nd|rd|th)\s+floor|ground\s+floor|tower[\s-]*[a-z0-9]|block[\s-]*[a-z0-9]|tech\s+park|it\s+park|industrial\s+(?:area|estate|park))[^\n]+?)(?=(?:\s*(?:\.\s+(?:They|We|He|She|Also|Please|Add|Quote|Create|Need|Note|Items?|Include|Delivery|Shipping|Freight|Give|Apply|Payment)\b|;\s*(?:add|quote|also)\b|\b(?:and\s+(?:add|include|apply|charge)\s+(?:₹|rs\.?|inr|usd|\$)?\s*\d[\d,]*(?:\.\d+)?\s*(?:shipping|freight|delivery)|(?:shipping|freight|delivery)\s+charges?\s*[:=]?\s*(?:₹|rs\.?|inr|usd|\$)?\s*\d)|$)))/gi;
+    /\bfor\s+([A-Z][A-Za-z0-9&.'\- ]{1,80}?)(?:,\s*|\s+)((?:no\.?\s*\d+(?:\s*[a-z](?:\/\d+)?)?(?:\s*[,/-]|\s+)|plot\s*(?:no\.?)?\s*\d|door\s*(?:no\.?)?\s*\d|flat\s*(?:no\.?)?\s*\d|office\s*(?:no\.?)?\s*\d|shop\s*(?:no\.?)?\s*\d|suite\s*(?:no\.?)?\s*\d|building\s*(?:no\.?)?\s*\d|sector\s*-?\s*\d|\d+(?:st|nd|rd|th)\s+floor|ground\s+floor|tower[\s-]*[a-z0-9]|block[\s-]*[a-z0-9]|phase[\s-]*[a-z0-9]|tech\s+park|it\s+park|industrial\s+(?:area|estate|park)|attn\s*[:.])[^\n]+?)(?=(?:\s*(?:\.\s+(?:They|We|He|She|Also|Please|Add|Quote|Create|Need|Note|Items?|Include|Delivery|Shipping|Freight|Give|Apply|Payment)\b|;\s*(?:add|quote|also)\b|\b(?:and\s+(?:add|include|apply|charge)\s+(?:₹|rs\.?|inr|usd|\$)?\s*\d[\d,]*(?:\.\d+)?\s*(?:shipping|freight|delivery)|(?:shipping|freight|delivery)\s+charges?\s*[:=]?\s*(?:₹|rs\.?|inr|usd|\$)?\s*\d)|$)))/gi;
   for (const m of norm.matchAll(forBuyerWithAddrRe)) {
     const start = m.index ?? 0;
     const end = start + m[0].length;
@@ -673,7 +682,38 @@ function findRecipientSpans(norm: string): Array<{
     ) {
       continue;
     }
-    if (isAddressLikeLine(candidateAddr) || /,\s*[^,\n]+-\s*\d{5,6}\b/.test(candidateAddr)) {
+    if (isAddressLikeLine(candidateAddr) || /,\s*[^,\n]+-\s*\d{5,6}\b/.test(candidateAddr) || (candidateAddr.match(/,/g) ?? []).length >= 2) {
+      results.push({
+        start,
+        end,
+        content: `${candidateName}\nAddress: ${candidateAddr}`,
+        isAddressOnly: false,
+      });
+    }
+  }
+
+  // 3c) Unquoted "for <Company With Corporate Suffix> <Comma-Separated Address>" (even without "No." / "Plot" prefix,
+  //     e.g. "for ACE DESIGNERS LIMITED, North Phase, SIDCO Industrial Estate, Ambattur, Chennai - 600098, Tamil Nadu, India"
+  //     or "for Acme Technologies Pvt. Ltd. 24 MG Road, Bengaluru, Karnataka 560001")
+  const forCorpWithTailAddrRe =
+    /\bfor\s+([A-Z][A-Za-z0-9&.'\- ]{1,70}?\b(?:private\s+limited|pvt\.?\s*ltd\.?|limited|ltd\.?|llp|inc\.?|incorporation|incorporated|corporation|corp\.?|llc|plc|gmbh|enterprises?|industries|solutions|technologies|traders|hospitality|infra(?:structure)?|interiors?))\s*[,:\s]\s*([^\n]{12,320}?)(?=(?:\s*(?:\.\s+(?:They|We|He|She|Also|Please|Add|Quote|Create|Need|Note|Items?|Include|Delivery|Shipping|Freight|Give|Apply|Payment)\b|;\s*(?:add|quote|also)\b|\b(?:and\s+(?:add|include|apply|charge)\s+(?:₹|rs\.?|inr|usd|\$)?\s*\d[\d,]*(?:\.\d+)?\s*(?:shipping|freight|delivery)|(?:shipping|freight|delivery)\s+charges?\s*[:=]?\s*(?:₹|rs\.?|inr|usd|\$)?\s*\d)|$)))/gi;
+  for (const m of norm.matchAll(forCorpWithTailAddrRe)) {
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    if (results.some((r) => start < r.end && end > r.start)) continue;
+    const candidateName = m[1].trim().replace(/[,;\-]+$/, '').trim();
+    const candidateAddr = m[2].trim();
+    if (
+      !candidateName ||
+      /^\d/.test(candidateName) ||
+      /\b(?:qty|quantity|units?|pcs|pieces?)\b/i.test(candidateName)
+    ) {
+      continue;
+    }
+    if (
+      (isAddressLikeLine(candidateAddr) || /-\s*\d{5,6}\b/.test(candidateAddr)) &&
+      !/\b\d+\s*(?:qty|quantity|units?|pcs|pieces?|sets?)\b/i.test(candidateAddr)
+    ) {
       results.push({
         start,
         end,
@@ -879,11 +919,23 @@ function extractScopedLinesFromEligibleSpans(
         if (/^(?:po|inv|ord|qt|qtn|ref)-/i.test(token)) continue;
         if (INDIAN_GSTIN_RE.test(token)) continue;
         if (isPlaceholderTaxIdValue(token)) continue;
+        // Skip Indian bank IFSC codes (e.g. HDFC0001234, SBIN0004321), PAN numbers (ABCDE1234F), and CIN numbers
+        if (/^[A-Z]{4}0[A-Z0-9]{6}$/i.test(token) || /^[A-Z]{5}\d{4}[A-Z]$/i.test(token)) continue;
         // Skip ordinary hyphenated words with zero digits unless all-caps acronym code
         if (!/\d/.test(token) && !/^[A-Z]{2,}(?:[-_/][A-Z]{2,})+$/.test(token)) continue;
         // Skip numbers with hyphenated units like 10-10 (Hinglish distributive), 2-metre, 5-star, 50-50
         if (/^\d+[-/]\d+$/.test(token)) continue;
         if (/^\d+-(?:mm|cm|m|ft|inch|in|kg|kw|w|v|hr|hrs|day|days|metre|meter|star)$/i.test(token)) continue;
+        // Skip street/door/plot/block designators like "A/2", "B/14", "No. 1 A/2", "Plot B-12"
+        if (/^[A-Za-z]\/\d{1,4}[A-Za-z]?$/.test(token)) continue;
+        const beforeTok = clauseText.slice(Math.max(0, relStart - 22), relStart);
+        if (
+          /\b(?:no\.?\s*\d*|plot\s*(?:no\.?)?|door\s*(?:no\.?)?|flat\s*(?:no\.?)?|block|phase|sector|tower|wing|floor|suite|room|shop|road|street|ifsc|swift|a\/c|account\s*(?:no\.?)?|pan|cin|tan|gstin|vat)\s*[:#-]?\s*$/i.test(
+            beforeTok,
+          )
+        ) {
+          continue;
+        }
         if (docRefs.has(low)) continue;
         if (/^\d+$/.test(token)) {
           const before = clauseText.slice(Math.max(0, relStart - 18), relStart);

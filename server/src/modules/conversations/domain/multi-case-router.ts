@@ -511,6 +511,16 @@ export function parseScopedCaseCommand(
     return { ...empty, kind: 'confirm_preview' };
   }
 
+  // 3c) Simple active-quotation display/re-open requests ("Give me the quotation", "Show me the quotation",
+  //     "Open the quotation", "Send me the quote") when a quotation is already open in this thread!
+  if (
+    /^(?:please\s+|pls\s+)?(?:give|show|send|share|open|view|display|get)\s+(?:me\s+|us\s+)?(?:the\s+|my\s+|this\s+|latest\s+|current\s+)?(?:draft\s+)?(?:quot(?:e|ation)|qout(?:e|ation)|quation|qutation|preview)(?:\s+(?:now|please|pls))?[.!?\s]*$/i.test(
+      trimmed,
+    )
+  ) {
+    return { ...empty, kind: 'status_query' };
+  }
+
   // 4) Quote-only unavailable custom item ("12 mounting kits, ₹450 each, for model X, sirf is quote mein")
   const isQuoteOnlyCustom =
     /\b(?:sirf\s+(?:is|iss)\s+quote\s+mein|only\s+(?:for|in)\s+this\s+quote|quote[\s-]?only|don'?t\s+add\s+to\s+catalog)\b/i.test(
@@ -606,13 +616,73 @@ export function parseScopedCaseCommand(
     discountScope = 'remove';
   }
 
-  // Split into clauses while keeping address phrases and corporate/title abbreviations ("Pvt. Ltd.", "Mr.", "No.") intact
-  const clauses = trimmed
-    .split(
-      /\s*(?:(?:(?<!\b(?:pvt|ltd|inc|corp|co|no|mr|mrs|ms|dr|st|rd|sr|jr))\.(?=\s|$))|[;\n]+|\s+\band\b\s+|\s+\baur\b\s+|,\s+(?=(?:add|set|change|update|hide|show|remove|omit|waive|apply|include|enable|disable|rename|make|keep|don'?t\s+show)\b))\s*/i,
+  // 5-pre) Dedicated whole-message / multi-line shipping or billing address update BEFORE newline clause splitting!
+  //        Handles pasted multi-line addresses such as:
+  //          "Add this shipping address also\nACE DESIGNERS LIMITED\nAttn: Stores Department\nPlot No. 45, 3rd Main Road, Ambattur Industrial Estate, Ambattur, Chennai – 600058, Tamil Nadu, India"
+  //        AND inline forms:
+  //          "Add this shipping address also ACE DESIGNERS LIMITED Attn: Stores Department Plot No. 45, ..."
+  //        NEVER captures bare filler words ("also", "too", "here", "below") as the address!
+  const ADDRESS_FILLER_ONLY_RE =
+    /^(?:also|too|as\s+well|here|below|above|this|that|same|unchanged|please|pls|kindly|too\s+please|also\s+please)$/i;
+  const cleanCapturedAddress = (raw: string): string | null => {
+    const collapsed = raw
+      .split(/\r?\n+/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .join(', ')
+      .replace(/^(?:(?:also|too|as\s+well|here|below|as|to|is|ko|for|in|at)\b[\s:=-]*)+/i, '')
+      .replace(/\s+(?:kar\s+do|kardo|karo|rakh\s+do|set\s+karo|kar\s+dijiye|please|pls|too|also)\s*$/i, '')
+      .replace(/^[,;:\-–—\s]+|[,;\s]+$/g, '')
+      .trim();
+    if (collapsed.length < 4 || ADDRESS_FILLER_ONLY_RE.test(collapsed)) return null;
+    if (/^\d+(?:\.\d+)?$/.test(collapsed)) return null;
+    return collapsed;
+  };
+
+  const wholeShipAddrM =
+    /^(?:please\s+|pls\s+)?(?:(?:add|set|update|change|put|include|use|save|make)\s+)?(?:this\s+|the\s+|a\s+|new\s+|their\s+|our\s+)?(?:delivery|shipping|ship[\s-]?to|dispatch)\s+address\b(?:\s+(?:also|too|as\s+well|to|is|as|ko|here|below|[:=-]))*[\s:=-]*([\s\S]+)$/i.exec(
+      trimmed,
+    );
+  const wholeBillAddrM =
+    !wholeShipAddrM
+      ? /^(?:please\s+|pls\s+)?(?:(?:add|set|update|change|put|include|use|save|make)\s+)?(?:this\s+|the\s+|a\s+|new\s+|their\s+|our\s+)?billing\s+address\b(?:\s+(?:also|too|as\s+well|to|is|as|ko|here|below|[:=-]))*[\s:=-]*([\s\S]+)$/i.exec(
+          trimmed,
+        )
+      : null;
+
+  // Only consume as a single whole-message address update if it does NOT also contain a separate billing/shipping/discount/tax/qty edit clause
+  if (
+    wholeShipAddrM?.[1] &&
+    !/\b(?:billing\s+address|discount|gst|tax|freight\s+charge|shipping\s+charge|payment\s+terms|qty|quantity)\b/i.test(
+      wholeShipAddrM[1],
     )
-    .map((c) => c.trim())
-    .filter(Boolean);
+  ) {
+    const cleaned = cleanCapturedAddress(wholeShipAddrM[1]);
+    if (cleaned) {
+      deliveryAddress = cleaned;
+    }
+  } else if (
+    wholeBillAddrM?.[1] &&
+    !/\b(?:shipping\s+address|delivery\s+address|ship[\s-]?to|discount|gst|tax|freight\s+charge|payment\s+terms|qty|quantity)\b/i.test(
+      wholeBillAddrM[1],
+    )
+  ) {
+    const cleaned = cleanCapturedAddress(wholeBillAddrM[1]);
+    if (cleaned) {
+      billingAddress = cleaned;
+    }
+  }
+
+  // Split into clauses while keeping address phrases and corporate/title abbreviations ("Pvt. Ltd.", "Mr.", "No.") intact
+  const clauses =
+    deliveryAddress || billingAddress
+      ? []
+      : trimmed
+          .split(
+            /\s*(?:(?:(?<!\b(?:pvt|ltd|inc|corp|co|no|mr|mrs|ms|dr|st|rd|sr|jr))\.(?=\s|$))|[;\n]+|\s+\band\b\s+|\s+\baur\b\s+|,\s+(?=(?:add|set|change|update|hide|show|remove|omit|waive|apply|include|enable|disable|rename|make|keep|don'?t\s+show)\b))\s*/i,
+          )
+          .map((c) => c.trim())
+          .filter(Boolean);
 
   for (const clause of clauses) {
     if (/^(?:baaki\s+same|baki\s+same|rest\s+same|billing\s+same|others?\s+same)$/i.test(clause)) {
@@ -621,12 +691,12 @@ export function parseScopedCaseCommand(
 
     // 5a) Shipping / delivery address edit ("delivery address Warehouse 9 kar do", "change delivery address to Warehouse 9")
     const delAddrM =
-      /\b(?:delivery|shipping|ship[\s-]?to)\s+address\s*(?:ko|to|is|=|:)?\s*([^\n.;]+?)(?:\s+(?:kar\s+do|kardo|karo|rakh\s+do|set\s+karo|kar\s+dijiye))?$/i.exec(
+      /\b(?:delivery|shipping|ship[\s-]?to)\s+address\s*(?:(?:also|too|as\s+well|ko|to|is|as|=|:)\s*)*([^\n.;]+?)(?:\s+(?:kar\s+do|kardo|karo|rakh\s+do|set\s+karo|kar\s+dijiye))?$/i.exec(
         clause,
       );
     if (delAddrM?.[1]) {
-      const cleanedAddr = delAddrM[1].trim().replace(/^(?:to|is|=|:|ko)\s+/i, '').trim();
-      if (cleanedAddr.length >= 2) {
+      const cleanedAddr = cleanCapturedAddress(delAddrM[1]);
+      if (cleanedAddr) {
         deliveryAddress = cleanedAddr;
         continue;
       }
@@ -634,12 +704,12 @@ export function parseScopedCaseCommand(
 
     // 5b) Billing address edit
     const billAddrM =
-      /\bbilling\s+address\s*(?:ko|to|is|=|:)?\s*([^\n.;]+?)(?:\s+(?:kar\s+do|kardo|karo|rakh\s+do|set\s+karo))?$/i.exec(
+      /\bbilling\s+address\s*(?:(?:also|too|as\s+well|ko|to|is|as|=|:)\s*)*([^\n.;]+?)(?:\s+(?:kar\s+do|kardo|karo|rakh\s+do|set\s+karo))?$/i.exec(
         clause,
       );
     if (billAddrM?.[1] && !/^same$/i.test(billAddrM[1].trim())) {
-      const cleanedAddr = billAddrM[1].trim().replace(/^(?:to|is|=|:|ko)\s+/i, '').trim();
-      if (cleanedAddr.length >= 2) {
+      const cleanedAddr = cleanCapturedAddress(billAddrM[1]);
+      if (cleanedAddr) {
         billingAddress = cleanedAddr;
         continue;
       }
