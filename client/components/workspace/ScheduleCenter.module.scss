@@ -123,9 +123,9 @@
   height: 34px;
   padding: 0 10px;
   border-radius: 9px;
-  border: 1px solid rgba(79, 70, 229, 0.28);
-  background: rgba(79, 70, 229, 0.08);
-  color: #4f46e5;
+  border: 1px solid rgba(67, 97, 238, 0.3);
+  background: rgba(67, 97, 238, 0.09);
+  color: #3f37c9;
   font-size: 0.73rem;
   font-weight: 700;
   display: inline-flex;
@@ -136,16 +136,16 @@
   transition: background-color 0.14s ease, border-color 0.14s ease;
 
   &:hover {
-    background: rgba(79, 70, 229, 0.15);
-    border-color: #4f46e5;
+    background: rgba(67, 97, 238, 0.16);
+    border-color: #4361ee;
   }
 }
 
 :global([data-theme="dark"]) .liveJumpBtn,
 :global(.dark) .liveJumpBtn {
-  border-color: rgba(129, 140, 248, 0.35);
-  background: rgba(99, 102, 241, 0.16);
-  color: #a5b4fc;
+  border-color: rgba(76, 201, 240, 0.36);
+  background: rgba(67, 97, 238, 0.2);
+  color: #4cc9f0;
 }
 
 .livePulseDot {
@@ -331,17 +331,17 @@
 }
 
 .dayHeaderCellToday {
-  color: #4f46e5;
+  color: #3f37c9;
   font-weight: 800;
-  border-top-color: #4f46e5;
-  background: rgba(79, 70, 229, 0.09);
+  border-top-color: #4361ee;
+  background: rgba(67, 97, 238, 0.09);
 }
 
 :global([data-theme="dark"]) .dayHeaderCellToday,
 :global(.dark) .dayHeaderCellToday {
-  color: #a5b4fc;
-  border-top-color: #818cf8;
-  background: rgba(99, 102, 241, 0.16);
+  color: #4cc9f0;
+  border-top-color: #4cc9f0;
+  background: rgba(67, 97, 238, 0.2);
 }
 
 .dayHeaderCellPast {
@@ -392,12 +392,10 @@
 .currentTimeRule {
   flex: 1;
   height: 2px;
-  background: linear-gradient(
-    90deg,
-    var(--accent-solid-bg) 0%,
-    var(--selected-violet-accent) 65%,
-    transparent 100%
-  );
+  background: linear-gradient(90deg,
+      var(--accent-solid-bg) 0%,
+      var(--selected-violet-accent) 65%,
+      transparent 100%);
   box-shadow: none;
 }
 
@@ -464,12 +462,12 @@
 }
 
 .slotCellToday {
-  background: rgba(79, 70, 229, 0.045);
+  background: rgba(67, 97, 238, 0.05);
 }
 
 :global([data-theme="dark"]) .slotCellToday,
 :global(.dark) .slotCellToday {
-  background: rgba(99, 102, 241, 0.08);
+  background: rgba(67, 97, 238, 0.11);
 }
 
 .slotCellPast {
@@ -523,8 +521,14 @@
 }
 
 .eventCardOngoing {
-  border: 1.5px solid #4f46e5;
-  box-shadow: 0 4px 14px rgba(79, 70, 229, 0.14);
+  border: 1.5px solid #4361ee;
+  box-shadow: 0 4px 14px rgba(67, 97, 238, 0.18);
+
+  :global([data-theme="dark"]) &,
+  :global(.dark) & {
+    border-color: #4cc9f0;
+    box-shadow: 0 4px 16px rgba(76, 201, 240, 0.24);
+  }
 }
 
 .eventCardPast {
@@ -614,7 +618,7 @@
   min-width: 0;
   overflow: hidden;
 
-  & > span {
+  &>span {
     overflow: hidden;
     text-overflow: ellipsis;
   }
@@ -659,8 +663,8 @@
   font-weight: 700;
   padding: 2px 6px;
   border-radius: 9999px;
-  background: rgba(79, 70, 229, 0.12);
-  color: #4f46e5;
+  background: rgba(67, 97, 238, 0.12);
+  color: #3f37c9;
   border: none;
   cursor: pointer;
   white-space: nowrap;
@@ -668,23 +672,23 @@
   transition: background-color 0.14s ease;
 
   &:hover {
-    background: rgba(79, 70, 229, 0.22);
+    background: rgba(67, 97, 238, 0.22);
   }
 }
 
 :global([data-theme="dark"]) .slotCountChip,
 :global(.dark) .slotCountChip {
-  background: rgba(99, 102, 241, 0.22);
-  color: #a5b4fc;
+  background: rgba(67, 97, 238, 0.24);
+  color: #4cc9f0;
 }
 
 .stackedMoreBtn {
   width: 100%;
   padding: 3px 8px;
   border-radius: 7px;
-  border: 1px dashed rgba(79, 70, 229, 0.45);
-  background: rgba(79, 70, 229, 0.07);
-  color: #4f46e5;
+  border: 1px dashed rgba(67, 97, 238, 0.45);
+  background: rgba(67, 97, 238, 0.07);
+  color: #3f37c9;
   font-size: 0.66rem;
   font-weight: 700;
   display: inline-flex;
@@ -696,16 +700,16 @@
   transition: background-color 0.14s ease, border-color 0.14s ease;
 
   &:hover {
-    background: rgba(79, 70, 229, 0.14);
-    border-color: #4f46e5;
+    background: rgba(67, 97, 238, 0.14);
+    border-color: #4361ee;
   }
 }
 
 :global([data-theme="dark"]) .stackedMoreBtn,
 :global(.dark) .stackedMoreBtn {
-  border-color: rgba(129, 140, 248, 0.45);
-  background: rgba(99, 102, 241, 0.14);
-  color: #a5b4fc;
+  border-color: rgba(76, 201, 240, 0.42);
+  background: rgba(67, 97, 238, 0.18);
+  color: #4cc9f0;
 }
 
 // Day View & Month View Layouts
@@ -750,8 +754,14 @@
 }
 
 .monthDayBoxToday {
-  border: 1.5px solid #4f46e5;
-  background: rgba(79, 70, 229, 0.05);
+  border: 1.5px solid #4361ee;
+  background: rgba(67, 97, 238, 0.06);
+
+  :global([data-theme="dark"]) &,
+  :global(.dark) & {
+    border-color: #4cc9f0;
+    background: rgba(67, 97, 238, 0.14);
+  }
 }
 
 .monthDayBoxPast {

@@ -27,10 +27,10 @@ interface CategoryTheme {
 
 const CATEGORY_THEMES: Record<KnowledgeCategorySlug, CategoryTheme> = {
   "company-info": {
-    accentFrom: "#4f46e5",
-    accentTo: "#0ea5e9",
-    glowRgba: "rgba(99, 102, 241, 0.16)",
-    secondaryGlowRgba: "rgba(14, 165, 233, 0.12)",
+    accentFrom: "#3f37c9",
+    accentTo: "#4cc9f0",
+    glowRgba: "rgba(67, 97, 238, 0.16)",
+    secondaryGlowRgba: "rgba(76, 201, 240, 0.14)",
     eyebrowClass:
       "bg-indigo-500/12 text-indigo-700 ring-indigo-500/20 dark:bg-indigo-400/15 dark:text-indigo-300 dark:ring-indigo-400/25",
     ctaClass:
@@ -39,10 +39,10 @@ const CATEGORY_THEMES: Record<KnowledgeCategorySlug, CategoryTheme> = {
     microHint: "Identity, hours & contact details",
   },
   "products-services": {
-    accentFrom: "#7c3aed",
-    accentTo: "#ec4899",
-    glowRgba: "rgba(139, 92, 246, 0.16)",
-    secondaryGlowRgba: "rgba(236, 72, 153, 0.12)",
+    accentFrom: "#7209b7",
+    accentTo: "#f72585",
+    glowRgba: "rgba(114, 9, 183, 0.16)",
+    secondaryGlowRgba: "rgba(247, 37, 133, 0.12)",
     eyebrowClass:
       "bg-violet-500/12 text-violet-700 ring-violet-500/20 dark:bg-violet-400/15 dark:text-violet-300 dark:ring-violet-400/25",
     ctaClass:
@@ -63,10 +63,10 @@ const CATEGORY_THEMES: Record<KnowledgeCategorySlug, CategoryTheme> = {
     microHint: "Delivery, returns, warranty & SLA",
   },
   "faqs-playbooks": {
-    accentFrom: "#0284c7",
-    accentTo: "#6366f1",
-    glowRgba: "rgba(14, 165, 233, 0.16)",
-    secondaryGlowRgba: "rgba(99, 102, 241, 0.12)",
+    accentFrom: "#4895ef",
+    accentTo: "#3a0ca3",
+    glowRgba: "rgba(72, 149, 239, 0.16)",
+    secondaryGlowRgba: "rgba(67, 97, 238, 0.12)",
     eyebrowClass:
       "bg-sky-500/12 text-sky-700 ring-sky-500/20 dark:bg-sky-400/15 dark:text-sky-300 dark:ring-sky-400/25",
     ctaClass:

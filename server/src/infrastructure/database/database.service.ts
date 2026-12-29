@@ -73,8 +73,12 @@ export class DatabaseService implements OnApplicationBootstrap, OnModuleDestroy 
       maxLifetimeSeconds: 15 * 60,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10_000,
-      // Allow enough budget for Neon serverless cold wake-up and parallel TLS handshakes on refresh.
+      // Allow enough budget for serverless cold wake-up and parallel TLS handshakes on refresh.
       connectionTimeoutMillis: 20_000,
+      // Hard ceiling on runaway SQL queries & lock waits so 1 slow query can NEVER starve 10k concurrent users.
+      statement_timeout: 20_000,
+      lock_timeout: 6_000,
+      query_timeout: 25_000,
     });
 
     this.pool.on('error', (error) => {
@@ -103,25 +107,48 @@ export class DatabaseService implements OnApplicationBootstrap, OnModuleDestroy 
     return this.dbInstance;
   }
 
+  getPoolMetrics(): { total: number; idle: number; waiting: number; max: number } {
+    if (!this.pool) {
+      return { total: 0, idle: 0, waiting: 0, max: 0 };
+    }
+    return {
+      total: this.pool.totalCount,
+      idle: this.pool.idleCount,
+      waiting: this.pool.waitingCount,
+      max: this.pool.options.max ?? 0,
+    };
+  }
+
   /**
    * Detects transient PostgreSQL / PgBouncer / Supabase pooler connection-layer errors
-   * where retrying the transaction safely recovers without risking duplicate side effects.
+   * AND safe-to-retry concurrency errors (40001 serialization failure, 40P01 deadlock, 55P03 lock timeout).
    */
   private isTransientConnectionError(err: unknown): boolean {
     if (!err || typeof err !== 'object') return false;
     const e = err as { code?: string; message?: string; cause?: unknown };
     const code = e.code ?? (e.cause && typeof e.cause === 'object' ? (e.cause as { code?: string }).code : undefined);
     const msg = `${e.message ?? ''} ${e.cause && typeof e.cause === 'object' ? String((e.cause as { message?: string }).message ?? '') : ''}`;
-    if (code === '53300' || code === '53400' || code === '08003' || code === '08006' || code === '08001' || code === '57P01' || code === '57P03') {
+    if (
+      code === '53300' ||
+      code === '53400' ||
+      code === '08003' ||
+      code === '08006' ||
+      code === '08001' ||
+      code === '57P01' ||
+      code === '57P03' ||
+      code === '40001' ||
+      code === '40P01' ||
+      code === '55P03'
+    ) {
       return true;
     }
-    return /(?:EMAXCONNSESSION|max\s+clients\s+reached|too\s+many\s+clients|remaining\s+connection\s+slots|connection\s+terminated\s+unexpectedly|client\s+has\s+encountered\s+a\s+connection\s+error|ECONNRESET|ETIMEDOUT|timeout\s+exceeded\s+when\s+trying\s+to\s+connect)/i.test(
+    return /(?:EMAXCONNSESSION|max\s+clients\s+reached|too\s+many\s+clients|remaining\s+connection\s+slots|connection\s+terminated\s+unexpectedly|client\s+has\s+encountered\s+a\s+connection\s+error|ECONNRESET|ETIMEDOUT|timeout\s+exceeded\s+when\s+trying\s+to\s+connect|deadlock\s+detected|could\s+not\s+serialize\s+access)/i.test(
       msg,
     );
   }
 
   private async withTransientRetry<T>(op: () => Promise<T>): Promise<T> {
-    const maxAttempts = 3;
+    const maxAttempts = 4;
     let lastErr: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
@@ -131,10 +158,12 @@ export class DatabaseService implements OnApplicationBootstrap, OnModuleDestroy 
         if (attempt >= maxAttempts || !this.isTransientConnectionError(err)) {
           throw err;
         }
-        const delayMs = attempt * 180 + Math.floor(Math.random() * 120);
+        // Full-jitter exponential backoff avoids synchronized pool-reconnect storms under burst traffic
+        const base = Math.min(2_000, 120 * 2 ** (attempt - 1));
+        const delayMs = Math.floor(Math.random() * base) + 40;
         this.logger.warn(
-          { attempt, maxAttempts, delayMs, err: err instanceof Error ? err.message : 'unknown' },
-          'Transient PostgreSQL connection/pooler error; retrying transaction',
+          { attempt, maxAttempts, delayMs, pool: this.getPoolMetrics(), err: err instanceof Error ? err.message : 'unknown' },
+          'Transient PostgreSQL connection/concurrency error; retrying transaction',
         );
         await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs));
       }

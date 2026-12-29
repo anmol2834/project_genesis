@@ -81,8 +81,8 @@
   font-weight: 700;
   padding: 1px 6px;
   border-radius: 999px;
-  background: rgba(99, 102, 241, 0.12);
-  color: #4f46e5;
+  background: var(--selected-violet-bg, rgba(67, 97, 238, 0.12));
+  color: var(--selected-violet-fg, #3f37c9);
 }
 
 .topBarRight {
@@ -125,17 +125,24 @@
   padding: 8px 15px;
   border-radius: 10px;
   border: none;
-  background: linear-gradient(135deg, #4f46e5, #6366f1);
+  background: linear-gradient(135deg, #3a0ca3 0%, #3f37c9 35%, #4361ee 75%, #4895ef 100%);
   color: #ffffff;
   font-size: 0.8rem;
   font-weight: 600;
   cursor: pointer;
-  box-shadow: 0 2px 8px rgba(79, 70, 229, 0.24);
+  box-shadow: 0 2px 10px rgba(67, 97, 238, 0.28);
   transition: transform 0.14s ease, box-shadow 0.14s ease;
+
+  :global([data-theme="dark"]) &,
+  :global(.dark) & {
+    background: linear-gradient(135deg, #4361ee 0%, #7209b7 56%, #f72585 100%);
+    color: #ffffff;
+    box-shadow: 0 4px 16px rgba(67, 97, 238, 0.42);
+  }
 
   &:hover:not(:disabled) {
     transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(79, 70, 229, 0.32);
+    box-shadow: 0 5px 14px rgba(67, 97, 238, 0.36);
   }
 
   &:disabled {
@@ -212,7 +219,7 @@
   outline: none;
 
   &:focus {
-    border-color: #6366f1;
+    border-color: #4361ee;
     background: var(--surface-card, #ffffff);
   }
 }
@@ -250,9 +257,9 @@
 }
 
 .stylePillActive {
-  background: #0f172a;
-  color: #ffffff;
-  border-color: #0f172a;
+  background: var(--surface-pill-neutral, #0f122b);
+  color: var(--surface-pill-neutral-fg, #ffffff);
+  border-color: var(--surface-pill-neutral, #0f122b);
 }
 
 .colorSwatches {
@@ -277,7 +284,7 @@
 }
 
 .swatchDotActive {
-  box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px #4f46e5;
+  box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px #4361ee;
   transform: scale(1.12);
 }
 
@@ -357,21 +364,21 @@
 
   &:hover {
     transform: translateY(-3px);
-    box-shadow: 0 14px 32px rgba(15, 23, 42, 0.1);
-    border-color: rgba(99, 102, 241, 0.45);
+    box-shadow: 0 14px 32px rgba(13, 16, 38, 0.12);
+    border-color: rgba(67, 97, 238, 0.45);
   }
 }
 
 .cardSelected {
-  border-color: #10b981;
-  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.14);
+  border-color: var(--selected-violet-accent, #4361ee);
+  box-shadow: 0 0 0 3px var(--selected-violet-bg, rgba(67, 97, 238, 0.16));
 }
 
 .cardActivating {
-  border-color: #6366f1;
+  border-color: #7209b7;
   box-shadow:
-    0 0 0 3px rgba(99, 102, 241, 0.22),
-    0 16px 36px rgba(79, 70, 229, 0.18);
+    0 0 0 3px rgba(114, 9, 183, 0.22),
+    0 16px 36px rgba(67, 97, 238, 0.22);
   transform: scale(0.992);
 }
 

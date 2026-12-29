@@ -1,4 +1,5 @@
-import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve, sep } from 'node:path';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -14,10 +15,12 @@ import {
   type S3ClientConfig,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { KeyedMutex, retryWithJitter } from '../../common/utils/resilience.js';
 
 @Injectable()
 export class StorageService {
   private readonly logger = new Logger(StorageService.name);
+  private readonly fsWriteMutex = new KeyedMutex();
   private internalClient: S3Client | null = null;
   private signingClient: S3Client | null = null;
 
@@ -71,6 +74,7 @@ export class StorageService {
     const config: S3ClientConfig = {
       region,
       forcePathStyle,
+      maxAttempts: 3,
       ...(endpoint ? { endpoint } : {}),
     };
 
@@ -141,8 +145,27 @@ export class StorageService {
   ): Promise<void> {
     if (this.driver === 'filesystem') {
       const path = this.filesystemPath(objectKey);
-      await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-      await writeFile(path, body, { mode: 0o600 });
+      await this.fsWriteMutex.runExclusive(path, async () => {
+        await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+        // Atomic write-then-rename eliminates partial/corrupted reads under concurrent readers/writers.
+        // Serializing per path + retrying transient EPERM/EBUSY/EACCES makes atomic replace rock-solid on both Linux and Windows/NFS.
+        const tmpPath = `${path}.tmp.${process.pid}.${randomUUID()}`;
+        try {
+          await writeFile(tmpPath, body, { mode: 0o600 });
+          await retryWithJitter(() => rename(tmpPath, path), {
+            maxAttempts: 6,
+            baseDelayMs: 8,
+            maxDelayMs: 80,
+            shouldRetry: (err) => {
+              const code = (err as { code?: string })?.code;
+              return code === 'EPERM' || code === 'EACCES' || code === 'EBUSY';
+            },
+          });
+        } catch (err) {
+          await rm(tmpPath, { force: true }).catch(() => undefined);
+          throw err;
+        }
+      });
       return;
     }
     await this.getInternalClient().send(

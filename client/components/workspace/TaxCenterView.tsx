@@ -1078,7 +1078,7 @@ export function TaxCenterView() {
                       <div className={styles.summaryCheckRow}>
                         <CheckCircle2
                           size={14}
-                          color="#8b5cf6"
+                          color="#7209b7"
                           style={{ marginTop: "2px", flexShrink: 0 }}
                           aria-hidden="true"
                         />
@@ -1093,7 +1093,7 @@ export function TaxCenterView() {
                       <div className={styles.summaryCheckRow}>
                         <CheckCircle2
                           size={14}
-                          color="#6366f1"
+                          color="#4361ee"
                           style={{ marginTop: "2px", flexShrink: 0 }}
                           aria-hidden="true"
                         />

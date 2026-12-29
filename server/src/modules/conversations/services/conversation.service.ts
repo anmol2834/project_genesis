@@ -17,6 +17,13 @@ import { Decimal } from 'decimal.js';
 import { sql } from 'drizzle-orm';
 import { apiError } from '../../../common/utils/api-error.js';
 import { RequestBudget, SpanRecorder } from '../../../common/utils/request-telemetry.js';
+import {
+  AsyncSemaphore,
+  BoundedLruCache,
+  KeyedMutex,
+  SingleflightMap,
+} from '../../../common/utils/resilience.js';
+import { CacheService } from '../../../infrastructure/cache/cache.service.js';
 import { DatabaseService } from '../../../infrastructure/database/database.service.js';
 import { audit, jsonb, one, q, redact, textArray, uuidArray } from '../../knowledge/knowledge.db.js';
 import { KnowledgeIndexService } from '../../knowledge/services/knowledge-index.service.js';
@@ -267,10 +274,26 @@ function formatReadyDraftSummary(
 export class ConversationService {
   private readonly logger = new Logger(ConversationService.name);
   private readonly turnEventBus = new EventEmitter();
-  private readonly helpReadinessCache = new Map<
-    string,
-    { expiresAt: number; name: string; businessType: 'product' | 'service' | 'hybrid' | null; companyInfoReady: boolean; catalogReady: boolean; policiesReady: boolean; taxConfigured: boolean }
-  >();
+  /** Per-thread mutex preventing concurrent turns on the same thread from racing on memory_state/active_revision. */
+  private readonly threadMutex = new KeyedMutex();
+  /** Concurrency bulkhead capping in-flight background async turns per API node to prevent DB/AI saturation. */
+  private readonly asyncTurnBulkhead = new AsyncSemaphore(64, 2_000, 'async-turn');
+  private readonly helpReadinessCache = new BoundedLruCache<{
+    name: string;
+    businessType: 'product' | 'service' | 'hybrid' | null;
+    companyInfoReady: boolean;
+    catalogReady: boolean;
+    policiesReady: boolean;
+    taxConfigured: boolean;
+  }>(500, 30_000);
+  private readonly helpReadinessInFlight = new SingleflightMap<{
+    name: string;
+    businessType: 'product' | 'service' | 'hybrid' | null;
+    companyInfoReady: boolean;
+    catalogReady: boolean;
+    policiesReady: boolean;
+    taxConfigured: boolean;
+  }>();
 
   constructor(
     @Inject(DatabaseService) private readonly database: DatabaseService,
@@ -286,7 +309,11 @@ export class ConversationService {
     @Optional() @Inject(WorkingContextService) private readonly workingContext?: WorkingContextService,
     @Optional() @Inject(KnowledgePublicationService) private readonly knowledgePublication?: KnowledgePublicationService,
     @Optional() @Inject(KnowledgeIndexService) private readonly knowledgeIndex?: KnowledgeIndexService,
-  ) {}
+    @Optional() @Inject(CacheService) private readonly cache?: CacheService,
+  ) {
+    // Support 10,000+ simultaneous SSE listeners without MaxListenersExceededWarning
+    this.turnEventBus.setMaxListeners(0);
+  }
 
   /* ------------------------------------------------------ Threads ------- */
 
@@ -842,17 +869,22 @@ export class ConversationService {
       };
 
       setImmediate(() => {
-        void this.executeTurnPipeline(trustedScope, {
-          threadId: init.threadId,
-          turnId: init.turnId,
-          requestId: input.requestId,
-          message: input.message,
-          attachmentIds: input.attachmentIds,
-          revision: 1,
-          expectedActiveRevision: init.expectedActiveRevision,
-          memory: init.memory,
-          options,
-        })
+        void this.asyncTurnBulkhead
+          .run(
+            () =>
+              this.executeTurnPipeline(trustedScope, {
+                threadId: init.threadId,
+                turnId: init.turnId,
+                requestId: input.requestId,
+                message: input.message,
+                attachmentIds: input.attachmentIds,
+                revision: 1,
+                expectedActiveRevision: init.expectedActiveRevision,
+                memory: init.memory,
+                options,
+              }),
+            { timeoutMs: 45_000 },
+          )
           .then(async () => {
             await this.database
               .withTenant(ws, async (tx) => {
@@ -915,14 +947,77 @@ export class ConversationService {
     listener: (ev: { seq: number; event_type: string; label: string; payload: Record<string, unknown>; created_at: string }) => void,
   ): () => void {
     const channel = `${ws}:${turnId}`;
-    this.turnEventBus.setMaxListeners(100);
     this.turnEventBus.on(channel, listener);
     return () => {
       this.turnEventBus.off(channel, listener);
     };
   }
 
+  /**
+   * Serializes concurrent turns targeting the same conversation thread across
+   * both local async tasks (KeyedMutex) and multi-node horizontal replicas
+   * (Redis distributed lock). If this turn waited behind another turn on the
+   * same thread, it reloads the latest `memory_state` and `active_revision`
+   * so no updates are ever lost or overwritten by stale context.
+   */
   private async executeTurnPipeline(
+    scope: TrustedScope,
+    ctx: {
+      threadId: string;
+      turnId: string;
+      requestId: string;
+      message: string;
+      attachmentIds: string[];
+      revision: number;
+      expectedActiveRevision?: number;
+      memory: ThreadMemoryState;
+      onlyRequirementIds?: Set<string>;
+      existingResultsByReqId?: Map<string, RequirementExecutionResult>;
+      options?: {
+        disableSemantic?: boolean;
+        disableCapability?: boolean;
+        simulateRequirementFailureIndex?: number;
+      };
+    },
+  ): Promise<PersistedTurnView> {
+    const threadLockKey = `${scope.workspaceId}:${ctx.threadId}`;
+    const waitStartedAt = Date.now();
+    return this.threadMutex.runExclusive(threadLockKey, async () => {
+      const releaseDistributedLock = this.cache
+        ? await this.cache.acquireLock(`conv:thread:${threadLockKey}`, 30_000, 8_000)
+        : null;
+      try {
+        let effectiveCtx = ctx;
+        const waitedMs = Date.now() - waitStartedAt;
+        if (waitedMs > 5) {
+          // Another turn ran on this thread while we waited — refresh thread state to prevent lost updates
+          const latestThread = await this.database
+            .withTenant(scope.workspaceId, (tx) =>
+              one<{ memory_state: ThreadMemoryState; active_revision?: number }>(
+                tx,
+                sql`SELECT memory_state, active_revision FROM conversation_threads
+                    WHERE workspace_id = ${scope.workspaceId} AND id = ${ctx.threadId}`,
+              ),
+            )
+            .catch(() => null);
+          if (latestThread) {
+            effectiveCtx = {
+              ...ctx,
+              memory: latestThread.memory_state ?? ctx.memory,
+              expectedActiveRevision: latestThread.active_revision ?? ctx.expectedActiveRevision,
+            };
+          }
+        }
+        return await this.executeTurnPipelineCore(scope, effectiveCtx);
+      } finally {
+        if (releaseDistributedLock) {
+          await releaseDistributedLock();
+        }
+      }
+    });
+  }
+
+  private async executeTurnPipelineCore(
     scope: TrustedScope,
     ctx: {
       threadId: string;
@@ -6461,8 +6556,7 @@ export class ConversationService {
 
   private async loadWorkspaceHelpReadiness(ws: string, scope: TrustedScope): Promise<WorkspaceHelpReadiness> {
     const cached = this.helpReadinessCache.get(ws);
-    const now = Date.now();
-    if (cached && cached.expiresAt > now) {
+    if (cached) {
       return {
         workspaceId: ws,
         companyName: cached.name,
@@ -6482,40 +6576,41 @@ export class ConversationService {
       };
     }
     try {
-      const snap = await this.database.withTenant(ws, async (tx) => {
-        const row = await one<{
-          name: string | null;
-          business_type: 'product' | 'service' | 'hybrid' | null;
-          company_ready: boolean;
-          catalog_ready: boolean;
-          policies_ready: boolean;
-          tax_configured: boolean;
-        }>(
-          tx,
-          sql`SELECT
-                w.name,
-                w.business_type,
-                EXISTS (SELECT 1 FROM knowledge_sources s WHERE s.workspace_id = ${ws} AND s.deleted_at IS NULL AND s.active_version_id IS NOT NULL AND s.category_slug = 'company-info') AS company_ready,
-                EXISTS (SELECT 1 FROM knowledge_sources s WHERE s.workspace_id = ${ws} AND s.deleted_at IS NULL AND s.active_version_id IS NOT NULL AND s.category_slug = 'products-services') AS catalog_ready,
-                EXISTS (SELECT 1 FROM knowledge_sources s WHERE s.workspace_id = ${ws} AND s.deleted_at IS NULL AND s.active_version_id IS NOT NULL AND s.category_slug = 'policies-sla') AS policies_ready,
-                COALESCE((SELECT t.configured FROM workspace_tax_settings t WHERE t.workspace_id = ${ws} LIMIT 1), false) AS tax_configured
-              FROM workspaces w
-              WHERE w.id = ${ws}`,
-        );
-        return {
-          name: row?.name ?? 'your workspace',
-          businessType: row?.business_type ?? null,
-          companyInfoReady: Boolean(row?.company_ready),
-          catalogReady: Boolean(row?.catalog_ready),
-          policiesReady: Boolean(row?.policies_ready),
-          taxConfigured: Boolean(row?.tax_configured),
-        };
+      const snap = await this.helpReadinessInFlight.run(ws, async () => {
+        const rechecked = this.helpReadinessCache.get(ws);
+        if (rechecked) return rechecked;
+        const fresh = await this.database.withTenant(ws, async (tx) => {
+          const row = await one<{
+            name: string | null;
+            business_type: 'product' | 'service' | 'hybrid' | null;
+            company_ready: boolean;
+            catalog_ready: boolean;
+            policies_ready: boolean;
+            tax_configured: boolean;
+          }>(
+            tx,
+            sql`SELECT
+                  w.name,
+                  w.business_type,
+                  EXISTS (SELECT 1 FROM knowledge_sources s WHERE s.workspace_id = ${ws} AND s.deleted_at IS NULL AND s.active_version_id IS NOT NULL AND s.category_slug = 'company-info') AS company_ready,
+                  EXISTS (SELECT 1 FROM knowledge_sources s WHERE s.workspace_id = ${ws} AND s.deleted_at IS NULL AND s.active_version_id IS NOT NULL AND s.category_slug = 'products-services') AS catalog_ready,
+                  EXISTS (SELECT 1 FROM knowledge_sources s WHERE s.workspace_id = ${ws} AND s.deleted_at IS NULL AND s.active_version_id IS NOT NULL AND s.category_slug = 'policies-sla') AS policies_ready,
+                  COALESCE((SELECT t.configured FROM workspace_tax_settings t WHERE t.workspace_id = ${ws} LIMIT 1), false) AS tax_configured
+                FROM workspaces w
+                WHERE w.id = ${ws}`,
+          );
+          return {
+            name: row?.name ?? 'your workspace',
+            businessType: row?.business_type ?? null,
+            companyInfoReady: Boolean(row?.company_ready),
+            catalogReady: Boolean(row?.catalog_ready),
+            policiesReady: Boolean(row?.policies_ready),
+            taxConfigured: Boolean(row?.tax_configured),
+          };
+        });
+        this.helpReadinessCache.set(ws, fresh);
+        return fresh;
       });
-      if (this.helpReadinessCache.size > 200) {
-        const first = this.helpReadinessCache.keys().next().value;
-        if (first) this.helpReadinessCache.delete(first);
-      }
-      this.helpReadinessCache.set(ws, { ...snap, expiresAt: now + 30_000 });
       return {
         workspaceId: ws,
         companyName: snap.name,

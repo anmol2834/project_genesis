@@ -399,6 +399,13 @@
   border-color: var(--border-subtle);
   color: var(--text-primary);
   font-weight: 600;
+
+  :global([data-theme="dark"]) &,
+  :global(.dark) & {
+    background: #1f1f1f;
+    border-color: rgba(76, 201, 240, 0.36);
+    box-shadow: inset 2px 0 0 #4cc9f0;
+  }
 }
 
 .segmentedPillBar {

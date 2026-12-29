@@ -171,14 +171,16 @@
   padding: 0 14px;
   border-radius: 9px;
   border: none;
-  background: #1b4342;
+  background: linear-gradient(135deg, #3a0ca3 0%, #4361ee 68%, #4895ef 100%);
   color: #ffffff;
 
   :global([data-theme="dark"]) &,
   :global(.dark) & {
-    background: var(--accent-solid-bg);
-    color: var(--accent-solid-fg);
+    background: linear-gradient(135deg, #4361ee 0%, #4895ef 62%, #4cc9f0 100%);
+    color: #ffffff;
+    box-shadow: 0 4px 14px rgba(67, 97, 238, 0.36);
   }
+
   font-size: 0.78rem;
   font-weight: 600;
   display: inline-flex;
@@ -186,7 +188,8 @@
   gap: 6px;
   white-space: nowrap;
   cursor: pointer;
-  transition: opacity 0.15s ease, transform 0.14s ease;
+  transition: opacity 0.15s ease,
+  transform 0.14s ease;
 
   &:hover {
     opacity: 0.92;
@@ -199,8 +202,9 @@
 
 :global([data-theme="dark"]) .addIntegrationBtn,
 :global(.dark) .addIntegrationBtn {
-  background: #14b8a6;
-  color: #052e2b;
+  background: linear-gradient(135deg, #4361ee 0%, #4895ef 62%, #4cc9f0 100%);
+  color: #ffffff;
+  box-shadow: 0 4px 14px rgba(67, 97, 238, 0.36);
 }
 
 .scroller {
@@ -344,12 +348,12 @@
 }
 
 .toggleSwitchOn {
-  background: #1b4342;
+  background: #4361ee;
 }
 
 :global([data-theme="dark"]) .toggleSwitchOn,
 :global(.dark) .toggleSwitchOn {
-  background: #14b8a6;
+  background: #4cc9f0;
 }
 
 .toggleKnob {

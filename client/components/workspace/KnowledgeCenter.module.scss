@@ -47,7 +47,7 @@
   scrollbar-width: thin;
   scrollbar-color: var(--border-default) transparent;
 
-  > * {
+  >* {
     flex-shrink: 0;
   }
 
@@ -255,8 +255,8 @@
   gap: 6px;
   padding: 4px 10px;
   border-radius: 9999px;
-  background: rgba(99, 102, 241, 0.12);
-  color: #6366f1;
+  background: var(--selected-violet-bg, rgba(67, 97, 238, 0.12));
+  color: var(--selected-violet-fg, #3f37c9);
   font-size: 0.72rem;
   font-weight: 700;
   letter-spacing: 0.02em;
@@ -409,11 +409,9 @@
 
 .categoryCardNextStep {
   border-color: var(--selected-violet-border);
-  background: linear-gradient(
-    145deg,
-    var(--selected-violet-bg) 0%,
-    var(--price-teal-bg) 100%
-  );
+  background: linear-gradient(145deg,
+      var(--selected-violet-bg) 0%,
+      var(--price-teal-bg) 100%);
 }
 
 .categoryActionHint {
@@ -590,7 +588,7 @@
 
 .dropzoneBox {
   border-radius: 16px;
-  border: 2px dashed rgba(99, 102, 241, 0.36);
+  border: 2px dashed rgba(67, 97, 238, 0.36);
   background: var(--surface-card);
   padding: 22px 16px;
   display: flex;
@@ -603,14 +601,14 @@
   transition: border-color 0.18s ease, background-color 0.18s ease, transform 0.16s ease;
 
   &:hover {
-    border-color: #6366f1;
-    background: rgba(99, 102, 241, 0.04);
+    border-color: #4361ee;
+    background: rgba(67, 97, 238, 0.05);
   }
 }
 
 .dropzoneBoxDragging {
-  border-color: #8b5cf6;
-  background: rgba(139, 92, 246, 0.08);
+  border-color: #7209b7;
+  background: rgba(114, 9, 183, 0.08);
   transform: scale(0.995);
 }
 
@@ -647,7 +645,7 @@
   transition: border-color 0.15s ease;
 
   &:focus {
-    border-color: #6366f1;
+    border-color: #4361ee;
   }
 }
 
@@ -730,7 +728,7 @@
   outline: none;
 
   &:focus {
-    border-color: #6366f1;
+    border-color: #4361ee;
     background: var(--surface-card);
   }
 }
@@ -799,8 +797,8 @@
   letter-spacing: 0.04em;
   padding: 3px 7px;
   border-radius: 6px;
-  background: rgba(99, 102, 241, 0.13);
-  color: #6366f1;
+  background: var(--selected-violet-bg, rgba(67, 97, 238, 0.13));
+  color: var(--selected-violet-fg, #3f37c9);
 }
 
 .docTitle {

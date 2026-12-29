@@ -52,6 +52,9 @@ async function bootstrap(): Promise<void> {
   const server = app.getHttpServer();
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 66_000;
+  // Guard against slow-loris / hung uploads starving sockets under 10k concurrent connections
+  server.requestTimeout = 90_000;
+  server.maxRequestsPerSocket = 1_000;
 
   const handleShutdown = () => {
     void app

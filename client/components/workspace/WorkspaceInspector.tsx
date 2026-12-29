@@ -88,17 +88,18 @@ function EmptyRemindersIllustration() {
     >
       <defs>
         <radialGradient id={haloId} cx="50%" cy="50%" r="50%">
-          <stop offset="0%" stopColor="#818cf8" stopOpacity="0.28" />
-          <stop offset="65%" stopColor="#a855f7" stopOpacity="0.1" />
-          <stop offset="100%" stopColor="#ec4899" stopOpacity="0" />
+          <stop offset="0%" stopColor="#4cc9f0" stopOpacity="0.28" />
+          <stop offset="65%" stopColor="#4361ee" stopOpacity="0.12" />
+          <stop offset="100%" stopColor="#f72585" stopOpacity="0" />
         </radialGradient>
         <linearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stopColor="#7c45fa" />
-          <stop offset="100%" stopColor="#ec6f66" />
+          <stop offset="0%" stopColor="#3a0ca3" />
+          <stop offset="52%" stopColor="#4361ee" />
+          <stop offset="100%" stopColor="#f72585" />
         </linearGradient>
         <linearGradient id={bellId} x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stopColor="#6366f1" />
-          <stop offset="100%" stopColor="#a855f7" />
+          <stop offset="0%" stopColor="#4361ee" />
+          <stop offset="100%" stopColor="#7209b7" />
         </linearGradient>
       </defs>
 
@@ -107,14 +108,14 @@ function EmptyRemindersIllustration() {
       {/* Subtle orbital paths */}
       <path
         d="M28 74 C38 38, 66 22, 92 22"
-        stroke="#8b5cf6"
+        stroke="#4361ee"
         strokeWidth="1.2"
         strokeDasharray="3 4"
-        strokeOpacity="0.45"
+        strokeOpacity="0.48"
       />
       <path
         d="M150 48 C154 78, 134 102, 102 106"
-        stroke="#ec6f66"
+        stroke="#f72585"
         strokeWidth="1.2"
         strokeDasharray="3 4"
         strokeOpacity="0.45"
@@ -152,7 +153,7 @@ function EmptyRemindersIllustration() {
       />
       <rect x="68" y="24" width="6" height="12" rx="3" fill={`url(#${bellId})`} />
       <rect x="110" y="24" width="6" height="12" rx="3" fill={`url(#${bellId})`} />
-      <rect x="62" y="38" width="44" height="5" rx="2.5" fill="#8b5cf6" fillOpacity="0.35" />
+      <rect x="62" y="38" width="44" height="5" rx="2.5" fill="#4361ee" fillOpacity="0.35" />
 
       {/* Quiet checkmark badge inside calendar */}
       <circle cx="92" cy="72" r="14" fill="var(--surface-sheet-muted)" stroke="var(--border-subtle)" />
@@ -174,9 +175,9 @@ function EmptyRemindersIllustration() {
       <circle cx="132" cy="40" r="1.2" fill="#ffffff" />
 
       {/* Accent dots */}
-      <circle cx="34" cy="44" r="2.5" fill="#a855f7" fillOpacity="0.65" />
-      <circle cx="148" cy="88" r="2.2" fill="#10b981" fillOpacity="0.7" />
-      <circle cx="38" cy="92" r="1.8" fill="#f97316" fillOpacity="0.65" />
+      <circle cx="34" cy="44" r="2.5" fill="#7209b7" fillOpacity="0.68" />
+      <circle cx="148" cy="88" r="2.2" fill="#4cc9f0" fillOpacity="0.82" />
+      <circle cx="38" cy="92" r="1.8" fill="#f72585" fillOpacity="0.7" />
     </svg>
   );
 }

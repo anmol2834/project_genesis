@@ -1,0 +1,248 @@
+@use "../../styles/scss/tokens" as t;
+@use "../../styles/scss/mixins" as m;
+
+// ==========================================================================
+// DEMO VIDEO SECTION — GPU-ISOLATED CANVAS + SPATIAL SCROLL AUDIO
+// ==========================================================================
+
+.sectionRoot {
+  position: relative;
+  width: 100%;
+  background: var(--surface-page);
+  color: var(--text-primary);
+  border-top: 1px solid var(--border-subtle);
+  padding: 84px 0 92px;
+  overflow-x: clip;
+  contain: layout style;
+
+  @include m.down("md") {
+    padding: 58px 0 68px;
+  }
+}
+
+.container {
+  width: 100%;
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 0 t.$container-gutter-desktop;
+  min-width: 0;
+
+  @include m.down("lg") {
+    padding: 0 t.$container-gutter-tablet;
+  }
+
+  @include m.down("sm") {
+    padding: 0 16px;
+  }
+}
+
+.sectionHeader {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+  margin-bottom: 28px;
+}
+
+.eyebrowPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 9999px;
+  background: var(--selected-violet-bg);
+  border: 1px solid var(--selected-violet-border);
+  color: var(--selected-violet-fg);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.sectionTitle {
+  margin: 0;
+  font-family: t.$font-display;
+  font-size: clamp(1.75rem, 3vw, 2.5rem);
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.03em;
+  color: var(--text-primary);
+}
+
+// Isolated Cinema Viewport Container
+.cinemaFrame {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 24px;
+  overflow: hidden;
+  background: #000000;
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-device);
+  contain: strict;
+  transform: translate3d(0, 0, 0);
+
+  @include m.down("sm") {
+    border-radius: 16px;
+  }
+
+  &:fullscreen {
+    border-radius: 0;
+    border: none;
+    aspect-ratio: auto;
+    width: 100vw;
+    height: 100vh;
+  }
+}
+
+.isolatedCanvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  cursor: pointer;
+  transform: translate3d(0, 0, 0);
+  will-change: transform;
+}
+
+// Offscreen decoder element — zero paint cost
+.hiddenDecoderVideo {
+  position: fixed;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+  left: -9999px;
+  top: -9999px;
+}
+
+.loadingOverlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(
+    circle at center,
+    rgba(67, 97, 238, 0.18) 0%,
+    #000000 72%
+  );
+  pointer-events: none;
+}
+
+.loadingOrb {
+  width: 44px;
+  height: 44px;
+  border-radius: 9999px;
+  border: 2.5px solid rgba(255, 255, 255, 0.16);
+  border-top-color: #4cc9f0;
+  animation: demoSpin 0.9s linear infinite;
+}
+
+@keyframes demoSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.enableSoundPill {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 14px;
+  border-radius: 9999px;
+  border: 1px solid rgba(76, 201, 240, 0.45);
+  background: rgba(10, 10, 10, 0.78);
+  color: #ffffff;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  transition: transform 0.15s ease, background-color 0.15s ease;
+
+  &:hover {
+    transform: translateY(-1px);
+    background: rgba(67, 97, 238, 0.9);
+  }
+}
+
+.controlsBar {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 16px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  pointer-events: none;
+
+  > * {
+    pointer-events: auto;
+  }
+
+  @include m.down("sm") {
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+  }
+}
+
+.controlBtn,
+.soundPillBtn {
+  height: 38px;
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(10, 10, 10, 0.72);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.14s ease;
+
+  &:hover {
+    background: rgba(31, 31, 31, 0.92);
+    border-color: rgba(76, 201, 240, 0.55);
+    transform: translateY(-1px);
+  }
+}
+
+.controlBtn {
+  width: 38px;
+  padding: 0;
+}
+
+.soundPillBtn {
+  padding: 0 13px;
+  gap: 8px;
+}
+
+.audioMeter {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2.5px;
+  height: 14px;
+}
+
+.audioBar {
+  width: 2.5px;
+  height: 14px;
+  border-radius: 9999px;
+  background: linear-gradient(180deg, #4cc9f0 0%, #4361ee 60%, #f72585 100%);
+  transform-origin: bottom center;
+  transition: transform 0.12s linear;
+}
+
+.volumeReadout {
+  font-family: t.$font-mono;
+  font-size: 0.72rem;
+  font-weight: 700;
+  min-width: 34px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}

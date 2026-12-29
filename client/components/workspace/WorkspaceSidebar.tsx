@@ -305,7 +305,7 @@ export function WorkspaceSidebar({
                         gap: "4px",
                         fontSize: "10.5px",
                         fontWeight: 600,
-                        color: "var(--accent-primary, #6366f1)",
+                        color: "var(--selected-violet-accent, #4361ee)",
                         marginTop: "1px",
                       }}
                     >

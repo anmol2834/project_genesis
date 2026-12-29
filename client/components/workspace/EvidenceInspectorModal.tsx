@@ -76,7 +76,7 @@ export function EvidenceInspectorModal({
       >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-            <ShieldCheck size={18} color="#6366f1" aria-hidden="true" />
+            <ShieldCheck size={18} color="#4361ee" aria-hidden="true" />
             <h3 style={{ margin: 0, fontSize: "0.96rem", fontWeight: 700 }}>Source Evidence Record</h3>
           </div>
           <button
@@ -124,8 +124,8 @@ export function EvidenceInspectorModal({
                   fontWeight: 600,
                   padding: "2px 8px",
                   borderRadius: "999px",
-                  background: "rgba(99, 102, 241, 0.12)",
-                  color: "#4f46e5",
+                  background: "rgba(67, 97, 238, 0.12)",
+                  color: "#3f37c9",
                 }}
               >
                 {detail.visibility.replace(/_/g, " ")}

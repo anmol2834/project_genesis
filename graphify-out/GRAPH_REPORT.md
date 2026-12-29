@@ -1,681 +1,645 @@
-# Graph Report - project_genesis  (2026-12-12)
+# Graph Report - .  (2026-12-23)
 
 ## Corpus Check
-- 263 files · ~279,362 words
-- Verdict: corpus is large enough that graph structure adds value.
+- Large corpus: 572 files · ~1,169,881 words. Semantic extraction will be expensive (many Claude tokens). Consider running on a subfolder.
 
 ## Summary
-- 3315 nodes · 9169 edges · 141 communities (119 shown, 22 thin omitted)
-- Extraction: 95% EXTRACTED · 5% INFERRED · 0% AMBIGUOUS · INFERRED: 444 edges (avg confidence: 0.86)
+- 3860 nodes · 11275 edges · 154 communities (132 shown, 22 thin omitted)
+- Extraction: 100% EXTRACTED · 0% INFERRED · 0% AMBIGUOUS · INFERRED: 34 edges (avg confidence: 0.68)
 - Token cost: 0 input · 0 output
 
 ## Community Hubs (Navigation)
-- Knowledge API Contract & Ingestion UI
-- Postgres RLS & Tenant Context
-- Multilingual Column Mapping Engine
-- Knowledge Storage & Database Core
-- Integrations & Schedule Pages
-- AI Chat Elements & Artifacts UI
-- Auth Security & Rate Throttling
-- Spreadsheet & Document Parsers
-- AWS S3, Textract & Fastify Plugins
-- Cognito Password Auth & Session Flow
-- Access Policy Guard & RBAC
-- NestJS Request Context & App Wiring
-- Knowledge Answer Check & Provenance UI
-- Catalog Field Schema & Text Embeddings
-- Hybrid Retrieval & Exact Lookup Core
-- Knowledge Upload & Import Review Pages
-- Fastify HTTP, Swagger & Throttler Layer
-- NestJS Testing & Database Harness
-- Conversations, Attachments & API Errors
-- BullMQ Background Workers & Queues
-- Manual Knowledge Entry & Visibility
-- Workspace Diagnostics & Health UI
-- Workspace Audit Log & Team Management
-- Knowledge Controller & Projection Auth
-- Platform Architecture & Pilot Specs
-- Page Cluster
-- Page Cluster
-- Docker Compose Cluster
-- Page Cluster
-- Channel Adapter Cluster
-- Transliterate Cluster
-- Package Cluster
-- Auth Policy.Decorator Cluster
-- Ai.Service Cluster
-- Package Cluster
-- Conversations.Controller Cluster
-- Module 36 Cluster
-- Package Cluster
-- Auth Data Cluster
-- Channel Adapter Cluster
-- Module 40 Cluster
-- Eslint.Config Cluster
-- Utils Cluster
-- Hero Data Cluster
-- How It Works Data Cluster
-- Package Cluster
-- Module 46 Cluster
-- Package Cluster
-- Page Cluster
-- Page Cluster
-- Page Cluster
-- Claim Verifier.Service Cluster
-- Layout Cluster
-- Faqsection Cluster
-- Module 54 Cluster
-- Tsconfig Cluster
-- Usecasessection Cluster
-- Package Cluster
-- Tsconfig Cluster
-- Package Cluster
-- Module 60 Cluster
-- Channel Adapter Cluster
-- Components Cluster
-- Measure Registry Cluster
-- Rfq.Controller Cluster
-- Heroheader Cluster
-- Categories Cluster
-- Module 67 Cluster
-- Knowledge Api Contract Cluster
-- Conversation.Contracts Cluster
-- Module 70 Cluster
-- Route Cluster
-- Readme Cluster
-- Knowledge Api Contract Cluster
-- Request Parser.Service Cluster
-- Invitations.Controller Cluster
-- Readme Cluster
-- Authz Env Cluster
-- Oidc Test Issuer.D Cluster
-- Businesstypepicker Cluster
-- Pricing Config Cluster
-- Receiving Tray Cluster
-- Readme Cluster
-- Module 83 Cluster
-- Neon Realtime.Service Cluster
-- Rfq Intake Cluster
-- Actuator 24V Cluster
-- Knowledge Api Contract Cluster
-- Quote Pdf Cluster
-- Neon Cluster
-- Tsconfig.Build Cluster
-- Nest Cli Cluster
-- .Oxlintrc Cluster
-- Readme Cluster
-- Knowledge Api Contract Cluster
-- Schema Cluster
-- Package Cluster
-- Actuator 48V Cluster
-- Proxipilot Logo Cluster
-- Android Chrome 512X512 Cluster
-- Apple Touch Icon Cluster
-- Android Chrome 192X192 Cluster
-- Favicon 32X32 Cluster
-- Product Sku Cluster
-- Thumb Inbox Digest Cluster
-- Thumb Quote Doc Cluster
-- Window Cluster
-- Agents Cluster
-- Knowledge Api Contract Cluster
-- Next.Config Cluster
-- Android Chrome 192X192 Cluster
-- Favicon 32X32 Cluster
-- Android Chrome 512X512 Cluster
-- Apple Touch Icon Cluster
-- Client Rohan Deshmukh Cluster
-- Client Vikram Singhania Cluster
-- Thumb Sku Item Cluster
-- Next Cluster
-- Favicon 16X16 Cluster
-- Favicon 16X16 Cluster
-- File Cluster
-- Client Ananya Kulkarni Cluster
-- Client Arjun Mehta Cluster
-- Client Meera Subramanian Cluster
-- Client Priya Nair Cluster
-- Avatar Sales Rep Cluster
-- Sales Lead Cluster
-- Vercel Cluster
-- Globe Cluster
+- [[_COMMUNITY_Community 0|Community 0]]
+- [[_COMMUNITY_Community 1|Community 1]]
+- [[_COMMUNITY_Community 2|Community 2]]
+- [[_COMMUNITY_Community 3|Community 3]]
+- [[_COMMUNITY_Community 4|Community 4]]
+- [[_COMMUNITY_Community 5|Community 5]]
+- [[_COMMUNITY_Community 6|Community 6]]
+- [[_COMMUNITY_Community 7|Community 7]]
+- [[_COMMUNITY_Community 8|Community 8]]
+- [[_COMMUNITY_Community 9|Community 9]]
+- [[_COMMUNITY_Community 10|Community 10]]
+- [[_COMMUNITY_Community 11|Community 11]]
+- [[_COMMUNITY_Community 12|Community 12]]
+- [[_COMMUNITY_Community 13|Community 13]]
+- [[_COMMUNITY_Community 14|Community 14]]
+- [[_COMMUNITY_Community 15|Community 15]]
+- [[_COMMUNITY_Community 16|Community 16]]
+- [[_COMMUNITY_Community 17|Community 17]]
+- [[_COMMUNITY_Community 18|Community 18]]
+- [[_COMMUNITY_Community 19|Community 19]]
+- [[_COMMUNITY_Community 20|Community 20]]
+- [[_COMMUNITY_Community 21|Community 21]]
+- [[_COMMUNITY_Community 22|Community 22]]
+- [[_COMMUNITY_Community 23|Community 23]]
+- [[_COMMUNITY_Community 24|Community 24]]
+- [[_COMMUNITY_Community 25|Community 25]]
+- [[_COMMUNITY_Community 26|Community 26]]
+- [[_COMMUNITY_Community 27|Community 27]]
+- [[_COMMUNITY_Community 28|Community 28]]
+- [[_COMMUNITY_Community 29|Community 29]]
+- [[_COMMUNITY_Community 30|Community 30]]
+- [[_COMMUNITY_Community 31|Community 31]]
+- [[_COMMUNITY_Community 32|Community 32]]
+- [[_COMMUNITY_Community 33|Community 33]]
+- [[_COMMUNITY_Community 34|Community 34]]
+- [[_COMMUNITY_Community 35|Community 35]]
+- [[_COMMUNITY_Community 36|Community 36]]
+- [[_COMMUNITY_Community 37|Community 37]]
+- [[_COMMUNITY_Community 38|Community 38]]
+- [[_COMMUNITY_Community 39|Community 39]]
+- [[_COMMUNITY_Community 40|Community 40]]
+- [[_COMMUNITY_Community 41|Community 41]]
+- [[_COMMUNITY_Community 42|Community 42]]
+- [[_COMMUNITY_Community 43|Community 43]]
+- [[_COMMUNITY_Community 44|Community 44]]
+- [[_COMMUNITY_Community 45|Community 45]]
+- [[_COMMUNITY_Community 46|Community 46]]
+- [[_COMMUNITY_Community 47|Community 47]]
+- [[_COMMUNITY_Community 48|Community 48]]
+- [[_COMMUNITY_Community 49|Community 49]]
+- [[_COMMUNITY_Community 50|Community 50]]
+- [[_COMMUNITY_Community 51|Community 51]]
+- [[_COMMUNITY_Community 52|Community 52]]
+- [[_COMMUNITY_Community 53|Community 53]]
+- [[_COMMUNITY_Community 54|Community 54]]
+- [[_COMMUNITY_Community 55|Community 55]]
+- [[_COMMUNITY_Community 56|Community 56]]
+- [[_COMMUNITY_Community 57|Community 57]]
+- [[_COMMUNITY_Community 58|Community 58]]
+- [[_COMMUNITY_Community 59|Community 59]]
+- [[_COMMUNITY_Community 60|Community 60]]
+- [[_COMMUNITY_Community 61|Community 61]]
+- [[_COMMUNITY_Community 62|Community 62]]
+- [[_COMMUNITY_Community 63|Community 63]]
+- [[_COMMUNITY_Community 64|Community 64]]
+- [[_COMMUNITY_Community 65|Community 65]]
+- [[_COMMUNITY_Community 66|Community 66]]
+- [[_COMMUNITY_Community 67|Community 67]]
+- [[_COMMUNITY_Community 68|Community 68]]
+- [[_COMMUNITY_Community 69|Community 69]]
+- [[_COMMUNITY_Community 70|Community 70]]
+- [[_COMMUNITY_Community 71|Community 71]]
+- [[_COMMUNITY_Community 72|Community 72]]
+- [[_COMMUNITY_Community 73|Community 73]]
+- [[_COMMUNITY_Community 74|Community 74]]
+- [[_COMMUNITY_Community 75|Community 75]]
+- [[_COMMUNITY_Community 76|Community 76]]
+- [[_COMMUNITY_Community 77|Community 77]]
+- [[_COMMUNITY_Community 78|Community 78]]
+- [[_COMMUNITY_Community 79|Community 79]]
+- [[_COMMUNITY_Community 80|Community 80]]
+- [[_COMMUNITY_Community 81|Community 81]]
+- [[_COMMUNITY_Community 82|Community 82]]
+- [[_COMMUNITY_Community 83|Community 83]]
+- [[_COMMUNITY_Community 84|Community 84]]
+- [[_COMMUNITY_Community 85|Community 85]]
+- [[_COMMUNITY_Community 86|Community 86]]
+- [[_COMMUNITY_Community 87|Community 87]]
+- [[_COMMUNITY_Community 88|Community 88]]
+- [[_COMMUNITY_Community 89|Community 89]]
+- [[_COMMUNITY_Community 90|Community 90]]
+- [[_COMMUNITY_Community 91|Community 91]]
+- [[_COMMUNITY_Community 92|Community 92]]
+- [[_COMMUNITY_Community 93|Community 93]]
+- [[_COMMUNITY_Community 94|Community 94]]
+- [[_COMMUNITY_Community 95|Community 95]]
+- [[_COMMUNITY_Community 96|Community 96]]
+- [[_COMMUNITY_Community 97|Community 97]]
+- [[_COMMUNITY_Community 98|Community 98]]
+- [[_COMMUNITY_Community 99|Community 99]]
+- [[_COMMUNITY_Community 100|Community 100]]
+- [[_COMMUNITY_Community 101|Community 101]]
+- [[_COMMUNITY_Community 102|Community 102]]
+- [[_COMMUNITY_Community 103|Community 103]]
+- [[_COMMUNITY_Community 104|Community 104]]
+- [[_COMMUNITY_Community 105|Community 105]]
+- [[_COMMUNITY_Community 106|Community 106]]
+- [[_COMMUNITY_Community 107|Community 107]]
+- [[_COMMUNITY_Community 108|Community 108]]
+- [[_COMMUNITY_Community 109|Community 109]]
+- [[_COMMUNITY_Community 110|Community 110]]
+- [[_COMMUNITY_Community 111|Community 111]]
+- [[_COMMUNITY_Community 112|Community 112]]
+- [[_COMMUNITY_Community 113|Community 113]]
+- [[_COMMUNITY_Community 114|Community 114]]
+- [[_COMMUNITY_Community 115|Community 115]]
+- [[_COMMUNITY_Community 116|Community 116]]
+- [[_COMMUNITY_Community 117|Community 117]]
+- [[_COMMUNITY_Community 118|Community 118]]
+- [[_COMMUNITY_Community 119|Community 119]]
+- [[_COMMUNITY_Community 120|Community 120]]
+- [[_COMMUNITY_Community 121|Community 121]]
+- [[_COMMUNITY_Community 123|Community 123]]
+- [[_COMMUNITY_Community 124|Community 124]]
+- [[_COMMUNITY_Community 125|Community 125]]
+- [[_COMMUNITY_Community 126|Community 126]]
+- [[_COMMUNITY_Community 127|Community 127]]
+- [[_COMMUNITY_Community 129|Community 129]]
+- [[_COMMUNITY_Community 130|Community 130]]
+- [[_COMMUNITY_Community 131|Community 131]]
+- [[_COMMUNITY_Community 133|Community 133]]
+- [[_COMMUNITY_Community 134|Community 134]]
+- [[_COMMUNITY_Community 139|Community 139]]
+- [[_COMMUNITY_Community 140|Community 140]]
 
 ## God Nodes (most connected - your core abstractions)
-1. `@nestjs/common` - 94 edges
-2. `WorkspaceAccess` - 92 edges
-3. `react` - 91 edges
-4. `DatabaseService` - 75 edges
-5. `RequireWorkspace()` - 72 edges
-6. `apiError()` - 72 edges
-7. `CurrentWorkspace` - 71 edges
-8. `AuthContext` - 70 edges
-9. `lucide-react` - 58 edges
-10. `CurrentUser` - 57 edges
+1. `WorkspaceAccess` - 181 edges
+2. `AuthContext` - 157 edges
+3. `ApiError` - 107 edges
+4. `DatabaseService` - 102 edges
+5. `react` - 85 edges
+6. `Projection` - 73 edges
+7. `apiRequest()` - 71 edges
+8. `Tx` - 53 edges
+9. `SchedulesService` - 47 edges
+10. `AiService` - 46 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `3. Screen-by-Screen Endpoints` --references--> `EvidenceReference`  [INFERRED]
-  client/docs/knowledge-api-contract.md → client/lib/knowledge/contracts.ts
-- `1. Security, Tenancy & Auth Boundaries` --references--> `requestJson()`  [INFERRED]
-  client/docs/knowledge-api-contract.md → client/lib/api/client.ts
-- `Production Deployment Blueprint (ECS Fargate, RDS, Redis, S3, Cognito)` --implements--> `AWS pilot hosting (ECS, RDS, managed Redis, S3, Cognito)`  [INFERRED]
-  infra/ecs/README.md → AI_Quotation_Implementation_Plan.md
-- `Client Next.js app (create-next-app, app/page.tsx)` --conceptually_related_to--> `Web workspace (React, Vite, MUI, TanStack Query)`  [AMBIGUOUS]
-  client/README.md → AI_Quotation_Implementation_Plan.md
-- `@neon/realtime@^0.2.2` --declares--> `@neon/realtime`  [EXTRACTED]
-  server/package.json → client/package.json
+- `ThemeClassSynchronizer()` --references--> `react`  [EXTRACTED]
+  client/components/providers/ThemeProvider.tsx → client/package.json
+- `CodeBlockWithCopy()` --references--> `react`  [EXTRACTED]
+  client/components/workspace/MarkdownMessageRenderer.tsx → client/package.json
+- `RfqLedgerCardProps` --references--> `Audience`  [EXTRACTED]
+  client/components/workspace/RfqLedgerCard.tsx → client/lib/conversations/api.ts
+- `UploadRfqOverlay()` --references--> `react`  [EXTRACTED]
+  client/components/workspace/RfqQuotesCenterView.tsx → client/package.json
+- `ScheduleReceiptCard()` --references--> `react`  [EXTRACTED]
+  client/components/workspace/ScheduleChatCards.tsx → client/package.json
 
 ## Import Cycles
-- None detected.
+- 1-file cycle: `server/src/observe.ts -> server/src/observe.ts`
 
-## Hyperedges (group relationships)
-- **ProxiPilot production deployment components** — infra_ecs_readme_api_service, infra_ecs_readme_worker_service, infra_ecs_readme_database_roles, infra_ecs_readme_redis_queue, infra_ecs_readme_private_s3, infra_ecs_readme_cognito_oidc [EXTRACTED 1.00]
-- **Quote pricing to approval and issue flow** — ai_quotation_implementation_plan_price_resolver, ai_quotation_implementation_plan_calculation_contract, ai_quotation_implementation_plan_golden_fixture, ai_quotation_implementation_plan_approval_state_machine, ai_quotation_implementation_plan_pdf_renderer [INFERRED 0.85]
+## Communities (154 total, 22 thin omitted)
 
-## Communities (141 total, 22 thin omitted)
+### Community 0 - "Community 0"
+Cohesion: 0.05
+Nodes (79): audienceSchema, idemKey, uuid, ActiveSelectionPointer, AggregateProofReceipt, BranchOutcome, BrowseCatalogItemView, ClaimVerdict (+71 more)
 
-### Community 0 - "Knowledge API Contract & Ingestion UI"
+### Community 1 - "Community 1"
+Cohesion: 0.05
+Nodes (11): FastifyRequest, requestIdOf(), AuthContext, authorizeProjection(), KnowledgeController, KnowledgeReadService, SchedulesController, toActor() (+3 more)
+
+### Community 2 - "Community 2"
+Cohesion: 0.13
+Nodes (79): BRAIN_ARTIFACT_DIR, buildFixtureForTemplate(), buildSyntheticSellerLogo(), buildTotalsFromLines(), extractPdfText(), main(), makeLine(), OUT_DIR (+71 more)
+
+### Community 3 - "Community 3"
+Cohesion: 0.05
+Nodes (72): EvidenceInspectorModalProps, ProxiPilotThinkingLoader(), ProxiPilotThinkingLoaderProps, AssistantEntry, DocTab, StockDecisionCard(), StockDecisionCardProps, WorkspaceQuoteCardProps (+64 more)
+
+### Community 4 - "Community 4"
+Cohesion: 0.05
+Nodes (60): cats, embedder, sets, cols, fields, variants, autoMapColumns(), AutoMapOptions (+52 more)
+
+### Community 5 - "Community 5"
+Cohesion: 0.05
+Nodes (52): metadata, metadata, metadata, metadata, metadata, metadata, metadata, metadata (+44 more)
+
+### Community 6 - "Community 6"
+Cohesion: 0.05
+Nodes (44): CommercialValueCell(), FreshnessBadge(), ImportLifecycleBadge(), TaxStateBadge(), VisibilityBadge(), EvidenceBody(), formatReviewedAt(), KnowledgeEvidenceDrawer() (+36 more)
+
+### Community 7 - "Community 7"
 Cohesion: 0.04
-Nodes (71): KnowledgeIngestionProgressProps, QueuedFile, KnowledgeCategorySlug, 2. Commercial Zero vs. Blank (`null`) vs. Tax State Rules, 3. Screen-by-Screen Endpoints, buildColumns(), buildIssues(), colLetter() (+63 more)
+Nodes (58): CodeBlock(), ContextMeterPill(), FileTree(), FileTreeNode, CheckpointBanner(), CheckpointProps, Confirmation(), ConfirmationProps (+50 more)
 
-### Community 1 - "Postgres RLS & Tenant Context"
-Cohesion: 0.05
-Nodes (51): AppDatabase, applyDbContext(), CONTEXT_SETTINGS, pgErrorOf(), RequestDbContext, withDbContext(), withWorkspaceContext(), auditEvents (+43 more)
+### Community 8 - "Community 8"
+Cohesion: 0.06
+Nodes (62): Block, blocksToPassages(), decodeTextOrThrow(), decodeXml(), docxBlocks(), ensurePdfWorker(), headingLevelFromNumber(), inventoryDocument() (+54 more)
 
-### Community 2 - "Multilingual Column Mapping Engine"
-Cohesion: 0.05
-Nodes (82): ACCEPT_SCORE, autoMapColumns(), AutoMapResult, columnText(), dot(), fieldTexts(), LOCKED_ORIGINS, MIN_MARGIN (+74 more)
+### Community 9 - "Community 9"
+Cohesion: 0.10
+Nodes (8): ConversationActorScope, decodeCursor(), encodeCursor(), tokenize(), Projection, PriceSelectionOutcome, WorkspaceTaxSettingsView, QuotationsService
 
-### Community 3 - "Knowledge Storage & Database Core"
-Cohesion: 0.05
-Nodes (29): decimal.js, drizzle-orm, SchemaStatus, withSystemWorkerContext(), RetrievalHit, KnowledgeCoreModule, SERVICES, one() (+21 more)
-
-### Community 4 - "Integrations & Schedule Pages"
-Cohesion: 0.05
-Nodes (69): instant, metadata, WorkspaceIntegrationsPage(), instant, metadata, WorkspaceSchedulePage(), BusinessTypePicker(), Dialog() (+61 more)
-
-### Community 5 - "AI Chat Elements & Artifacts UI"
-Cohesion: 0.05
-Nodes (63): CodeBlock(), ContextMeterPill(), FileTree(), FileTreeNode, ChainOfThought(), ChainOfThoughtProps, TraceStepItem, CheckpointBanner() (+55 more)
-
-### Community 6 - "Auth Security & Rate Throttling"
-Cohesion: 0.05
-Nodes (40): BLOCKED_PREFIXES, authThrottle(), invitationThrottle(), limit(), authConfig, AuthConfig, num(), LoginErrorCode (+32 more)
-
-### Community 7 - "Spreadsheet & Document Parsers"
+### Community 10 - "Community 10"
 Cohesion: 0.07
-Nodes (69): exceljs, PassageUnit, Block, blocksToPassages(), decodeTextOrThrow(), decodeXml(), docxBlocks(), ensurePdfWorker() (+61 more)
+Nodes (26): ChannelAdapterService, ChannelDraftResult, formatEmailBuyerDraft(), formatWhatsAppBuyerDraft(), InboundChannelEvent, stripQuotedEmailReply(), authorizeAudience(), ConversationsController (+18 more)
 
-### Community 8 - "AWS S3, Textract & Fastify Plugins"
+### Community 11 - "Community 11"
+Cohesion: 0.08
+Nodes (55): ACK_RE, ClaimedSpan, detectExtremePriceDirection(), detectLanguage(), extractDocumentRefs(), extractMeasurePredicates(), extractOrdinalEdit(), extractOrdinalNumbers() (+47 more)
+
+### Community 12 - "Community 12"
+Cohesion: 0.05
+Nodes (46): buildColumns(), createWorkspaceKnowledgeAdapter(), currencySymbol(), formatNowLabel(), KnowledgeScope, recalculateIssues(), toCommercialValue(), MappingColumnProposal (+38 more)
+
+### Community 13 - "Community 13"
+Cohesion: 0.06
+Nodes (25): DatabaseService, readMigrationJournal(), NeonRealtimeService, parseDbName(), INVITABLE_ROLES, jobs, outboxEvents, realtimeJobFeed (+17 more)
+
+### Community 14 - "Community 14"
+Cohesion: 0.07
+Nodes (39): Dialog(), DialogContent(), DialogDescription(), DialogFooter(), DialogHeader(), DialogTitle(), DialogTrigger(), Select() (+31 more)
+
+### Community 15 - "Community 15"
+Cohesion: 0.07
+Nodes (50): ACCESSIBILITY_MATRIX, CapabilityMatrixRow, MembersTab, PendingConfirmation, RoleFilter, acceptInvitation(), afterSignIn(), answerSignInChallenge() (+42 more)
+
+### Community 16 - "Community 16"
+Cohesion: 0.07
+Nodes (13): AuthPolicy, AccessPolicyGuard, SAFE_METHODS, formatFixedDecimal(), toDecimal(), OidcIdentityProfile, SessionService, CompleteSignInOptions (+5 more)
+
+### Community 17 - "Community 17"
 Cohesion: 0.04
-Nodes (76): @aws-sdk/client-s3, @aws-sdk/client-textract, @aws-sdk/s3-request-presigner, @fastify/compress, @fastify/cookie, @fastify/cors, @fastify/helmet, @fastify/multipart (+68 more)
+Nodes (51): dependencies, @aws-sdk/client-s3, @aws-sdk/client-textract, @aws-sdk/s3-request-presigner, bullmq, csv-parse, decimal.js, drizzle-orm (+43 more)
 
-### Community 9 - "Cognito Password Auth & Session Flow"
-Cohesion: 0.07
-Nodes (21): Public(), PasswordAuthController, CognitoApiError, CognitoPasswordService, hexHash(), modPow(), padHex(), probablePrime() (+13 more)
-
-### Community 10 - "Access Policy Guard & RBAC"
-Cohesion: 0.05
-Nodes (15): AccessPolicyGuard, deriveKey(), hmac(), openJson(), randomToken(), safeEqual(), sealJson(), sha256() (+7 more)
-
-### Community 11 - "NestJS Request Context & App Wiring"
-Cohesion: 0.05
-Nodes (23): @nestjs/common, RequestContextInterceptor, AppConfigModule, AiModule, CacheModule, DatabaseModule, DocumentsModule, AppLoggerModule (+15 more)
-
-### Community 12 - "Knowledge Answer Check & Provenance UI"
-Cohesion: 0.07
-Nodes (58): AvailabilityResult(), BASIS, Candidates(), KnowledgeAnswerCheck(), Mode, MODES, money(), PriceResult() (+50 more)
-
-### Community 13 - "Catalog Field Schema & Text Embeddings"
-Cohesion: 0.07
-Nodes (18): TextEmbedder, fieldByKey(), requiredFieldGroups(), targetFieldsFor(), layoutFingerprint(), crossRowIssues(), Tx, ColumnModelService (+10 more)
-
-### Community 14 - "Hybrid Retrieval & Exact Lookup Core"
-Cohesion: 0.08
-Nodes (14): apiError(), RetrievalService, ConversationAttachmentService, sha256(), manifestHash(), audit(), jsonb(), dedupeFacts() (+6 more)
-
-### Community 15 - "Knowledge Upload & Import Review Pages"
+### Community 18 - "Community 18"
 Cohesion: 0.10
-Nodes (46): instant, KnowledgeCategoryUploadPage(), metadata, instant, KnowledgeImportReviewPage(), metadata, DialogTrigger(), Select() (+38 more)
+Nodes (23): AppModule, buildOpenApiDocument(), configureApp(), createFastifyAdapter(), parseTrustProxy(), makeStorage(), bootstrap(), envPath (+15 more)
 
-### Community 16 - "Fastify HTTP, Swagger & Throttler Layer"
-Cohesion: 0.07
-Nodes (37): fastify, @nestjs/swagger, @nestjs/throttler, rxjs, AUTH_POLICY_KEY, CSRF_HEADER, IS_PUBLIC_KEY, REQUEST_ID_HEADER (+29 more)
-
-### Community 17 - "NestJS Testing & Database Harness"
-Cohesion: 0.09
-Nodes (27): @nestjs/platform-fastify, @nestjs/testing, pg, AppModule, buildOpenApiDocument(), configureApp(), createFastifyAdapter(), parseTrustProxy() (+19 more)
-
-### Community 18 - "Conversations, Attachments & API Errors"
-Cohesion: 0.06
-Nodes (38): ApiError, ALLOWED_ATTACHMENT_FORMATS, AttachmentRecord, category, columnSchema, grantSchema, idemKey, listSchema (+30 more)
-
-### Community 19 - "BullMQ Background Workers & Queues"
-Cohesion: 0.07
-Nodes (21): bullmq, @nestjs/bullmq, jobs, realtimeJobFeed, DiagnosticJobsService, DiagnosticJobSummary, EnqueueDiagnosticJobInput, JobEventsService (+13 more)
-
-### Community 20 - "Manual Knowledge Entry & Visibility"
-Cohesion: 0.10
-Nodes (49): Visibility, amountValue(), BASIS, CategoryRecordSubmission, compact(), ev(), manualCategory(), manualDrafts() (+41 more)
-
-### Community 21 - "Workspace Diagnostics & Health UI"
+### Community 19 - "Community 19"
 Cohesion: 0.08
-Nodes (46): instant, metadata, WorkspaceDiagnosticsPage(), DiagnosticsClientView(), StreamedDiagnosticEvent, afterSignIn(), answerSignInChallenge(), ApiClientError (+38 more)
+Nodes (19): Stat(), chunkPartObjectKey(), cleanupUploadChunks(), parseUploadChunkHeaders(), receiveOrAssembleChunk(), singleHeader(), UploadChunkMeta, StorageService (+11 more)
 
-### Community 22 - "Workspace Audit Log & Team Management"
-Cohesion: 0.09
-Nodes (39): ACTIONS, AuditLogPanel(), detail(), Pending, roleLabel(), TeamMemberList(), ChatThreadSummary, KnowledgeDocItem (+31 more)
-
-### Community 23 - "Knowledge Controller & Projection Auth"
-Cohesion: 0.16
-Nodes (5): RequireWorkspace(), CurrentWorkspace, authorizeProjection(), KnowledgeController, requestIdOf()
-
-### Community 24 - "Platform Architecture & Pilot Specs"
-Cohesion: 0.06
-Nodes (44): AI tool contract (read tools, draft tools, commercial actions), Screen and /api/v1 workspace API map, Approval, preview and issue state machine, AWS pilot hosting (ECS, RDS, managed Redis, S3, Cognito), Build sequence stages 0-10 with acceptance gates, BUILD_STATUS.md delivery tracker, BullMQ jobs with PostgreSQL transactional outbox, Calculation contract (discount, tax, rounding policy) (+36 more)
-
-### Community 25 - "Page Cluster"
-Cohesion: 0.09
-Nodes (33): instant, KnowledgeCategoryPage(), metadata, instant, metadata, WorkspaceKnowledgePage(), CustomerReviewsSectionProps, ClientStoryItem (+25 more)
-
-### Community 26 - "Page Cluster"
-Cohesion: 0.08
-Nodes (43): instant, metadata, WorkspaceLoadingFallback(), WorkspaceRoutePage(), EvidenceInspectorModal(), EvidenceInspectorModalProps, RfqLedgerCard(), RfqLedgerCardProps (+35 more)
-
-### Community 27 - "Docker Compose Cluster"
-Cohesion: 0.05
-Nodes (47): MC_HOST_local, MINIO_ROOT_PASSWORD, MINIO_ROOT_USER, POSTGRES_DB, POSTGRES_PASSWORD, POSTGRES_USER, interval, retries (+39 more)
-
-### Community 28 - "Page Cluster"
-Cohesion: 0.16
-Nodes (31): ForgotPasswordPage(), metadata, LoginPage(), metadata, metadata, SignupPage(), AUTH_ERROR_MESSAGES, clearLegacyWorkspaceStorage() (+23 more)
-
-### Community 29 - "Channel Adapter Cluster"
-Cohesion: 0.10
-Nodes (29): ChannelDraftResult, AnswerLanguage, BranchOutcome, Claim, ClaimVerdict, ConversationChannel, DisplayedItemMemory, EvidenceRef (+21 more)
-
-### Community 30 - "Transliterate Cluster"
-Cohesion: 0.09
-Nodes (31): CONSONANTS, devanagariToLatin(), hasDevanagari(), MATRAS, queryVariants(), SIGNS, Syllable, VOWELS (+23 more)
-
-### Community 31 - "Package Cluster"
-Cohesion: 0.09
-Nodes (14): @nestjs/config, aiConfig, appConfig, databaseConfig, knowledgeConfig, observabilityConfig, PLACEHOLDER_OBSERVE_KEYS, redisConfig (+6 more)
-
-### Community 32 - "Auth Policy.Decorator Cluster"
-Cohesion: 0.15
-Nodes (5): Authenticated(), CurrentUser, AuthContext, requestIdOf(), WorkspacesController
-
-### Community 33 - "Ai.Service Cluster"
+### Community 20 - "Community 20"
 Cohesion: 0.07
-Nodes (3): AiService, DatabaseService, readMigrationJournal()
+Nodes (43): uuid, acceptProposalSchema, CreateScheduleInput, createScheduleSchema, dismissProposalSchema, legacyImportItemSchema, legacyImportRequestSchema, lifecycleActionSchema (+35 more)
 
-### Community 34 - "Package Cluster"
-Cohesion: 0.06
-Nodes (32): drizzle-kit, @nestjs/cli, @nestjs/mau, @nestjs/schematics, oxlint, oxlint-tsgolint, pino-pretty, prettier (+24 more)
-
-### Community 35 - "Conversations.Controller Cluster"
-Cohesion: 0.18
-Nodes (5): authorizeAudience(), ConversationsController, requestIdOf(), Audience, WorkspaceAccess
-
-### Community 37 - "Package Cluster"
+### Community 21 - "Community 21"
 Cohesion: 0.09
-Nodes (15): nestjs-pino, envPath, nestjs-pino@^5.3.2, REQUEST_ID_PATTERN, PINO_REDACT_CONFIG, getTelemetryStatus(), initTelemetry(), recordGetter (+7 more)
+Nodes (35): SchemaStatus, AppDatabase, applyDbContext(), CONTEXT_SETTINGS, pgErrorOf(), RequestDbContext, withDbContext(), withWorkspaceContext() (+27 more)
 
-### Community 38 - "Auth Data Cluster"
+### Community 22 - "Community 22"
+Cohesion: 0.07
+Nodes (34): CombinedTotalAllocation, extractCommercialDocRefs(), extractScopedLinesFromEligibleSpans(), extractShippingSpan(), findRecipientSpans(), isAddressLikeLine(), isNonQuantityContext(), isPlaceholderTaxIdValue() (+26 more)
+
+### Community 23 - "Community 23"
+Cohesion: 0.13
+Nodes (13): Requirement, TrustedScope, ClaimVerifierService, evRef(), formatMoney(), fromWorkspaceMeasureRow(), MeasureDefinitionSpec, MeasureEvaluationResult (+5 more)
+
+### Community 24 - "Community 24"
 Cohesion: 0.12
-Nodes (23): AuthShowcaseMode, evaluatePasswordStrength(), LOGIN_SHOWCASE_MODES, PasswordStrengthResult, SIGNUP_SHOWCASE_MODES, toWorkspaceSlug(), AuthShowcasePanel(), AuthShowcasePanelProps (+15 more)
+Nodes (38): evaluatePasswordStrength(), LOGIN_SHOWCASE_MODES, AUTH_ERROR_MESSAGES, clearLegacyWorkspaceStorage(), INVITATION_ERROR_MESSAGES, LOGIN_ERROR_MESSAGES, safeClientPath(), CodeField() (+30 more)
 
-### Community 39 - "Channel Adapter Cluster"
-Cohesion: 0.13
-Nodes (17): ChannelAdapterService, formatEmailBuyerDraft(), formatWhatsAppBuyerDraft(), InboundChannelEvent, stripQuotedEmailReply(), ConversationsModule, ThreadMemoryState, ACK_RE (+9 more)
+### Community 25 - "Community 25"
+Cohesion: 0.06
+Nodes (45): RfqLedgerCard(), RfqLedgerCardProps, STATUS_TABS, apiUploadBinary(), buildDiagnosticJobEventsUrl(), buildProxyUrl(), getApiBasePath(), createQuoteReview() (+37 more)
 
-### Community 41 - "Eslint.Config Cluster"
+### Community 26 - "Community 26"
+Cohesion: 0.06
+Nodes (12): ApiError, ApprovalsModule, ApprovalsController, ApprovalsService, authorizeProjection(), PricingController, StockDecisionInput, WorkspaceTaxSettingsInput (+4 more)
+
+### Community 27 - "Community 27"
+Cohesion: 0.09
+Nodes (21): requiredFieldGroups(), manualCategory(), ManualPayload, EvidenceDraft, phaseTimer(), slices(), Tx, COLUMN_LEVEL_CODES (+13 more)
+
+### Community 28 - "Community 28"
 Cohesion: 0.10
-Nodes (27): eslintConfig, devDependencies, eslint@^10, eslint-config-next@16.5.0, openapi-typescript@^7.13.0, sass@^1.108.2, tailwindcss@^4.3.5, @tailwindcss/turbopack@^4.3.5 (+19 more)
+Nodes (23): RequestContextInterceptor, AppConfigModule, AiModule, CacheModule, DatabaseModule, DocumentsModule, HealthModule, AppLoggerModule (+15 more)
 
-### Community 42 - "Utils Cluster"
-Cohesion: 0.07
-Nodes (27): dependencies, class-variance-authority@^0.7.1, clsx@^2.1.1, cn@^0.5.2, lenis@^1.3.30, lucide-react@^1.87.0, motion@^14.14.0, @neon/realtime@^0.2.2 (+19 more)
+### Community 29 - "Community 29"
+Cohesion: 0.06
+Nodes (14): metadata, metadata, metadata, metadata, metadata, metadata, metadata, metadata (+6 more)
 
-### Community 43 - "Hero Data Cluster"
-Cohesion: 0.08
-Nodes (14): FormattedBullet, HERO_MEDIA, HERO_NAV_ITEMS, HERO_TRUST_ITEMS, NavItem, PILOT_SCENARIOS, PilotQuoteLine, PilotReasoningStep (+6 more)
+### Community 30 - "Community 30"
+Cohesion: 0.06
+Nodes (36): category, columnSchema, grantSchema, idemKey, listSchema, manualSchema, pageSchema, projection (+28 more)
 
-### Community 44 - "How It Works Data Cluster"
+### Community 31 - "Community 31"
+Cohesion: 0.06
+Nodes (33): Popover(), PopoverContent(), PopoverTrigger(), CATEGORY_STYLES, COMMON_TIMEZONES, DURATION_OPTIONS, formatReadableDate(), formatSlotRange() (+25 more)
+
+### Community 32 - "Community 32"
+Cohesion: 0.05
+Nodes (42): dependencies, class-variance-authority, clsx, cn, katex, lenis, lucide-react, motion (+34 more)
+
+### Community 33 - "Community 33"
+Cohesion: 0.06
+Nodes (11): arg(), hasFlag(), main(), KnowledgeCoreModule, KnowledgeModule, JobHandler, KnowledgeJobKind, KnowledgeJobsService (+3 more)
+
+### Community 34 - "Community 34"
+Cohesion: 0.09
+Nodes (35): uuid, audienceSchema, buyerDetailsSchema, canonicalize(), computeSnapshotDigest(), confirmDraftGenerationSchema, createLinkedDocumentSchema, createQuoteNoteSchema (+27 more)
+
+### Community 35 - "Community 35"
 Cohesion: 0.13
-Nodes (23): ChatReplyBullet, ChatReplyMetric, HOW_IT_WORKS_SCENARIO_ORDER, HOW_IT_WORKS_SCENARIOS, HowItWorksScenario, HowItWorksScenarioId, PdfDownloadAttachment, VectorSearchChunk (+15 more)
+Nodes (36): m, profileColumn(), parseByType(), BASIS_PATTERNS, BLANK_TOKENS, canonicalizeMeasure(), CURRENCY_PATTERNS, detectCurrencyIn() (+28 more)
 
-### Community 45 - "Package Cluster"
+### Community 36 - "Community 36"
 Cohesion: 0.11
-Nodes (7): @nestjs/core, @nestjs/terminus, @nestjs/core@^12.6.3, @nestjs/terminus@^12.2.0, buildRedisOptions(), CacheService, HealthModule
+Nodes (27): Authenticated(), RequireWorkspace(), CurrentUser, CurrentWorkspace, RequestId, CursorPage, BUSINESS_TYPES, EnqueueDiagnosticJobBody (+19 more)
 
-### Community 46 - "Module 46 Cluster"
+### Community 37 - "Community 37"
+Cohesion: 0.08
+Nodes (33): CATEGORY_THEMES, CategoryTheme, KnowledgeNextStepBannerProps, formatBytes(), SmartUploadPanel(), APPROVAL_RULES, CHAT_HISTORY_SEED, CITATION_MODES (+25 more)
+
+### Community 38 - "Community 38"
+Cohesion: 0.13
+Nodes (28): evaluateItem(), AnswerLanguage, Claim, PresentationCatalogMode, PresentationTableData, ResponseFormatSpec, ThreadArtifactMemory, TurnGap (+20 more)
+
+### Community 39 - "Community 39"
+Cohesion: 0.09
+Nodes (17): HttpExceptionFilter, stripQuery(), ApiErrorEnvelope, deriveKey(), hmac(), openJson(), randomToken(), safeEqual() (+9 more)
+
+### Community 40 - "Community 40"
+Cohesion: 0.06
+Nodes (4): requestIdOf(), KnowledgeCapabilityService, KnowledgeRemediationService, KnowledgeUploadService
+
+### Community 41 - "Community 41"
+Cohesion: 0.15
+Nodes (28): KnowledgeCategoryDetailView(), KnowledgeCategoryUploadView(), JOB_LABEL, KnowledgeHealthPanel(), KnowledgeImportReviewView(), KnowledgeIngestionProgress(), createKnowledgeApiAdapter(), knowledgeQueryKeys() (+20 more)
+
+### Community 42 - "Community 42"
+Cohesion: 0.07
+Nodes (23): buildChunks(), ChunkDraft, ChunkEvidenceLink, classifyFactFacet(), contentHash(), FACET_HEADINGS, FACET_ORDER, IndexedLineEntry (+15 more)
+
+### Community 43 - "Community 43"
 Cohesion: 0.11
-Nodes (13): unplugin-swc, vitest, formatFixedDecimal(), toDecimal(), DEV_CREDENTIAL_MARKERS, EnvConfig, envSchema, isPlaceholder() (+5 more)
+Nodes (32): extractStrictDateFromSegment(), buildOccurrenceKey(), BYDAY_TO_JS, daysInMonth(), describeTimeParts(), ExpandedOccurrence, expandScheduleOccurrences(), ExpandSeriesInput (+24 more)
 
-### Community 47 - "Package Cluster"
+### Community 44 - "Community 44"
+Cohesion: 0.10
+Nodes (26): Pending, ChatThreadSummary, KnowledgeDocItem, REQUIRED_KNOWLEDGE_CATEGORIES, ScheduleReminderItem, EmptyRemindersIllustration(), emptySubscribe(), getInitials() (+18 more)
+
+### Community 45 - "Community 45"
+Cohesion: 0.08
+Nodes (27): distMigrationsFolder, envPath, srcMigrationsFolder, CacheEntry, clearDnsFallbackCacheForTests(), createLookupWithFallback(), DEFAULT_PUBLIC_SERVERS, defaultResolvePublic() (+19 more)
+
+### Community 46 - "Community 46"
+Cohesion: 0.10
+Nodes (10): AiService, buildDeterministicFixtureEmbedding(), normalizeOpenAiStrictSchema(), AiProviderContract, EmbeddingBatchResponse, EmbeddingResponse, EmbeddingValidationError, StructuredPromptRequest (+2 more)
+
+### Community 47 - "Community 47"
+Cohesion: 0.10
+Nodes (25): AuthShowcaseMode, PasswordStrengthResult, SIGNUP_SHOWCASE_MODES, toWorkspaceSlug(), AuthShowcasePanel(), AuthShowcasePanelProps, EXPO_EASE, AuthSplitShellProps (+17 more)
+
+### Community 48 - "Community 48"
+Cohesion: 0.15
+Nodes (29): approvalBadgeClass(), ApprovalQueueCard(), DraftQuotationCard(), formatDisplayDate(), formatFileSize(), formatGrandTotalOrNull(), formatStatusLabel(), QuoteReviewCard() (+21 more)
+
+### Community 49 - "Community 49"
+Cohesion: 0.18
+Nodes (29): apiRequest(), acceptScheduleProposal(), base(), cancelScheduleEntry(), commitLegacyScheduleImport(), completeScheduleEntry(), createScheduleEntry(), CreateSchedulePayload (+21 more)
+
+### Community 50 - "Community 50"
+Cohesion: 0.10
+Nodes (6): ScheduleNotificationView, ScheduleOccurrenceView, SchedulePreferencesView, ScheduleProposalView, normalizeDateStr(), SchedulesService
+
+### Community 51 - "Community 51"
+Cohesion: 0.10
+Nodes (7): IdentityModule, MeController, AuditService, InvitationsService, MembersService, WorkspacesService, WorkspacesModule
+
+### Community 52 - "Community 52"
+Cohesion: 0.11
+Nodes (4): KnowledgeJob, resolveAudience(), RfqController, RfqService
+
+### Community 53 - "Community 53"
+Cohesion: 0.10
+Nodes (20): metadata, ResolveWorkspace(), metadata, OnboardingGate(), WorkspaceGate(), metadata, ROLE_LABEL, WorkspaceChooser() (+12 more)
+
+### Community 54 - "Community 54"
+Cohesion: 0.11
+Nodes (10): decodeSegment(), IdTokenInvalidError, IdTokenVerifier, JwkSet, base64UrlJson(), signJwt(), AuthorizationOptions, AuthorizationRequest (+2 more)
+
+### Community 55 - "Community 55"
+Cohesion: 0.11
+Nodes (24): CatalogKind, FieldType, ColumnProposal, TemplateDecision, ValueProfile, ColumnDecision, EntityDraft, ObservationDraft (+16 more)
+
+### Community 56 - "Community 56"
+Cohesion: 0.16
+Nodes (27): fieldByKey(), inferInventoryClassification(), amountValue(), BASIS, compact(), ev(), manualDrafts(), observation() (+19 more)
+
+### Community 57 - "Community 57"
+Cohesion: 0.12
+Nodes (23): cleanTrailingMoneyDecimals(), emailBlockToDraftView(), formatDefaultAttachmentPrompt(), isLegacyEmailOrProseOnly(), parseNumericPrice(), persistedTurnToMessages(), SELECTABLE_KINDS, serializePresentationTableMarkdown() (+15 more)
+
+### Community 58 - "Community 58"
+Cohesion: 0.13
+Nodes (21): anyContains(), CommercialSearchDocument, CommercialSearchField, CommercialSearchHit, compactAlnum(), evaluateCommercialSearch(), extractIsoSet(), parseCommercialSearchQuery() (+13 more)
+
+### Community 59 - "Community 59"
+Cohesion: 0.12
+Nodes (20): CustomerReviewsSection(), CustomerReviewsSectionProps, FaqEvidenceVisualProps, FaqSection(), FinalCtaSection(), CLIENT_STORIES, ClientStoryItem, SampleWorkspacesSection() (+12 more)
+
+### Community 60 - "Community 60"
 Cohesion: 0.08
 Nodes (26): scripts, build, db:generate, db:migrate, deploy, format, lint, oidc:test-issuer (+18 more)
 
-### Community 48 - "Page Cluster"
-Cohesion: 0.14
-Nodes (21): AppResolverPage(), instant, metadata, ResolveWorkspace(), instant, metadata, OnboardingGate(), OnboardingPage() (+13 more)
-
-### Community 49 - "Page Cluster"
-Cohesion: 0.14
-Nodes (20): InvitePage(), metadata, INVITATION_ERROR_MESSAGES, InviteClientView(), readHashToken(), subscribeToHash(), isPublicPath(), PUBLIC_PREFIXES (+12 more)
-
-### Community 50 - "Page Cluster"
-Cohesion: 0.11
-Nodes (14): HomePage(), CustomerReviewsSection(), FinalCtaSection(), PostHeroWorkspace(), CLIENT_STORIES, SampleWorkspacesSection(), FooterLinkItem, FooterNavList() (+6 more)
-
-### Community 51 - "Claim Verifier.Service Cluster"
-Cohesion: 0.21
-Nodes (5): decodeCursor(), encodeCursor(), KnowledgeRetrievalService, liveEntity(), obsVisible()
-
-### Community 52 - "Layout Cluster"
-Cohesion: 0.17
-Nodes (18): instant, WorkspaceGate(), WorkspaceLoading(), WorkspaceSlugLayout(), BusinessTypeControl, BusinessTypeReactContext, WorkspaceAccessProvider(), WorkspaceAccessReactContext (+10 more)
-
-### Community 53 - "Faqsection Cluster"
-Cohesion: 0.13
-Nodes (16): FaqEvidenceVisual(), FaqEvidenceVisualProps, FaqSection(), BriefParagraph, FAQ_QUESTIONS, FaqQuestionId, FaqQuestionItem, FIXED_WORKSPACE_QUESTION (+8 more)
-
-### Community 54 - "Module 54 Cluster"
+### Community 61 - "Community 61"
 Cohesion: 0.10
-Nodes (13): API_PORT, APP_PORT, children, clientDir, colleague, failed, fullLog, here (+5 more)
+Nodes (15): FormattedBullet, HERO_MEDIA, HERO_TRUST_ITEMS, NavItem, PILOT_SCENARIOS, PilotQuoteLine, PilotReasoningStep, PilotScenario (+7 more)
 
-### Community 55 - "Tsconfig Cluster"
+### Community 62 - "Community 62"
+Cohesion: 0.13
+Nodes (20): ChatReplyBullet, ChatReplyMetric, HOW_IT_WORKS_SCENARIO_ORDER, HOW_IT_WORKS_SCENARIOS, HowItWorksScenario, HowItWorksScenarioId, PdfDownloadAttachment, VectorSearchChunk (+12 more)
+
+### Community 63 - "Community 63"
+Cohesion: 0.14
+Nodes (11): CustomersController, createCustomerSchema, CustomerRecord, customerTypeSchema, extractIndianStateCode(), INDIAN_STATE_NAME_TO_CODE, INDIAN_UT_CODES, resolveCustomerSchema (+3 more)
+
+### Community 64 - "Community 64"
+Cohesion: 0.12
+Nodes (12): aiConfig, appConfig, databaseConfig, DEV_CREDENTIAL_MARKERS, EnvConfig, envSchema, optionalString, knowledgeConfig (+4 more)
+
+### Community 65 - "Community 65"
+Cohesion: 0.24
+Nodes (15): PresentationBlock, ActiveScheduleContext, formatReadableRange(), formatShortHumanDate(), formatTime12h(), utcToZonedParts(), isScheduleChatWritesEnabled(), isScheduleProactiveShadowMode() (+7 more)
+
+### Community 66 - "Community 66"
+Cohesion: 0.21
+Nodes (3): actorScopeFromAccess(), QuotationsController, resolveAudience()
+
+### Community 67 - "Community 67"
+Cohesion: 0.11
+Nodes (6): estimateTokenCostUsd(), RequestBudget, RequestDeadlineError, SpanRecord, SpanRecorder, TelemetrySummary
+
+### Community 68 - "Community 68"
+Cohesion: 0.12
+Nodes (7): MailConfig, CapturedTestEmail, escapeHtml(), MailDeliveryChannel, MailService, Browser, issuer
+
+### Community 69 - "Community 69"
+Cohesion: 0.15
+Nodes (8): DocumentProcessingService, ensurePdfWorkerConfigured(), OcrLineGeometry, OcrResult, PdfPageText, PreprocessedImageResult, SpreadsheetRowRef, OcrAdapter
+
+### Community 70 - "Community 70"
+Cohesion: 0.16
+Nodes (16): detectLanguage(), emptyPlan(), extractCleanTitle(), extractClientLabel(), inferCategoryAndPlatform(), makeFingerprint(), PlannerLanguage, planScheduleFromTurn() (+8 more)
+
+### Community 71 - "Community 71"
 Cohesion: 0.10
 Nodes (20): compilerOptions, allowSyntheticDefaultImports, declaration, emitDecoratorMetadata, esModuleInterop, experimentalDecorators, incremental, isolatedModules (+12 more)
 
-### Community 56 - "Usecasessection Cluster"
-Cohesion: 0.13
-Nodes (17): UseCasesSectionProps, WEEKDAYS, AARNA_ONBOARDING_ITEMS, AARNA_REVIEW_SLOTS, ASSIGNED_WORK_ITEMS, AssignedWorkItem, INITIAL_FILE_IDS, KnowledgeFile (+9 more)
-
-### Community 57 - "Package Cluster"
-Cohesion: 0.17
-Nodes (11): zod, buildDeterministicFixtureEmbedding(), MOCK_EMBEDDING_MODEL, normalizeOpenAiStrictSchema(), AiProviderContract, EmbeddingBatchResponse, EmbeddingResponse, EmbeddingValidationError (+3 more)
-
-### Community 58 - "Tsconfig Cluster"
-Cohesion: 0.11
-Nodes (18): compilerOptions, allowJs, esModuleInterop, incremental, isolatedModules, jsx, lib, module (+10 more)
-
-### Community 59 - "Package Cluster"
-Cohesion: 0.16
-Nodes (12): csv-parse, pdfjs-dist, sharp, csv-parse@^7.0.3, pdfjs-dist@^6.5.438, sharp@^0.35.6, DocumentProcessingService, ensurePdfWorkerConfigured() (+4 more)
-
-### Community 60 - "Module 60 Cluster"
+### Community 72 - "Community 72"
 Cohesion: 0.15
-Nodes (15): CacheEntry, clearDnsFallbackCacheForTests(), createLookupWithFallback(), DEFAULT_PUBLIC_SERVERS, defaultResolvePublic(), dns, fallbackCache, getConfiguredServers() (+7 more)
+Nodes (18): UseCasesSection(), UseCasesSectionProps, WEEKDAYS, AARNA_ONBOARDING_ITEMS, AARNA_REVIEW_SLOTS, ASSIGNED_WORK_ITEMS, AssignedWorkItem, INITIAL_FILE_IDS (+10 more)
 
-### Community 62 - "Components Cluster"
+### Community 73 - "Community 73"
+Cohesion: 0.10
+Nodes (19): compilerOptions, allowJs, esModuleInterop, incremental, isolatedModules, jsx, lib, module (+11 more)
+
+### Community 74 - "Community 74"
+Cohesion: 0.10
+Nodes (20): devDependencies, drizzle-kit, @nestjs/cli, @nestjs/mau, @nestjs/schematics, @nestjs/testing, oxlint, oxlint-tsgolint (+12 more)
+
+### Community 75 - "Community 75"
+Cohesion: 0.11
+Nodes (17): admin, app, chunkCount, conceptAId, entityCount, evA, evB, iterations (+9 more)
+
+### Community 76 - "Community 76"
+Cohesion: 0.15
+Nodes (4): Public(), buildRedisOptions(), CacheService, HealthController
+
+### Community 77 - "Community 77"
+Cohesion: 0.17
+Nodes (3): withSystemWorkerContext(), ClaimedReminderJob, SchedulesWorkerService
+
+### Community 78 - "Community 78"
+Cohesion: 0.10
+Nodes (15): sleep(), API_PORT, APP_PORT, children, clientDir, colleague, failed, fullLog (+7 more)
+
+### Community 79 - "Community 79"
+Cohesion: 0.27
+Nodes (14): hexHash(), modPow(), padHex(), probablePrime(), SRP_K, SRP_N, srpHkdf(), srpPoolName() (+6 more)
+
+### Community 80 - "Community 80"
 Cohesion: 0.11
 Nodes (17): aliases, components, hooks, lib, ui, utils, iconLibrary, rsc (+9 more)
 
-### Community 63 - "Measure Registry Cluster"
+### Community 81 - "Community 81"
+Cohesion: 0.18
+Nodes (14): isPublicPath(), PUBLIC_PREFIXES, QueryProvider(), useSessionWatcher(), StreamedDiagnosticEvent, DiagnosticJobResponse, fetchSessionStatus(), onApiAuthError() (+6 more)
+
+### Community 82 - "Community 82"
+Cohesion: 0.14
+Nodes (10): ADVERSARIAL_UNRELATED, ALL_FIXTURE_ITEMS, FixtureItem, HAND_DRYER_10, QUOTE_A_ITEM, makeChatProbeHarness(), ThreadMemoryState, createConversationHarness() (+2 more)
+
+### Community 83 - "Community 83"
+Cohesion: 0.14
+Nodes (11): CONSONANTS, devanagariToLatin(), hasDevanagari(), MATRAS, queryVariants(), SIGNS, Syllable, VOWELS (+3 more)
+
+### Community 84 - "Community 84"
+Cohesion: 0.20
+Nodes (9): BLOCKED_PREFIXES, safeReturnPath(), authThrottle(), invitationThrottle(), limit(), write(), AuthController, firstString() (+1 more)
+
+### Community 85 - "Community 85"
+Cohesion: 0.24
+Nodes (10): HERO_NAV_ITEMS, emptySubscribe(), HeroHeader(), useIsClient(), HeroPromoBar(), Button(), buttonVariants, Tooltip() (+2 more)
+
+### Community 86 - "Community 86"
+Cohesion: 0.12
+Nodes (12): builtCss, { chromium }, cjsMod, clientDir, clientRequire, __dirname, esbuild, loadCjs (+4 more)
+
+### Community 87 - "Community 87"
 Cohesion: 0.16
-Nodes (14): BUILTIN_MEASURES, CONTINUITY_DISQUALIFIERS, convertUnit(), DIMENSION_UNITS, evaluateMeasureFact(), fromWorkspaceMeasureRow(), HINDI_UNITS, INDIAN_SCALES (+6 more)
+Nodes (13): CatalogItem, createHarness(), DEFAULT_CATALOG, BUILTIN_MEASURES, CONTINUITY_DISQUALIFIERS, convertUnit(), DIMENSION_UNITS, evaluateMeasureFact() (+5 more)
 
-### Community 65 - "Heroheader Cluster"
-Cohesion: 0.32
-Nodes (11): emptySubscribe(), HeroHeader(), useIsClient(), HeroPromoBar(), HeroSection(), HeroVisualShowcase(), Button(), buttonVariants (+3 more)
+### Community 88 - "Community 88"
+Cohesion: 0.13
+Nodes (15): batchStockDecisionsSchema, bulkStockSnapshotSchema, CommercialLineInput, CommercialTotalsResult, evaluateStockFulfillment(), formatCommercialMoney(), formatStockShortfallPrompt(), FreightChargeInput (+7 more)
 
-### Community 66 - "Categories Cluster"
-Cohesion: 0.15
-Nodes (13): PREPROCESSING_VERSION, buildChunks(), ChunkDraft, ChunkEvidenceLink, contentHash(), hardSplit(), KIND_LABEL, ProjectionCapability (+5 more)
+### Community 90 - "Community 90"
+Cohesion: 0.16
+Nodes (10): inter, jetbrainsMono, metadata, plusJakarta, STRUCTURED_DATA, viewport, SmoothScrollProvider(), ThemeClassSynchronizer() (+2 more)
 
-### Community 67 - "Module 67 Cluster"
-Cohesion: 0.18
-Nodes (12): inter, jetbrainsMono, metadata, plusJakarta, RootLayout(), STRUCTURED_DATA, viewport, QueryProvider() (+4 more)
-
-### Community 68 - "Knowledge Api Contract Cluster"
-Cohesion: 0.15
-Nodes (15): 4. Three Compact Payload Examples, 5. Development Preview Switch & Walkthrough Verification, Frontend Knowledge API Adapter (client/lib/knowledge/api-adapter.ts), Example A: Import Run with Ambiguous Column & Evidence Reference, Example B: Honest Service vs. Explicit Zero vs. Unknown (`null`) Record, Example C: 409 Optimistic Concurrency Version Conflict Error, Production Backend Adapter Guardrail (isPreviewBuildAllowed), ProxiPilot Knowledge Center — Frontend-to-Backend API Contract (+7 more)
-
-### Community 69 - "Conversation.Contracts Cluster"
-Cohesion: 0.41
-Nodes (5): Requirement, TrustedScope, ClaimVerifierService, evRef(), formatMoney()
-
-### Community 70 - "Module 70 Cluster"
-Cohesion: 0.14
-Nodes (11): admin, app, conceptId, entityCount, evId, iterations, percentile(), srcId (+3 more)
-
-### Community 71 - "Route Cluster"
-Cohesion: 0.27
-Nodes (13): clientIp(), DELETE(), forwardProxy(), GET(), HEAD(), HOP_BY_HOP_REQUEST_HEADERS, HOP_BY_HOP_RESPONSE_HEADERS, OPTIONS() (+5 more)
-
-### Community 72 - "Readme Cluster"
-Cohesion: 0.14
-Nodes (11): Controlled OIDC Test Issuer (server/test/support/oidc-test-issuer.mjs), Audited Architecture Invariants & Deliberate Deferrals (Exact Vector Scan), End-to-End Upload-to-Retrieval Execution Trace (SKU M-42), Knowledge Services & 26 Workspace-Scoped API Routes, Local Verification Results (21/21 PG18 RLS Tests, 7/7 Semantic Queries, Unit & Builds), Upload -> Review -> Publish -> Search-Ready Generation Pipeline, 6 Release Gates & Operational Metrics (dead jobs, building lag), Operator Runbook: Diagnosing Stuck Imports & Job Backoff States (+3 more)
-
-### Community 73 - "Knowledge Api Contract Cluster"
-Cohesion: 0.15
-Nodes (11): Implemented Knowledge Contract Deltas (Body Revisions, Grant-PUT-Finalize, 6 Categories), Knowledge RBAC Capabilities (knowledge.read, knowledge.import, knowledge.publish), Migration Order & 0004_knowledge_ingestion Schema, 5-Layer Defence-in-Depth Tenant Isolation, PostgreSQL + Drizzle ORM + Fail-Closed RLS + Neon Realtime, OIDC PKCE + Global AccessPolicyGuard & Workspace Request Pipeline, SHA-256 Fragment-Token Workspace Invitations, Migration 0002_identity_authz & Legacy Subject Membership Handling (+3 more)
-
-### Community 74 - "Request Parser.Service Cluster"
-Cohesion: 0.35
-Nodes (8): extractDocumentRefs(), extractQuantity(), extractSkuRefs(), InventoryRegion, normalizeIdentifierCode(), computeGroupKey(), ParsedRfqLine, RfqParserService
-
-### Community 76 - "Readme Cluster"
-Cohesion: 0.18
-Nodes (11): 1. Google Cloud OAuth client, 2. Deploy the user pool, 3. Configure `server/.env` (never committed), Account linking, Cognito setup: email + password and Google sign-in, Amazon Cognito Setup Guide (Email/Password & Google Sign-In), Existing pools where email is an alias, Local testing without AWS (+3 more)
-
-### Community 77 - "Authz Env Cluster"
-Cohesion: 0.35
-Nodes (9): b64url(), RFC-5054, SRP_K, SRP_N, srpH(), srpPad(), srpPow(), srpVerifier() (+1 more)
-
-### Community 79 - "Businesstypepicker Cluster"
-Cohesion: 0.28
-Nodes (6): CARD_TITLE, ICONS, SHORT_BODY, BUSINESS_TYPE_PROFILES, BUSINESS_TYPES, isBusinessType()
-
-### Community 80 - "Pricing Config Cluster"
-Cohesion: 0.33
-Nodes (6): BillingCycle, PlanFeatureItem, PROXIPILOT_PRICING_PLANS, WorkspaceTierPlan, PricingSection(), renderPlanIcon()
-
-### Community 81 - "Receiving Tray Cluster"
-Cohesion: 0.39
-Nodes (9): Black Machined Flanged Ring Mounting Bracket, Blank White String-Tied Part Inspection Hang Tags, Knurled Brass Threaded Right-Angle Elbow Fitting, Coiled Black Industrial Sensor Cable with Circular Metal Connector, Machine Shop Workbench with Parts Bins, Hardware, and Bench Vise, Wood-Framed Metal-Lined Parts Receiving Tray, Industrial Parts Receiving, Tagging, and Intake Workflow Stage, Receiving Tray Workflow Photograph (Industrial Shop Parts Intake) (+1 more)
-
-### Community 82 - "Readme Cluster"
-Cohesion: 0.25
-Nodes (7): No Auto-Merge by Email Policy (Pre-Sign-Up AdminLinkProviderForUser), Google Federated OAuth (Authorization Code + PKCE), Server-Side HttpOnly Session & Immediate Cognito Token Revocation, SRP Email + Password Authentication (USER_SRP_AUTH), Cognito CloudFormation User Pool Template (infra/cognito/user-pool.yaml), Cognito Alias Username Mode (COGNITO_USERNAME_MODE), Cognito Password Endpoints, Google OIDC & Provider Settings
-
-### Community 83 - "Module 83 Cluster"
+### Community 91 - "Community 91"
 Cohesion: 0.22
-Nodes (5): distMigrationsFolder, envPath, srcMigrationsFolder, installDnsFallback(), storageRoot
+Nodes (9): ACTIONS, EvidenceInspectorModal(), AuditEventView, BY_CODE, BY_STATUS, describeApiError(), isPermanentApiError(), retryAfterSeconds() (+1 more)
 
-### Community 85 - "Rfq Intake Cluster"
+### Community 92 - "Community 92"
+Cohesion: 0.25
+Nodes (5): countPdfPages(), getBundledFontFaceCss(), PdfRenderOptions, PdfRenderResult, PdfService
+
+### Community 93 - "Community 93"
+Cohesion: 0.27
+Nodes (12): clientIp(), DELETE(), forwardProxy(), GET(), HEAD(), HOP_BY_HOP_REQUEST_HEADERS, HOP_BY_HOP_RESPONSE_HEADERS, OPTIONS() (+4 more)
+
+### Community 94 - "Community 94"
+Cohesion: 0.21
+Nodes (9): Reasoning(), ReasoningProps, ShimmerText(), ShimmerTextProps, AgentToolCallItem, ToolCallCard(), ToolCallCardProps, Badge() (+1 more)
+
+### Community 95 - "Community 95"
+Cohesion: 0.18
+Nodes (11): draftsEqual(), QUICK_CURRENCIES, QUICK_SLAB_PCTS, QUICK_THRESHOLDS, SMART_PRESETS, SmartTaxPreset, TaxCenterView(), TaxFormDraft (+3 more)
+
+### Community 96 - "Community 96"
+Cohesion: 0.23
+Nodes (10): PINO_REDACT_CONFIG, getTelemetryStatus(), initTelemetry(), injectTraceCarrier(), recordGetter, recordSetter, shutdownTelemetry(), withExtractedTraceContext() (+2 more)
+
+### Community 99 - "Community 99"
+Cohesion: 0.18
+Nodes (8): HeroSection(), PostHeroWorkspace(), FooterLinkItem, LEGAL_COMPLIANCE_LINKS, PRODUCT_LINKS, RESOURCE_COMPANY_LINKS, SiteFooter(), SOLUTION_SEO_LINKS
+
+### Community 100 - "Community 100"
+Cohesion: 0.17
+Nodes (10): { chromium }, clientDir, __dirname, esbuild, pageErrors, repoRoot, requestLog, server (+2 more)
+
+### Community 101 - "Community 101"
+Cohesion: 0.22
+Nodes (8): ScheduleChatBlocks(), ScheduleChatCardCallbacks, ScheduleClarificationCard(), ScheduleConflictCard(), SchedulePresentationBlock, ScheduleProposalCard(), ScheduleReceiptCard(), PresentationBlock
+
+### Community 102 - "Community 102"
+Cohesion: 0.27
+Nodes (9): ACTIONABLE_MILESTONE_ROLES, classifyRole(), DocumentDateRole, DocumentMilestoneExtractionResult, extractDocumentMilestones(), ExtractedDocumentMilestone, makeFingerprint(), MONTH_MAP (+1 more)
+
+### Community 103 - "Community 103"
 Cohesion: 0.39
-Nodes (8): Sunlit Stone Drafting Desk, Black Mechanical Pen, and Wooden Shelf, RFQ Intake Hero Visual (rfq-intake.jpg), Impeller Shaft and A-A Section Mechanical Engineering Drawings, Printed Request for Quotation Document (Project Omega-7), Project Omega-7 Turbomachinery Engineering Subject, Paper-to-Digital Industrial RFQ Intake and Schematic Review, RFQ Line-Item Specification Table (Item #, Description, Qty, Part Number, Specifications), Digital Tablet CAD Assembly Schematic Viewer (Project Omega-7)
+Nodes (8): ENTITY_COUNT, main(), makeSparseClusterVector(), measureLatencies(), percentile(), runExplain(), TENANT2_ENTITIES, VECTOR_COUNT
 
-### Community 86 - "Actuator 24V Cluster"
-Cohesion: 0.43
-Nodes (8): Daylit Stone Countertop and Light Oak Cabinetry Showcase Setting, Brushed Metal Cylindrical Actuator Housing, Keyed Cylindrical Precision Drive Shaft with Center Bore, Square Black-Anodized Mounting Flange with Four Corner Holes and Eight Socket-Head Screws, 24V Rotary Actuator Product Photograph (actuator-24v.jpg), Rear Knurled Circular Electrical Connector and Secondary Pin Port, 24V Industrial Rotary Actuator / Servo Gearmotor Component, Workflow UI Hardware Showcase Product Image
+### Community 104 - "Community 104"
+Cohesion: 0.36
+Nodes (5): BillingCycle, PlanFeatureItem, PROXIPILOT_PRICING_PLANS, WorkspaceTierPlan, PricingSection()
 
-### Community 87 - "Knowledge Api Contract Cluster"
-Cohesion: 0.29
-Nodes (7): Safe API Error Descriptor (lib/api/errors.ts#describeApiError), EvidenceReference Provenance Locator, Mixed RFQ Batch Line Reconciliation Invariant, Screen-to-Endpoint Mapping & Knowledge Status Operations, Knowledge Center REST API (/api/v1/workspaces/:workspaceId/knowledge), Operator Runbook: Publication Recovery & Transactional Source Deletion, Operator Runbook: Idempotent Job Replay & Content-Hash Reindex
+### Community 105 - "Community 105"
+Cohesion: 0.25
+Nodes (7): author, description, license, name, private, type, version
 
-### Community 88 - "Quote Pdf Cluster"
-Cohesion: 0.33
-Nodes (6): 3.0 Commercial Quotation Pricing Table, Editorial Desk and Hardware Scene, Quote PDF Hero Image (quote-pdf.jpg), 1.0 Project Overview Section, Global Partnerships Q4 Commercial Proposal Document, 2.0 Scope of Work Section
-
-### Community 89 - "Neon Cluster"
-Cohesion: 0.38
-Nodes (5): dependencies, @neon/config@^1.14.17, @neon/env@^2.1.20, @neon/config, @neon/env
-
-### Community 90 - "Tsconfig.Build Cluster"
-Cohesion: 0.29
-Nodes (6): ./tsconfig.json, compilerOptions, rootDir, exclude, extends, include
-
-### Community 91 - "Nest Cli Cluster"
+### Community 107 - "Community 107"
 Cohesion: 0.29
 Nodes (6): collection, compilerOptions, assets, deleteOutDir, $schema, sourceRoot
 
-### Community 92 - ".Oxlintrc Cluster"
+### Community 108 - "Community 108"
 Cohesion: 0.29
 Nodes (6): env, node, rules, typescript/no-explicit-any, typescript/no-floating-promises, $schema
 
-### Community 93 - "Readme Cluster"
-Cohesion: 0.38
-Nodes (7): AiProviderContract & Hybrid Exact/FTS/pgvector Retrieval, Document Parsing, Pluggable OCR & Playwright PDF Rendering, NestJS + Fastify HTTP API (server/src/main.ts, server/src/app.setup.ts), Next.js Same-Origin /api/v1 Proxy (client/app/api/v1/[...path]/route.ts), BullMQ Queue, Transactional Outbox & Worker (OutboxRelayService, worker.ts), S3 Private Storage & Presigner (server/src/infrastructure/storage/), OpenTelemetry NodeSDK & NestJS Observe Telemetry
-
-### Community 94 - "Knowledge Api Contract Cluster"
-Cohesion: 0.33
-Nodes (5): CommercialValueState (numeric vs explicit zero vs unknown/null), TaxClassificationState (taxable_verified, zero_rated, exempt, pending_finance_verification), Knowledge Domain Module (modules/knowledge/domain/*), Devanagari Romanization, Attribute Key Uniqueness, Chunk Sizing & Deferred Visibility, Indian Money, Quantity & Local Calendar Parsing Rules (domain/values.ts)
-
-### Community 95 - "Schema Cluster"
+### Community 109 - "Community 109"
 Cohesion: 0.33
 Nodes (5): components, $defs, operations, paths, webhooks
 
-### Community 96 - "Package Cluster"
-Cohesion: 0.33
-Nodes (6): scripts, build, dev, gen:api-types, lint, start
-
-### Community 97 - "Actuator 48V Cluster"
-Cohesion: 0.40
-Nodes (6): Rear Flange-Mounted Circular Multi-Pin Industrial Power and Signal Connector, Black Anodized Finned Stator Housing with Brushed Bronze Central Band, Machined Hollow-Bore Output Flange with Keyway Slot and Six-Bolt Mounting Ring, Studio Product Photo: 48V Robotic Rotary Actuator on Neutral Stone Backdrop (actuator-48v.jpg), 48V Cylindrical Electromechanical Robotic Rotary Actuator, Workflow UI Hardware Showcase Visual Asset (48V Robotics Actuator)
-
-### Community 98 - "Proxipilot Logo Cluster"
+### Community 110 - "Community 110"
 Cohesion: 0.47
-Nodes (5): ProxiPilot Brand Identity Mark, ProxiPilot Brand Logo (Minimalist Folded Upward-Right Arrow PNG), Client Public Web Application Logo Asset, Violet-to-Royal-Blue-to-Cyan Diagonal Gradient Palette on Transparent Background, Curved Upward-Right Folded Arrow & Paper-Plane Wing Motif
+Nodes (5): assertPrivacyAndDeduplication(), DATASET_PATH, exportSftJsonl(), main(), PII_PATTERNS
 
-### Community 99 - "Android Chrome 512X512 Cluster"
+### Community 111 - "Community 111"
+Cohesion: 0.33
+Nodes (4): t0, t1, texts, v
+
+### Community 112 - "Community 112"
+Cohesion: 0.73
+Nodes (4): isUsableSlug(), normalizeSlug(), RESERVED_SLUGS, slugCandidates()
+
+### Community 113 - "Community 113"
+Cohesion: 0.33
+Nodes (5): compilerOptions, rootDir, exclude, extends, include
+
+### Community 114 - "Community 114"
 Cohesion: 0.40
-Nodes (5): Android Chrome 512x512 App Icon (client/public/android-chrome-512x512.png), PWA and Android Chrome Home Screen Launcher Icon Asset (512x512), Folded Upward-Right Trajectory Arrow Logo Mark, Upward Momentum, Launch, and Forward Trajectory Symbolism, Purple-Indigo-Royal-Blue-to-Cyan Gradient Styling with Vertical Fold Crease
+Nodes (4): c, d, u, u2
 
-### Community 100 - "Apple Touch Icon Cluster"
+### Community 115 - "Community 115"
 Cohesion: 0.50
-Nodes (5): apple-touch-icon.png (Client App Brand Icon), Stylized Folded Curved Upward-Right Arrow Logo Mark, iOS / Web App Home Screen Touch Icon Asset, Forward Momentum and Upward Growth Trajectory Motif, Violet-to-Royal-Blue-to-Cyan Gradient with Indigo Fold Shadow
-
-### Community 101 - "Android Chrome 192X192 Cluster"
-Cohesion: 0.40
-Nodes (4): Android Chrome 192x192 Brand Logo Icon (android-chrome-192x192.png), Upward-Right Curved Folded Ribbon Arrow Mark on Transparent Background, Violet-to-Indigo-to-Cyan Diagonal Gradient with Folded Facet Shading, Android Chrome 192x192 PWA Home Screen and Web Manifest Favicon Asset
-
-### Community 102 - "Favicon 32X32 Cluster"
-Cohesion: 0.50
-Nodes (5): Favicon 32x32 Brand Logo Icon (Purple-to-Cyan Curved Upward Arrow), 32x32 Client Web App Browser Favicon Asset, Curved Upward-Right Arrow Swoosh Geometric Mark, Violet-Purple to Bright-Cyan Diagonal Color Gradient, Upward Trajectory and Forward Momentum Brand Symbolism
-
-### Community 103 - "Product Sku Cluster"
-Cohesion: 0.50
-Nodes (5): Anodized Black Motor Housing and Multi-Pin Connector, Machined Aluminum Mounting Flange and Keyed Threaded Shaft, Product SKU Hero Photograph, Industrial Servo Motor and Gearbox Assembly, Minimalist Cylindrical Studio Pedestal Presentation
-
-### Community 104 - "Thumb Inbox Digest Cluster"
-Cohesion: 0.50
-Nodes (5): AI Inbox Digest Feature Metaphor, Floating Purple-to-Coral Gradient 3D Sphere with Centered White Four-Point Sparkle Icon, Isometric Translucent Smoked-Glass Inbox Tray with Rounded Corners and Front U-Notch Cutout, Inbox Digest Hero Thumbnail (3D Glass Inbox Tray with AI Sparkle Orb on Warm Cream Background), Square Hero UI Card Thumbnail Aesthetic (Soft Cream Backdrop and 3D Glassmorphism)
-
-### Community 105 - "Thumb Quote Doc Cluster"
-Cohesion: 0.60
-Nodes (5): Approved Quote Document UI Concept, Green Circular Checkmark Verification Badge, 3D Document Card with Purple Header and Grey Text Bars, Lavender to Coral Pastel Gradient Backdrop, Hero Quote Document Thumbnail
-
-### Community 106 - "Window Cluster"
-Cohesion: 0.50
-Nodes (5): Browser or Application Window UI Metaphor, Static Client Public UI Icon Asset, Window Control Dots (Three 0.75-Radius Circles at Top-Left), Window Frame Outline (16x14 Even-Odd Path with Rounded Bottom Corners), Window UI Icon (16x16 #666 Gray SVG)
-
-### Community 107 - "Agents Cluster"
-Cohesion: 0.40
-Nodes (5): Server AGENTS.md, Nest first-party packages list, npx @nestjs/observe link (OBSERVE_APP_KEY), Observe MCP server, Server CLAUDE.md
-
-### Community 108 - "Knowledge Api Contract Cluster"
-Cohesion: 0.50
-Nodes (4): CSRF Mutating Request Helper (client/lib/api/client.ts#requestJson), Security, Tenancy & Auth Boundaries, Workspace Members & Audit Events UI (TeamMemberList.tsx), WorkspaceAccessContext Session Authentication
-
-### Community 110 - "Android Chrome 192X192 Cluster"
-Cohesion: 0.50
-Nodes (4): Android Chrome 192x192 App Icon (android-chrome-192x192.png), Upward Growth and Forward Trajectory Brand Motif, PWA and Android Chrome Home Screen Launcher Icon (192x192), Folded Curved Upward-Right Arrow Logo Mark (Purple-to-Blue-to-Cyan Gradient)
-
-### Community 111 - "Favicon 32X32 Cluster"
-Cohesion: 0.50
-Nodes (3): 32x32 Web Browser Favicon UI Asset, Favicon 32x32 Icon (Purple-to-Cyan Curved Upward-Right Arrow), Curved Upward-Right Arrow Brand Mark (Deep Purple to Royal Blue to Cyan Gradient on Transparent Background)
-
-### Community 112 - "Android Chrome 512X512 Cluster"
-Cohesion: 0.83
-Nodes (3): android-chrome-512x512.png (512x512 Brand Logo and Favicon Icon), Stylized Curved-Shaft Upward-Right Folded Arrow Mark, Violet-Indigo to Royal-Blue-Cyan Gradient Palette
-
-### Community 113 - "Apple Touch Icon Cluster"
-Cohesion: 0.50
-Nodes (3): Apple Touch Icon Brand Logo (Upward Gradient Arrow), iOS Apple Touch Icon and Web Favicon Asset, Upward Folded Arrow Visual Motif
-
-### Community 114 - "Client Rohan Deshmukh Cluster"
-Cohesion: 0.67
-Nodes (4): Client Avatar & Testimonial Portrait UI Asset, Modern Office Headshot Composition (Daylight, Shallow Depth of Field), client-rohan-deshmukh.jpg (Client Portrait Headshot), Rohan Deshmukh (Client Subject)
-
-### Community 115 - "Client Vikram Singhania Cluster"
-Cohesion: 0.67
-Nodes (3): Client Portrait: Vikram Singhania (client-vikram-singhania.jpg), Vikram Singhania, Studio Headshot Visuals: Smiling Male Subject, Dark Navy Collared Shirt, Light Gray Backdrop
-
-### Community 116 - "Thumb Sku Item Cluster"
-Cohesion: 0.50
-Nodes (4): Hero Section SKU Item Thumbnail UI Asset, SKU Item Hero Thumbnail (thumb-sku-item.jpg), Orthogonal Dual-Shaft CNC-Machined Metal Assembly, Right-Angle Gearbox / Rotary Actuator Component
-
-### Community 117 - "Next Cluster"
-Cohesion: 0.67
-Nodes (4): Client Frontend Static Public Logo Asset, Next.js Web Framework Brand Identity, Next.js Monochrome Wordmark Logo SVG (394x80 viewBox, #000 fill, transparent background), Two-Path Vector Typography (Uppercase NEXT + Baseline-Aligned .JS Glyphs)
-
-### Community 118 - "Favicon 16X16 Cluster"
-Cohesion: 0.67
-Nodes (3): Client Web Application 16x16 Browser Favicon Asset, Favicon 16x16 Icon (favicon-16x16.png): Purple-to-Cyan Upward-Right Arrow Mark, Stylized Upward-Right Winged Arrow Brand Mark (Violet-Blue-Cyan Gradient)
-
-### Community 119 - "Favicon 16X16 Cluster"
-Cohesion: 0.67
-Nodes (3): Stylized Upward-Right Winged Arrow Brand Motif (Violet-Blue-Cyan Gradient), 16x16 Browser Tab Favicon Asset (client/public), Favicon 16x16 PNG Icon (Purple-to-Cyan Diagonal Upward Arrow)
-
-### Community 120 - "File Cluster"
-Cohesion: 0.67
-Nodes (3): Static Document Icon Asset for Client UI, Folded-Corner Page and Three Text Bars (SVG Path), file.svg (16x16 Monochrome Document UI Icon)
-
-### Community 121 - "Client Ananya Kulkarni Cluster"
-Cohesion: 0.67
-Nodes (3): Ananya Kulkarni (Client Subject), Client Testimonial / Profile Avatar Asset, Client Portrait: Ananya Kulkarni (Corporate Studio Headshot)
-
-### Community 122 - "Client Arjun Mehta Cluster"
-Cohesion: 1.00
-Nodes (3): Arjun Mehta (Client Subject), Client Profile & Testimonial Headshot UI Asset, Client Portrait: Arjun Mehta (Square Studio Headshot of Smiling Man in Navy Blazer and Open-Collar White Dress Shirt on Off-White Backdrop)
-
-### Community 124 - "Client Priya Nair Cluster"
-Cohesion: 0.67
-Nodes (3): Client Profile Portrait UI Asset, Priya Nair Client Portrait Photograph, Priya Nair
-
-### Community 125 - "Avatar Sales Rep Cluster"
-Cohesion: 1.00
-Nodes (3): Sales Rep Avatar Portrait (Square Headshot of Smiling Woman with Dark Hair, Glasses, Charcoal Sweater, Soft-Focus Modern Office), Hero Section UI Avatar Asset, Sales Representative Persona
-
-### Community 126 - "Sales Lead Cluster"
-Cohesion: 1.00
-Nodes (3): Sales Lead Hero Portrait (sales-lead.jpg), Modern Glass-and-Wood Office Workspace, Sales Lead Persona
-
-### Community 127 - "Vercel Cluster"
-Cohesion: 1.00
-Nodes (3): Vercel Brand Identity Mark (Next.js Client Public Static Icon for Dark Surfaces), Vercel Logo SVG (client/public/vercel.svg, 1155x1000 viewBox), White Equilateral Triangle Vector Path (fill #fff, d="m577.3 0 577.4 1000H0z")
-
-## Ambiguous Edges - Review These
-- `Web workspace (React, Vite, MUI, TanStack Query)` → `Client Next.js app (create-next-app, app/page.tsx)`  [AMBIGUOUS]
-  client/README.md · relation: conceptually_related_to
+Nodes (3): dependencies, @neon/config, @neon/env
 
 ## Knowledge Gaps
-- **86 isolated node(s):** `./tsconfig.json`, `Nest first-party packages list`, `npx @nestjs/observe link (OBSERVE_APP_KEY)`, `Observe MCP server`, `Server CLAUDE.md` (+81 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 1007 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **867 isolated node(s):** `HOP_BY_HOP_REQUEST_HEADERS`, `HOP_BY_HOP_RESPONSE_HEADERS`, `metadata`, `metadata`, `metadata` (+862 more)
+  These have ≤1 connection - possible missing edges or undocumented components.
 - **22 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `next` connect `Page Cluster` to `Integrations & Schedule Pages`, `AI Chat Elements & Artifacts UI`, `Knowledge Answer Check & Provenance UI`, `Knowledge Upload & Import Review Pages`, `Workspace Diagnostics & Health UI`, `Workspace Audit Log & Team Management`, `Page Cluster`, `Page Cluster`, `Auth Data Cluster`, `Eslint.Config Cluster`, `Utils Cluster`, `Hero Data Cluster`, `How It Works Data Cluster`, `Page Cluster`, `Page Cluster`, `Page Cluster`, `Layout Cluster`, `Faqsection Cluster`, `Heroheader Cluster`, `Module 67 Cluster`, `Route Cluster`, `Next.Config Cluster`?**
-  _High betweenness centrality (0.224) - this node is a cross-community bridge._
-- **What connects `./tsconfig.json`, `Nest first-party packages list`, `npx @nestjs/observe link (OBSERVE_APP_KEY)` to the rest of the system?**
-  _86 weakly-connected nodes found - possible documentation gaps or missing edges._
-- **Should `Knowledge API Contract & Ingestion UI` be split into smaller, more focused modules?**
-  _Cohesion score 0.039992234517569406 - nodes in this community are weakly interconnected._
-- **Why does `@neon/realtime` connect `Utils Cluster` to `AWS S3, Textract & Fastify Plugins`, `Page Cluster`, `NestJS Request Context & App Wiring`, `Eslint.Config Cluster`?**
-  _High betweenness centrality (0.114) - this node is a cross-community bridge._
-- **Should `Postgres RLS & Tenant Context` be split into smaller, more focused modules?**
-  _Cohesion score 0.04961340206185567 - nodes in this community are weakly interconnected._
-- **Why does `@nestjs/common` connect `NestJS Request Context & App Wiring` to `Postgres RLS & Tenant Context`, `Multilingual Column Mapping Engine`, `Knowledge Storage & Database Core`, `Auth Security & Rate Throttling`, `AWS S3, Textract & Fastify Plugins`, `Access Policy Guard & RBAC`, `Fastify HTTP, Swagger & Throttler Layer`, `NestJS Testing & Database Harness`, `Conversations, Attachments & API Errors`, `BullMQ Background Workers & Queues`, `Channel Adapter Cluster`, `Transliterate Cluster`, `Package Cluster`, `Package Cluster`, `Channel Adapter Cluster`, `Package Cluster`, `Module 46 Cluster`, `Package Cluster`, `Package Cluster`, `Request Parser.Service Cluster`?**
-  _High betweenness centrality (0.090) - this node is a cross-community bridge._
-
-### Low-confidence Hints
-_AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._
-
-- **What is the exact relationship between `Web workspace (React, Vite, MUI, TanStack Query)` and `Client Next.js app (create-next-app, app/page.tsx)`?**
-  _Edge tagged AMBIGUOUS (relation: conceptually_related_to) - confidence is low._
+- **Why does `DatabaseService` connect `Community 13` to `Community 0`, `Community 1`, `Community 2`, `Community 9`, `Community 10`, `Community 16`, `Community 18`, `Community 19`, `Community 20`, `Community 21`, `Community 26`, `Community 27`, `Community 28`, `Community 30`, `Community 33`, `Community 34`, `Community 39`, `Community 40`, `Community 42`, `Community 46`, `Community 50`, `Community 51`, `Community 55`, `Community 58`, `Community 63`, `Community 70`, `Community 76`, `Community 77`, `Community 89`, `Community 98`?**
+  _High betweenness centrality (0.144) - this node is a cross-community bridge._
+- **Why does `react` connect `Community 5` to `Community 3`, `Community 6`, `Community 7`, `Community 14`, `Community 24`, `Community 25`, `Community 31`, `Community 32`, `Community 37`, `Community 41`, `Community 44`, `Community 47`, `Community 48`, `Community 59`, `Community 61`, `Community 62`, `Community 72`, `Community 81`, `Community 85`, `Community 90`, `Community 94`, `Community 95`, `Community 99`, `Community 101`, `Community 104`?**
+  _High betweenness centrality (0.093) - this node is a cross-community bridge._
+- **Why does `scripts` connect `Community 60` to `Community 105`?**
+  _High betweenness centrality (0.080) - this node is a cross-community bridge._
+- **What connects `HOP_BY_HOP_REQUEST_HEADERS`, `HOP_BY_HOP_RESPONSE_HEADERS`, `metadata` to the rest of the system?**
+  _867 weakly-connected nodes found - possible documentation gaps or missing edges._
+- **Should `Community 0` be split into smaller, more focused modules?**
+  _Cohesion score 0.04672057502246182 - nodes in this community are weakly interconnected._
+- **Should `Community 1` be split into smaller, more focused modules?**
+  _Cohesion score 0.05044736341138397 - nodes in this community are weakly interconnected._
+- **Should `Community 2` be split into smaller, more focused modules?**
+  _Cohesion score 0.1295880149812734 - nodes in this community are weakly interconnected._

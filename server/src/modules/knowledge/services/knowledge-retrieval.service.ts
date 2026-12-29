@@ -17,10 +17,12 @@
  *    leaking during index lag.
  */
 import { createHash } from 'node:crypto';
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { Decimal } from 'decimal.js';
 import { sql, type SQL } from 'drizzle-orm';
+import { SingleflightMap } from '../../../common/utils/resilience.js';
 import { AiService } from '../../../infrastructure/ai/ai.service.js';
+import { CacheService } from '../../../infrastructure/cache/cache.service.js';
 import { DatabaseService } from '../../../infrastructure/database/database.service.js';
 import {
   BUILTIN_MEASURES,
@@ -421,8 +423,10 @@ export class KnowledgeRetrievalService {
   private readonly logger = new Logger(KnowledgeRetrievalService.name);
   private readonly cache = new Map<string, CacheEntry<unknown>>();
   private readonly profileCache = new Map<string, CacheEntry<WorkspaceKnowledgeProfile>>();
+  private readonly profileInFlight = new SingleflightMap<WorkspaceKnowledgeProfile>();
   private readonly inFlight = new Map<string, Promise<unknown>>();
   private readonly fingerprintCache = new Map<string, { fp: string; expiresAt: number }>();
+  private readonly fingerprintInFlight = new SingleflightMap<string>();
   private readonly workspaceEpoch = new Map<string, number>();
   private readonly cacheMaxEntries = 400;
   private readonly cacheTtlMs = 20_000;
@@ -433,6 +437,7 @@ export class KnowledgeRetrievalService {
     @Inject(DatabaseService) private readonly database: DatabaseService,
     @Inject(AiService) private readonly ai: AiService,
     @Inject(KnowledgeCapabilityService) private readonly capabilities: KnowledgeCapabilityService,
+    @Optional() @Inject(CacheService) private readonly redisCache?: CacheService,
   ) {}
 
   private run<T>(ws: string, fn: (tx: Tx) => Promise<T>) {
@@ -450,6 +455,8 @@ export class KnowledgeRetrievalService {
     for (const key of this.profileCache.keys()) {
       if (key.startsWith(prefix)) this.profileCache.delete(key);
     }
+    // Evict L2 Redis profile cache across all horizontal API replicas (non-blocking)
+    void this.redisCache?.del(`wkprof:v1:${ws}:buyer`, `wkprof:v1:${ws}:internal`).catch(() => undefined);
   }
 
   /**
@@ -469,11 +476,32 @@ export class KnowledgeRetrievalService {
       return cached.value;
     }
 
-    const projectionFilter = this.projectionChunkFilter(projection);
-    const visFilter = projection === 'buyer' ? sql`AND s.visibility <> 'internal_only'` : sql``;
-    const entVisFilter = projection === 'buyer' ? sql`AND e.visibility <> 'internal_only'` : sql``;
+    // Coalesce concurrent cache misses for the same workspace+projection into a single DB/Redis fetch
+    // so 500 simultaneous chats don't trigger 500 identical 7-query profile scans (thundering herd).
+    return this.profileInFlight.run(cacheKey, async () => {
+      const rechecked = this.profileCache.get(cacheKey);
+      if (rechecked && rechecked.expiresAt > Date.now()) {
+        return rechecked.value;
+      }
 
-    const profile = await this.run(ws, async (tx) => {
+      const redisKey = `wkprof:v1:${ws}:${projection}`;
+      if (this.redisCache) {
+        const l2 = await this.redisCache.getJson<WorkspaceKnowledgeProfile>(redisKey);
+        if (l2 && l2.workspaceId === ws && l2.projection === projection) {
+          if (this.profileCache.size >= 200) {
+            const oldest = this.profileCache.keys().next().value;
+            if (oldest) this.profileCache.delete(oldest);
+          }
+          this.profileCache.set(cacheKey, { expiresAt: Date.now() + this.profileTtlMs, value: l2 });
+          return l2;
+        }
+      }
+
+      const projectionFilter = this.projectionChunkFilter(projection);
+      const visFilter = projection === 'buyer' ? sql`AND s.visibility <> 'internal_only'` : sql``;
+      const entVisFilter = projection === 'buyer' ? sql`AND e.visibility <> 'internal_only'` : sql``;
+
+      const profile = await this.run(ws, async (tx) => {
       const [categories, catalogCategories, catalogTitleSample, sampleOfferings, brands, entityKinds, nonCatalogTitles] = await Promise.all([
         q<{ category_slug: string; source_count: number; entity_count: number; chunk_count: number }>(
           tx,
@@ -595,12 +623,16 @@ export class KnowledgeRetrievalService {
       };
     });
 
-    if (this.profileCache.size >= 200) {
-      const oldest = this.profileCache.keys().next().value;
-      if (oldest) this.profileCache.delete(oldest);
-    }
-    this.profileCache.set(cacheKey, { expiresAt: now + this.profileTtlMs, value: profile });
-    return profile;
+      if (this.profileCache.size >= 200) {
+        const oldest = this.profileCache.keys().next().value;
+        if (oldest) this.profileCache.delete(oldest);
+      }
+      this.profileCache.set(cacheKey, { expiresAt: Date.now() + this.profileTtlMs, value: profile });
+      if (this.redisCache) {
+        void this.redisCache.setJson(redisKey, profile, this.profileTtlMs);
+      }
+      return profile;
+    });
   }
 
   private async getWorkspaceRevisionFingerprint(ws: string): Promise<string> {
@@ -609,24 +641,30 @@ export class KnowledgeRetrievalService {
     if (cachedFp && cachedFp.expiresAt > now) {
       return cachedFp.fp;
     }
-    const epoch = this.workspaceEpoch.get(ws) ?? 0;
-    const fp = await this.run(ws, async (tx) => {
-      const row = await one<{ fp: string }>(
-        tx,
-        sql`SELECT concat_ws(':',
-              COALESCE((SELECT max(active_generation) FROM knowledge_sources WHERE workspace_id = ${ws} AND deleted_at IS NULL), 0),
-              COALESCE((SELECT max(extract(epoch from updated_at))::bigint FROM knowledge_sources WHERE workspace_id = ${ws} AND deleted_at IS NULL), 0),
-              COALESCE((SELECT max(extract(epoch from updated_at))::bigint FROM entity_capabilities WHERE workspace_id = ${ws} AND review_state = 'approved'), 0)
-            ) AS fp`,
-      );
-      return `${epoch}:${row?.fp ?? '0:0:0'}`;
+    return this.fingerprintInFlight.run(ws, async () => {
+      const rechecked = this.fingerprintCache.get(ws);
+      if (rechecked && rechecked.expiresAt > Date.now()) {
+        return rechecked.fp;
+      }
+      const epoch = this.workspaceEpoch.get(ws) ?? 0;
+      const fp = await this.run(ws, async (tx) => {
+        const row = await one<{ fp: string }>(
+          tx,
+          sql`SELECT concat_ws(':',
+                COALESCE((SELECT max(active_generation) FROM knowledge_sources WHERE workspace_id = ${ws} AND deleted_at IS NULL), 0),
+                COALESCE((SELECT max(extract(epoch from updated_at))::bigint FROM knowledge_sources WHERE workspace_id = ${ws} AND deleted_at IS NULL), 0),
+                COALESCE((SELECT max(extract(epoch from updated_at))::bigint FROM entity_capabilities WHERE workspace_id = ${ws} AND review_state = 'approved'), 0)
+              ) AS fp`,
+        );
+        return `${epoch}:${row?.fp ?? '0:0:0'}`;
+      });
+      if (this.fingerprintCache.size > 500) {
+        const first = this.fingerprintCache.keys().next().value;
+        if (first) this.fingerprintCache.delete(first);
+      }
+      this.fingerprintCache.set(ws, { fp, expiresAt: Date.now() + this.fingerprintTtlMs });
+      return fp;
     });
-    if (this.fingerprintCache.size > 500) {
-      const first = this.fingerprintCache.keys().next().value;
-      if (first) this.fingerprintCache.delete(first);
-    }
-    this.fingerprintCache.set(ws, { fp, expiresAt: now + this.fingerprintTtlMs });
-    return fp;
   }
 
   private async cached<T>(ws: string, projection: Projection, op: string, payload: unknown, loader: () => Promise<T>): Promise<T> {

@@ -4,6 +4,7 @@ import * as React from "react";
 import { HowItWorksSection } from "@/components/how-it-works/HowItWorksSection";
 import { type HowItWorksScenarioId } from "@/components/how-it-works/how-it-works-data";
 import { UseCasesSection } from "./UseCasesSection";
+import { DemoVideoSection } from "./DemoVideoSection";
 import { SampleWorkspacesSection } from "./SampleWorkspacesSection";
 import { CustomerReviewsSection } from "./CustomerReviewsSection";
 import { PricingSection } from "./PricingSection";
@@ -30,6 +31,7 @@ export function PostHeroWorkspace() {
         onSelectScenario={handleSelectScenario}
       />
       <UseCasesSection onExploreDraft={handleExploreDraft} />
+      <DemoVideoSection />
       <SampleWorkspacesSection />
       <CustomerReviewsSection stories={CLIENT_STORIES} />
       <PricingSection />

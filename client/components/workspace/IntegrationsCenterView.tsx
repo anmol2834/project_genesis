@@ -119,7 +119,7 @@ function IntegrationBrandLogo({ brand }: { brand: IntegrationBrandKey }) {
         </svg>
       );
     default:
-      return <Plug size={18} color="#1b4342" aria-hidden="true" />;
+      return <Plug size={18} color="#4361ee" aria-hidden="true" />;
   }
 }
 

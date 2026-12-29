@@ -194,7 +194,6 @@ export function HowItWorksSection({
   const [typedLength, setTypedLength] = React.useState(0);
   const [streamLength, setStreamLength] = React.useState(0);
   const [isAutoPlaying, setIsAutoPlaying] = React.useState(true);
-  const [isHovered, setIsHovered] = React.useState(false);
   const [traceDrawerOpen, setTraceDrawerOpen] = React.useState(false);
   const [copiedId, setCopiedId] = React.useState<HowItWorksScenarioId | null>(
     null
@@ -283,8 +282,8 @@ export function HowItWorksSection({
       return () => window.clearTimeout(tFinishStream);
     }
 
-    // phase === "ready": hold peacefully (~8s) unless paused or hovered
-    if (!isAutoPlaying || isHovered) {
+    // phase === "ready": hold peacefully (~8s) unless explicitly paused via the Pause button
+    if (!isAutoPlaying) {
       return undefined;
     }
 
@@ -312,7 +311,6 @@ export function HowItWorksSection({
     scenario.promptText.length,
     totalReplyChars,
     isAutoPlaying,
-    isHovered,
     activeScenarioId,
     onSelectScenario,
     prefersReducedMotion,
@@ -422,8 +420,6 @@ export function HowItWorksSection({
   const chatboxElement = (
     <AiChatContainer
       className={styles.darkNeonChat}
-      onMouseEnter={() => setIsHovered(true)}
-      onMouseLeave={() => setIsHovered(false)}
       role="region"
       aria-label="proxipilot live workflow chat visualization"
     >

@@ -133,6 +133,7 @@ export async function configureApp(app: NestFastifyApplication): Promise<void> {
 
   await app.register(fastifyCompress, {
     encodings: ['gzip', 'deflate', 'br'],
+    threshold: 1024,
   });
 
   await app.register(fastifyCookie, cookieSecret ? { secret: cookieSecret } : {});

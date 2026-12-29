@@ -78,9 +78,9 @@
   border-radius: 9999px;
   background: radial-gradient(
     circle,
-    rgba(134, 87, 255, 0.13) 0%,
-    rgba(134, 87, 255, 0.04) 42%,
-    rgba(134, 87, 255, 0) 72%
+    rgba(67, 97, 238, 0.14) 0%,
+    rgba(114, 9, 183, 0.06) 42%,
+    rgba(67, 97, 238, 0) 72%
   );
   pointer-events: none;
   z-index: map.get(t.$z-layers, "ambient");
@@ -95,9 +95,9 @@
   border-radius: 9999px;
   background: radial-gradient(
     circle,
-    rgba(242, 108, 59, 0.13) 0%,
-    rgba(244, 63, 114, 0.05) 45%,
-    rgba(242, 108, 59, 0) 74%
+    rgba(76, 201, 240, 0.16) 0%,
+    rgba(247, 37, 133, 0.06) 46%,
+    rgba(76, 201, 240, 0) 74%
   );
   pointer-events: none;
   z-index: map.get(t.$z-layers, "ambient");
@@ -634,17 +634,17 @@
   width: 24px;
   height: 24px;
   border-radius: 9999px;
-  background: linear-gradient(135deg, #f3ebff 0%, #ffe9e4 100%);
-  color: #7c3aed;
+  background: linear-gradient(135deg, rgba(67, 97, 238, 0.14) 0%, rgba(76, 201, 240, 0.2) 100%);
+  color: #3f37c9;
   flex-shrink: 0;
 
   :global([data-theme="dark"]) & {
     background: linear-gradient(
       135deg,
-      rgba(134, 87, 255, 0.28) 0%,
-      rgba(242, 108, 59, 0.24) 100%
+      rgba(67, 97, 238, 0.28) 0%,
+      rgba(76, 201, 240, 0.24) 100%
     );
-    color: #d4c4ff;
+    color: #4cc9f0;
   }
 }
 
@@ -665,7 +665,7 @@
   display: inline-flex;
   align-items: center;
   gap: 1.5px;
-  color: #e95a72;
+  color: #f72585;
 }
 
 .trustScore {
@@ -952,7 +952,7 @@
   background: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(134, 87, 255, 0.09) 50%,
+    rgba(67, 97, 238, 0.11) 50%,
     transparent 100%
   );
   animation: shimmerSweep 1.3s ease-in-out infinite;

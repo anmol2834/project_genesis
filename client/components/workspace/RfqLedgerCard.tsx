@@ -205,7 +205,7 @@ export function RfqLedgerCard({
               gap: "4px",
               padding: "4px 10px",
               borderRadius: "8px",
-              background: "#4f46e5",
+              background: "#4361ee",
               color: "#fff",
               textDecoration: "none",
               fontSize: "0.74rem",
@@ -306,8 +306,8 @@ export function RfqLedgerCard({
                           onClick={() => onInspectEvidence(evId)}
                           style={{
                             border: "none",
-                            background: "rgba(99,102,241,0.12)",
-                            color: "#4f46e5",
+                            background: "rgba(67, 97, 238, 0.12)",
+                            color: "#3f37c9",
                             borderRadius: "6px",
                             padding: "1px 6px",
                             fontSize: "0.68rem",

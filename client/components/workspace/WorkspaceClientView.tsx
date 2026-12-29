@@ -2124,8 +2124,8 @@ export function WorkspaceClientView({
                           width: "38px",
                           height: "38px",
                           borderRadius: "12px",
-                          background: "rgba(99, 102, 241, 0.14)",
-                          color: "#6366f1",
+                          background: "rgba(67, 97, 238, 0.14)",
+                          color: "#4361ee",
                           display: "inline-flex",
                           alignItems: "center",
                           justifyContent: "center",
@@ -2188,7 +2188,7 @@ export function WorkspaceClientView({
                               style={{
                                 fontSize: "0.72rem",
                                 fontWeight: 700,
-                                color: isMissing ? "#6366f1" : "#10b981",
+                                color: isMissing ? "#4361ee" : "#10b981",
                                 whiteSpace: "nowrap",
                               }}
                             >
@@ -2246,7 +2246,7 @@ export function WorkspaceClientView({
                           padding: "11px 14px",
                           borderRadius: "12px",
                           border: !hasSelectedTemplate
-                            ? "1.5px solid rgba(99, 102, 241, 0.45)"
+                            ? "1.5px solid rgba(67, 97, 238, 0.45)"
                             : "1px solid var(--border-subtle)",
                           background: "var(--surface-sheet-muted)",
                           textDecoration: "none",
@@ -2260,8 +2260,8 @@ export function WorkspaceClientView({
                                 width: "22px",
                                 height: "22px",
                                 borderRadius: "9999px",
-                                border: "1.5px solid #6366f1",
-                                color: "#6366f1",
+                                border: "1.5px solid #4361ee",
+                                color: "#4361ee",
                                 fontSize: "0.72rem",
                                 fontWeight: 700,
                                 display: "inline-flex",
@@ -2289,7 +2289,7 @@ export function WorkspaceClientView({
                           style={{
                             fontSize: "0.72rem",
                             fontWeight: 700,
-                            color: hasSelectedTemplate ? "#10b981" : "#6366f1",
+                            color: hasSelectedTemplate ? "#10b981" : "#4361ee",
                             whiteSpace: "nowrap",
                           }}
                         >

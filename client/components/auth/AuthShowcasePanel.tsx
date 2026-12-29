@@ -296,12 +296,12 @@ export function AuthShowcasePanel({
                         >
                           <stop
                             offset="0%"
-                            stopColor="#8657ff"
-                            stopOpacity="0.18"
+                            stopColor="#4361ee"
+                            stopOpacity="0.22"
                           />
                           <stop
                             offset="100%"
-                            stopColor="#8657ff"
+                            stopColor="#4cc9f0"
                             stopOpacity="0"
                           />
                         </linearGradient>
@@ -317,7 +317,7 @@ export function AuthShowcasePanel({
                       <motion.path
                         d={currentMode.secondaryPath}
                         fill="none"
-                        stroke="rgba(134, 87, 255, 0.28)"
+                        stroke="rgba(72, 149, 239, 0.34)"
                         strokeWidth="1.5"
                         initial={{ pathLength: shouldReduceMotion ? 1 : 0 }}
                         animate={{ pathLength: 1 }}
@@ -326,7 +326,7 @@ export function AuthShowcasePanel({
                       <motion.path
                         d={currentMode.primaryPath}
                         fill="none"
-                        stroke="#763af8"
+                        stroke="#4361ee"
                         strokeWidth="2.2"
                         strokeLinecap="round"
                         initial={{ pathLength: shouldReduceMotion ? 1 : 0 }}
@@ -341,7 +341,7 @@ export function AuthShowcasePanel({
                         cx="320"
                         cy={currentMode.endpointY}
                         r="3.5"
-                        fill="#763af8"
+                        fill="#f72585"
                         stroke="#ffffff"
                         strokeWidth="1.5"
                         initial={{ scale: 0, opacity: 0 }}

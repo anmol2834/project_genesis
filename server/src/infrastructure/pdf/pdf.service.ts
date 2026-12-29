@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Inject, Injectable, Logger, type OnApplicationBootstrap, type OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { type Browser, chromium } from 'playwright';
+import { AsyncSemaphore, BoundedLruCache, SingleflightMap } from '../../common/utils/resilience.js';
 
 let cachedLatinFontCss: string | null = null;
 let cachedDevanagariFontCss: string | null = null;
@@ -78,13 +80,24 @@ export class PdfService implements OnApplicationBootstrap, OnModuleDestroy {
   private browserLaunchPromise: Promise<Browser> | null = null;
   private rendersSinceLaunch = 0;
   private readonly maxRendersPerBrowser = 40;
-  private readonly maxConcurrentPages = 3;
-  private activePages = 0;
-  private readonly waitQueue: Array<() => void> = [];
+  private readonly maxConcurrentPages = 4;
+  // Bounded bulkhead prevents unbounded RAM growth / Chromium OOM under 10k concurrent PDF bursts
+  private readonly renderBulkhead = new AsyncSemaphore(4, 60, 'pdf-render');
+  private readonly pdfCache = new BoundedLruCache<PdfRenderResult>(40, 2 * 60_000);
+  private readonly pdfSingleflight = new SingleflightMap<PdfRenderResult>();
 
   constructor(
     @Inject(ConfigService) private readonly configService: ConfigService,
   ) {}
+
+  getMetrics() {
+    return {
+      bulkhead: this.renderBulkhead.metrics,
+      cacheSize: this.pdfCache.size,
+      inFlight: this.pdfSingleflight.size,
+      rendersSinceLaunch: this.rendersSinceLaunch,
+    };
+  }
 
   onApplicationBootstrap(): void {
     // Pre-warm headless Chromium asynchronously after boot so the VERY FIRST PDF render
@@ -104,31 +117,16 @@ export class PdfService implements OnApplicationBootstrap, OnModuleDestroy {
     timer.unref?.();
   }
 
-  private async acquireSlot(): Promise<void> {
-    if (this.activePages < this.maxConcurrentPages) {
-      this.activePages += 1;
-      return;
-    }
-    await new Promise<void>((resolveSlot) => {
-      this.waitQueue.push(() => {
-        this.activePages += 1;
-        resolveSlot();
-      });
-    });
-  }
-
-  private releaseSlot(): void {
-    this.activePages = Math.max(0, this.activePages - 1);
-    const next = this.waitQueue.shift();
-    if (next) next();
-  }
-
   private async getSupervisedBrowser(): Promise<{ browser: Browser; reused: boolean }> {
     if (this.browser && this.browser.isConnected() && this.rendersSinceLaunch < this.maxRendersPerBrowser) {
       return { browser: this.browser, reused: true };
     }
-    // Recycle browser after bounded renders if no active pages are using it
-    if (this.browser && this.rendersSinceLaunch >= this.maxRendersPerBrowser && this.activePages <= 1) {
+    // Recycle browser after bounded renders only when no other active pages are using it
+    if (
+      this.browser &&
+      this.rendersSinceLaunch >= this.maxRendersPerBrowser &&
+      this.renderBulkhead.metrics.active <= 1
+    ) {
       const stale = this.browser;
       this.browser = null;
       this.rendersSinceLaunch = 0;
@@ -200,57 +198,81 @@ export class PdfService implements OnApplicationBootstrap, OnModuleDestroy {
 <body>${htmlBody}</body>
 </html>`;
 
-    await this.acquireSlot();
-    let context: Awaited<ReturnType<Browser['newContext']>> | null = null;
-    try {
-      const { browser, reused } = await this.getSupervisedBrowser();
-      this.rendersSinceLaunch += 1;
-
-      context = await browser.newContext({
-        javaScriptEnabled: false,
-        offline: true,
-        bypassCSP: false,
-      });
-
-      // Strict network denial: never allow external asset URLs, fonts, or remote scripts
-      await context.route('**/*', (route) => {
-        const url = route.request().url();
-        if (url.startsWith('data:') || url === 'about:blank') {
-          return route.continue();
-        }
-        return route.abort('blockedbyclient');
-      });
-
-      const page = await context.newPage();
-      page.setDefaultTimeout(timeoutMs);
-      await page.setContent(documentHtml, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
-      // Wait for bundled Latin & Devanagari fonts to finish decoding (using CSS Font Loading API via setTimeout tick since JS is disabled)
-      const pdfBytes = await page.pdf({
-        format: options?.format ?? 'A4',
-        landscape: Boolean(options?.landscape),
-        printBackground: true,
-        displayHeaderFooter: Boolean(options?.displayHeaderFooter),
-        headerTemplate: options?.headerTemplate ?? '<div></div>',
-        footerTemplate: options?.footerTemplate ?? '<div></div>',
-        margin: options?.margin ?? { top: '14mm', right: '12mm', bottom: '15mm', left: '12mm' },
-      });
-
-      const pdf = Buffer.from(pdfBytes);
-      if (pdf.length < 100 || pdf.subarray(0, 5).toString('ascii') !== '%PDF-') {
-        throw new Error('Rendered PDF artifact failed signature validation.');
-      }
-      const pageCount = countPdfPages(pdf);
-      const renderMs = Date.now() - startedAt;
-      return { pdf, pageCount, renderMs, browserReused: reused };
-    } catch (error) {
-      this.logger.error({ err: error }, 'Playwright Chromium PDF render failed');
-      throw error;
-    } finally {
-      if (context) {
-        await context.close().catch(() => undefined);
-      }
-      this.releaseSlot();
+    const cacheKey = createHash('sha256')
+      .update(
+        JSON.stringify({
+          html: htmlBody,
+          format: options?.format ?? 'A4',
+          landscape: Boolean(options?.landscape),
+          displayHeaderFooter: Boolean(options?.displayHeaderFooter),
+          headerTemplate: options?.headerTemplate ?? '',
+          footerTemplate: options?.footerTemplate ?? '',
+          margin: options?.margin ?? null,
+        }),
+      )
+      .digest('hex');
+    const cached = this.pdfCache.get(cacheKey);
+    if (cached) {
+      return { ...cached, renderMs: 0, browserReused: true };
     }
+
+    return this.pdfSingleflight.run(cacheKey, () =>
+      this.renderBulkhead.run(
+        async () => {
+          let context: Awaited<ReturnType<Browser['newContext']>> | null = null;
+          try {
+            const { browser, reused } = await this.getSupervisedBrowser();
+            this.rendersSinceLaunch += 1;
+
+            context = await browser.newContext({
+              javaScriptEnabled: false,
+              offline: true,
+              bypassCSP: false,
+            });
+
+            // Strict network denial: never allow external asset URLs, fonts, or remote scripts
+            await context.route('**/*', (route) => {
+              const url = route.request().url();
+              if (url.startsWith('data:') || url === 'about:blank') {
+                return route.continue();
+              }
+              return route.abort('blockedbyclient');
+            });
+
+            const page = await context.newPage();
+            page.setDefaultTimeout(timeoutMs);
+            await page.setContent(documentHtml, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+            const pdfBytes = await page.pdf({
+              format: options?.format ?? 'A4',
+              landscape: Boolean(options?.landscape),
+              printBackground: true,
+              displayHeaderFooter: Boolean(options?.displayHeaderFooter),
+              headerTemplate: options?.headerTemplate ?? '<div></div>',
+              footerTemplate: options?.footerTemplate ?? '<div></div>',
+              margin: options?.margin ?? { top: '14mm', right: '12mm', bottom: '15mm', left: '12mm' },
+            });
+
+            const pdf = Buffer.from(pdfBytes);
+            if (pdf.length < 100 || pdf.subarray(0, 5).toString('ascii') !== '%PDF-') {
+              throw new Error('Rendered PDF artifact failed signature validation.');
+            }
+            const pageCount = countPdfPages(pdf);
+            const renderMs = Date.now() - startedAt;
+            const result: PdfRenderResult = { pdf, pageCount, renderMs, browserReused: reused };
+            this.pdfCache.set(cacheKey, result);
+            return result;
+          } catch (error) {
+            this.logger.error({ err: error }, 'Playwright Chromium PDF render failed');
+            throw error;
+          } finally {
+            if (context) {
+              await context.close().catch(() => undefined);
+            }
+          }
+        },
+        { timeoutMs: Math.min(timeoutMs, 15_000) },
+      ),
+    );
   }
 
   /** Renders the first page of HTML to PNG (used for QA visual inspection & contact sheets). */
@@ -269,29 +291,32 @@ export class PdfService implements OnApplicationBootstrap, OnModuleDestroy {
 <body>${htmlBody}</body>
 </html>`;
 
-    await this.acquireSlot();
-    let context: Awaited<ReturnType<Browser['newContext']>> | null = null;
-    try {
-      const { browser } = await this.getSupervisedBrowser();
-      context = await browser.newContext({
-        javaScriptEnabled: false,
-        offline: true,
-        viewport: options?.landscape ? { width: 1123, height: 794 } : { width: 794, height: 1123 },
-        deviceScaleFactor: 1.5,
-      });
-      await context.route('**/*', (route) => {
-        const url = route.request().url();
-        if (url.startsWith('data:') || url === 'about:blank') return route.continue();
-        return route.abort('blockedbyclient');
-      });
-      const page = await context.newPage();
-      await page.setContent(documentHtml, { waitUntil: 'load', timeout: 20_000 });
-      const png = await page.screenshot({ fullPage: false, type: 'png' });
-      return Buffer.from(png);
-    } finally {
-      if (context) await context.close().catch(() => undefined);
-      this.releaseSlot();
-    }
+    return this.renderBulkhead.run(
+      async () => {
+        let context: Awaited<ReturnType<Browser['newContext']>> | null = null;
+        try {
+          const { browser } = await this.getSupervisedBrowser();
+          context = await browser.newContext({
+            javaScriptEnabled: false,
+            offline: true,
+            viewport: options?.landscape ? { width: 1123, height: 794 } : { width: 794, height: 1123 },
+            deviceScaleFactor: 1.5,
+          });
+          await context.route('**/*', (route) => {
+            const url = route.request().url();
+            if (url.startsWith('data:') || url === 'about:blank') return route.continue();
+            return route.abort('blockedbyclient');
+          });
+          const page = await context.newPage();
+          await page.setContent(documentHtml, { waitUntil: 'load', timeout: 20_000 });
+          const png = await page.screenshot({ fullPage: false, type: 'png' });
+          return Buffer.from(png);
+        } finally {
+          if (context) await context.close().catch(() => undefined);
+        }
+      },
+      { timeoutMs: 15_000 },
+    );
   }
 
   async onModuleDestroy(): Promise<void> {

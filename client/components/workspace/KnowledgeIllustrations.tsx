@@ -23,17 +23,19 @@ export function KnowledgeHeroIllustration() {
     >
       <defs>
         <linearGradient id="kgOrbGlow" x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stopColor="#6366f1" stopOpacity="0.24" />
-          <stop offset="55%" stopColor="#ec4899" stopOpacity="0.18" />
-          <stop offset="100%" stopColor="#f59e0b" stopOpacity="0.14" />
+          <stop offset="0%" stopColor="#4cc9f0" stopOpacity="0.26" />
+          <stop offset="52%" stopColor="#4361ee" stopOpacity="0.2" />
+          <stop offset="100%" stopColor="#f72585" stopOpacity="0.18" />
         </linearGradient>
         <linearGradient id="kgPrimaryGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stopColor="#6366f1" />
-          <stop offset="100%" stopColor="#a855f7" />
+          <stop offset="0%" stopColor="#3a0ca3" />
+          <stop offset="55%" stopColor="#4361ee" />
+          <stop offset="100%" stopColor="#4cc9f0" />
         </linearGradient>
         <linearGradient id="kgWarmGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stopColor="#f97316" />
-          <stop offset="100%" stopColor="#ec4899" />
+          <stop offset="0%" stopColor="#7209b7" />
+          <stop offset="50%" stopColor="#b5179e" />
+          <stop offset="100%" stopColor="#f72585" />
         </linearGradient>
       </defs>
 
@@ -43,24 +45,24 @@ export function KnowledgeHeroIllustration() {
       {/* Dashed vector neural links */}
       <path
         d="M72 68 C115 44, 150 96, 174 88"
-        stroke="#8b5cf6"
+        stroke="#4361ee"
         strokeWidth="1.5"
         strokeDasharray="4 4"
-        strokeOpacity="0.55"
+        strokeOpacity="0.58"
       />
       <path
         d="M242 54 C218 76, 194 74, 174 88"
-        stroke="#ec4899"
+        stroke="#f72585"
         strokeWidth="1.5"
         strokeDasharray="4 4"
-        strokeOpacity="0.55"
+        strokeOpacity="0.58"
       />
       <path
         d="M174 128 C196 154, 224 152, 248 136"
-        stroke="#10b981"
+        stroke="#4cc9f0"
         strokeWidth="1.5"
         strokeDasharray="4 4"
-        strokeOpacity="0.6"
+        strokeOpacity="0.68"
       />
 
       {/* Back stacked spreadsheet sheet */}
@@ -74,7 +76,7 @@ export function KnowledgeHeroIllustration() {
         stroke="var(--border-default, rgba(15,23,42,0.12))"
         strokeWidth="1.2"
       />
-      <rect x="64" y="52" width="54" height="8" rx="4" fill="#6366f1" fillOpacity="0.25" />
+      <rect x="64" y="52" width="54" height="8" rx="4" fill="#4361ee" fillOpacity="0.28" />
       <rect x="64" y="68" width="114" height="10" rx="4" fill="var(--surface-sheet-muted, #f1f5f9)" />
       <rect x="64" y="84" width="92" height="10" rx="4" fill="var(--surface-sheet-muted, #f1f5f9)" />
       <rect x="64" y="100" width="106" height="10" rx="4" fill="var(--surface-sheet-muted, #f1f5f9)" />
@@ -102,9 +104,9 @@ export function KnowledgeHeroIllustration() {
       <rect x="160" y="96" width="46" height="6" rx="3" fill="var(--text-tertiary, #64748b)" fillOpacity="0.45" />
 
       {/* Mini bar spectrum */}
-      <rect x="120" y="124" width="18" height="28" rx="5" fill="#6366f1" fillOpacity="0.22" />
-      <rect x="144" y="116" width="18" height="36" rx="5" fill="#8b5cf6" fillOpacity="0.45" />
-      <rect x="168" y="128" width="18" height="24" rx="5" fill="#ec4899" fillOpacity="0.45" />
+      <rect x="120" y="124" width="18" height="28" rx="5" fill="#4cc9f0" fillOpacity="0.45" />
+      <rect x="144" y="116" width="18" height="36" rx="5" fill="#4361ee" fillOpacity="0.55" />
+      <rect x="168" y="128" width="18" height="24" rx="5" fill="#f72585" fillOpacity="0.55" />
       <rect x="192" y="110" width="18" height="42" rx="5" fill="url(#kgPrimaryGrad)" />
 
       {/* Top-right floating Coupon & Offer Pill */}
@@ -123,7 +125,7 @@ export function KnowledgeHeroIllustration() {
       <circle cx="226" cy="52" r="2.2" fill="#ffffff" />
       <path d="M225 41 L217 53" stroke="#ffffff" strokeWidth="1.8" strokeLinecap="round" />
       <rect x="242" y="38" width="42" height="7" rx="3.5" fill="var(--text-primary, #0f172a)" fillOpacity="0.8" />
-      <rect x="242" y="49" width="30" height="5" rx="2.5" fill="#f97316" fillOpacity="0.7" />
+      <rect x="242" y="49" width="30" height="5" rx="2.5" fill="#f72585" fillOpacity="0.72" />
 
       {/* Bottom-right floating Policy Shield Card */}
       <rect
@@ -136,7 +138,7 @@ export function KnowledgeHeroIllustration() {
         stroke="var(--border-default, rgba(15,23,42,0.12))"
         strokeWidth="1.2"
       />
-      <circle cx="228" cy="154" r="12" fill="#0ea5e9" fillOpacity="0.18" />
+      <circle cx="228" cy="154" r="12" fill="#4cc9f0" fillOpacity="0.24" />
       <path
         d="M228 147 L234 149.8 V154.2 C234 157.8 231.4 160.8 228 161.8 C224.6 160.8 222 157.8 222 154.2 V149.8 L228 147 Z"
         fill="#0ea5e9"

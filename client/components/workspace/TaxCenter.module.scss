@@ -634,8 +634,8 @@
   transition: border-color 0.16s ease, box-shadow 0.16s ease;
 
   &:focus-within {
-    border-color: var(--violet-500);
-    box-shadow: 0 0 0 3px rgba(124, 69, 250, 0.14);
+    border-color: var(--palette-blue);
+    box-shadow: 0 0 0 3px rgba(67, 97, 238, 0.16);
   }
 }
 
@@ -704,9 +704,9 @@
 }
 
 .segmentOptionActive {
-  border-color: var(--violet-500);
+  border-color: var(--palette-blue);
   background: var(--selected-violet-bg);
-  box-shadow: 0 0 0 1px rgba(124, 69, 250, 0.22);
+  box-shadow: 0 0 0 1px rgba(67, 97, 238, 0.28);
 }
 
 .segmentTitle {
