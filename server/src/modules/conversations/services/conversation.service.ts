@@ -2251,22 +2251,41 @@ export class ConversationService {
               changeNotes.push(`buyer name → **${scopedPlan.buyerName}**`);
             }
 
+            const isWorkspaceAdmin =
+              scope.capabilities.includes('workspace.update') || scope.capabilities.includes('tax.manage');
+            const blockedAdminFields: string[] = [];
             const termsPatch: Record<string, unknown> = {};
             if (scopedPlan.paymentTerms) {
-              termsPatch.paymentTerms = scopedPlan.paymentTerms;
-              changeNotes.push(`payment terms → **${scopedPlan.paymentTerms}**`);
+              if (isWorkspaceAdmin) {
+                termsPatch.paymentTerms = scopedPlan.paymentTerms;
+                changeNotes.push(`payment terms → **${scopedPlan.paymentTerms}**`);
+              } else {
+                blockedAdminFields.push('Payment Terms');
+              }
             }
             if (typeof scopedPlan.validityDays === 'number' && scopedPlan.validityDays >= 1) {
-              termsPatch.validityDays = scopedPlan.validityDays;
-              changeNotes.push(`validity → **${scopedPlan.validityDays} days**`);
+              if (isWorkspaceAdmin) {
+                termsPatch.validityDays = scopedPlan.validityDays;
+                changeNotes.push(`validity → **${scopedPlan.validityDays} days**`);
+              } else {
+                blockedAdminFields.push('Quotation Validity');
+              }
             }
             if (scopedPlan.deliveryTerms) {
-              termsPatch.deliveryTerms = scopedPlan.deliveryTerms;
-              changeNotes.push(`delivery terms → **${scopedPlan.deliveryTerms}**`);
+              if (isWorkspaceAdmin) {
+                termsPatch.deliveryTerms = scopedPlan.deliveryTerms;
+                changeNotes.push(`delivery terms → **${scopedPlan.deliveryTerms}**`);
+              } else {
+                blockedAdminFields.push('Delivery Terms');
+              }
             }
             if (scopedPlan.warrantyTerms) {
-              termsPatch.warrantyTerms = scopedPlan.warrantyTerms;
-              changeNotes.push(`warranty → **${scopedPlan.warrantyTerms}**`);
+              if (isWorkspaceAdmin) {
+                termsPatch.warrantyTerms = scopedPlan.warrantyTerms;
+                changeNotes.push(`warranty → **${scopedPlan.warrantyTerms}**`);
+              } else {
+                blockedAdminFields.push('Warranty Terms');
+              }
             }
             if (scopedPlan.notes) {
               termsPatch.notes = scopedPlan.notes;
@@ -2354,6 +2373,41 @@ export class ConversationService {
               );
             }
 
+            // Support conversational additional charges (packaging, handling, installation, custom)
+            const msgCharges = parseCommercialMessage(ctx.message).facts.additionalCharges ?? [];
+            const existingAdditionalCharges = Array.isArray(
+              (targetRev.terms as { additionalCharges?: Array<{ id: string; category: string; label: string; amount: string; taxable?: boolean; taxRatePct?: number | null }> } | null)?.additionalCharges,
+            )
+              ? ((targetRev.terms as { additionalCharges: Array<{ id: string; category: 'shipping' | 'freight' | 'packaging' | 'handling' | 'installation' | 'custom'; label: string; amount: string; currency?: string | null; taxable?: boolean; taxRatePct?: number | null }> }).additionalCharges).map((c) => ({
+                  ...c,
+                  taxable: c.taxable ?? true,
+                }))
+              : [];
+            let nextAdditionalCharges:
+              | Array<{
+                  id: string;
+                  category: 'shipping' | 'freight' | 'packaging' | 'handling' | 'installation' | 'custom';
+                  label: string;
+                  amount: string;
+                  currency?: string | null;
+                  taxable: boolean;
+                  taxRatePct?: number | null;
+                }>
+              | undefined;
+            if (msgCharges.length > 0) {
+              const merged = [...existingAdditionalCharges];
+              for (const mc of msgCharges) {
+                const idx = merged.findIndex((c) => c.category === mc.category && c.label.toLowerCase() === mc.label.toLowerCase());
+                if (idx >= 0) {
+                  merged[idx] = { ...merged[idx], amount: mc.amount };
+                } else {
+                  merged.push({ ...mc, taxable: mc.taxable ?? true });
+                }
+                changeNotes.push(`${mc.label} → **${formatBriefMoney(mc.amount, mc.currency ?? targetRev.totals?.currency ?? 'INR')}**`);
+              }
+              nextAdditionalCharges = merged;
+            }
+
             const hasActualMutation =
               lineUpdates.length > 0 ||
               Boolean(orderDiscountPatch) ||
@@ -2362,22 +2416,38 @@ export class ConversationService {
               Object.keys(buyerDetailsPatch).length > 0 ||
               Object.keys(termsPatch).length > 0 ||
               Object.keys(docConfigPatch).length > 0 ||
-              Boolean(freightPatch);
+              Boolean(freightPatch) ||
+              Boolean(nextAdditionalCharges);
 
             const updated = hasActualMutation
-              ? await this.quotations.patchReview(ws, scope.actorId, scope.effectiveAudience, targetRev.id, {
-                  expectedRevision: targetRev.revision,
-                  audience: scope.effectiveAudience,
-                  ...(scopedPlan.buyerName ? { buyerName: scopedPlan.buyerName } : {}),
-                  ...(lineUpdates.length > 0 ? { lineUpdates } : {}),
-                  ...(orderDiscountPatch ? { orderDiscount: orderDiscountPatch } : {}),
-                  ...(freightPatch ? { freightCharge: freightPatch } : {}),
-                  ...(addLines ? { addLines } : {}),
-                  ...(Object.keys(buyerDetailsPatch).length > 0 ? { buyerDetails: buyerDetailsPatch } : {}),
-                  ...(Object.keys(termsPatch).length > 0 ? { terms: termsPatch as never } : {}),
-                  ...(Object.keys(docConfigPatch).length > 0 ? { documentConfig: docConfigPatch as never } : {}),
-                })
+              ? await this.quotations.patchReview(
+                  ws,
+                  scope.actorId,
+                  scope.effectiveAudience,
+                  targetRev.id,
+                  {
+                    expectedRevision: targetRev.revision,
+                    audience: scope.effectiveAudience,
+                    editSource: 'ai',
+                    ...(scopedPlan.buyerName ? { buyerName: scopedPlan.buyerName } : {}),
+                    ...(lineUpdates.length > 0 ? { lineUpdates } : {}),
+                    ...(orderDiscountPatch ? { orderDiscount: orderDiscountPatch } : {}),
+                    ...(freightPatch ? { freightCharge: freightPatch } : {}),
+                    ...(nextAdditionalCharges ? { additionalCharges: nextAdditionalCharges } : {}),
+                    ...(addLines ? { addLines } : {}),
+                    ...(Object.keys(buyerDetailsPatch).length > 0 ? { buyerDetails: buyerDetailsPatch } : {}),
+                    ...(Object.keys(termsPatch).length > 0 ? { terms: termsPatch as never } : {}),
+                    ...(Object.keys(docConfigPatch).length > 0 ? { documentConfig: docConfigPatch as never } : {}),
+                  },
+                  scope.capabilities.includes('conversations.view_all'),
+                  { canManageAdminFields: isWorkspaceAdmin },
+                )
               : targetRev;
+            if (blockedAdminFields.length > 0) {
+              changeNotes.push(
+                `note: **${blockedAdminFields.join(', ')}** ${blockedAdminFields.length === 1 ? 'is' : 'are'} Admin-controlled and cannot be edited without Workspace Admin permission`,
+              );
+            }
             preHandledActiveReviewId = updated.id;
             const updGap = deriveQuoteGapModel(updated);
             const cur = updated.totals?.currency ?? 'INR';
@@ -3800,13 +3870,15 @@ export class ConversationService {
     } else if (isStructuredQuoteLines && scope.actorId && scope.capabilities.includes('quotes.review')) {
       // Every bound SKU-quantity line is preserved and converted directly into a durable Quote Review!
       const commercialFacts = requirements.find((r) => r.commercialFacts)?.commercialFacts ?? null;
-      const lineDiscountPct = commercialFacts?.discountPct ?? 0;
+      const fallbackDiscountPct = commercialFacts?.discountPct ?? 0;
       const reviewLines = requirements.map((req, idx) => {
         const exec = reqResults[idx];
         const matched = exec?.displayedItems[0] ?? null;
         const skuRaw = req.entityRefs.find((e) => e.kind === 'sku_or_code' || e.kind === 'ordinal_ref')?.raw ?? req.rawText;
         const resolvedId = matched?.entityId ?? req.entityRefs.find((e) => e.resolvedEntityId)?.resolvedEntityId ?? null;
         const matchedKind = matched?.entityKind ?? exec?.supportedClaims[0]?.entityKind ?? 'product_variant';
+        const effectiveLineDiscount =
+          req.discountPct !== null && req.discountPct !== undefined ? req.discountPct : fallbackDiscountPct;
         return {
           requirementText: req.rawText,
           requestedCode: skuRaw,
@@ -3820,7 +3892,11 @@ export class ConversationService {
           quotedQuantity: req.quantity ?? null,
           unit: req.unit ?? null,
           location: 'default',
-          discountPct: lineDiscountPct,
+          discountPct: effectiveLineDiscount,
+          ...(req.discountAmount ? { discountAmount: req.discountAmount } : {}),
+          ...(req.unitPriceOverride ? { unitPriceOverride: req.unitPriceOverride } : {}),
+          ...(req.taxRatePct !== null && req.taxRatePct !== undefined ? { taxRatePct: req.taxRatePct } : {}),
+          ...(req.hsnSacCode ? { hsnSacCode: req.hsnSacCode } : {}),
           excluded: false,
           excludedAcknowledged: false,
         };
@@ -3862,12 +3938,25 @@ export class ConversationService {
       if (buyerPhone) initialBuyerDetails.phone = buyerPhone;
       if (buyerEmail) initialBuyerDetails.email = buyerEmail;
       if (buyerAddress) initialBuyerDetails.address = buyerAddress;
+      if (commercialFacts?.buyerCity) initialBuyerDetails.city = commercialFacts.buyerCity;
+      if (commercialFacts?.buyerState) initialBuyerDetails.state = commercialFacts.buyerState;
+      if (commercialFacts?.buyerStateCode) initialBuyerDetails.stateCode = commercialFacts.buyerStateCode;
+      if (commercialFacts?.buyerPostalCode) initialBuyerDetails.postalCode = commercialFacts.buyerPostalCode;
+      if (commercialFacts?.buyerCountry) initialBuyerDetails.country = commercialFacts.buyerCountry;
       if (commercialFacts?.buyerShipToAddress) {
         initialBuyerDetails.shipToAddress = commercialFacts.buyerShipToAddress;
       }
       if (commercialFacts?.buyerShipToName) {
         initialBuyerDetails.shipToName = commercialFacts.buyerShipToName;
       }
+      if (commercialFacts?.buyerShipToContactName) initialBuyerDetails.shipToContactName = commercialFacts.buyerShipToContactName;
+      if (commercialFacts?.buyerShipToPhone) initialBuyerDetails.shipToPhone = commercialFacts.buyerShipToPhone;
+      if (commercialFacts?.buyerShipToTaxId) initialBuyerDetails.shipToTaxId = commercialFacts.buyerShipToTaxId;
+      if (commercialFacts?.buyerShipToCity) initialBuyerDetails.shipToCity = commercialFacts.buyerShipToCity;
+      if (commercialFacts?.buyerShipToState) initialBuyerDetails.shipToState = commercialFacts.buyerShipToState;
+      if (commercialFacts?.buyerShipToStateCode) initialBuyerDetails.shipToStateCode = commercialFacts.buyerShipToStateCode;
+      if (commercialFacts?.buyerShipToPostalCode) initialBuyerDetails.shipToPostalCode = commercialFacts.buyerShipToPostalCode;
+      if (commercialFacts?.buyerShipToCountry) initialBuyerDetails.shipToCountry = commercialFacts.buyerShipToCountry;
       if (buyerTaxId) initialBuyerDetails.taxId = buyerTaxId; // NEVER stores placeholder like XXXXXXXX as verified!
 
       if (hasExistingThreadContext) {
@@ -3883,6 +3972,14 @@ export class ConversationService {
           buyerName,
           ...(Object.keys(initialBuyerDetails).length > 0 ? { buyerDetails: initialBuyerDetails } : {}),
           ...(freightCharge ? { freightCharge } : {}),
+          ...(commercialFacts?.additionalCharges?.length
+            ? {
+                additionalCharges: commercialFacts.additionalCharges.map((c) => ({
+                  ...c,
+                  taxable: c.taxable ?? true,
+                })),
+              }
+            : {}),
           lines: reviewLines,
           ...(commercialFacts?.paymentTerms
             ? {

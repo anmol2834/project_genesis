@@ -10,10 +10,13 @@ import {
   ChevronDown,
   Eye,
   FileText,
+  History,
   Layers,
   Loader2,
+  Lock,
   Pencil,
   Plus,
+  RotateCcw,
   Save,
   Trash2,
   X,
@@ -23,13 +26,17 @@ import {
   confirmQuoteDraft,
   getQuoteReview,
   getQuoteReviewPreview,
+  getQuoteRevisionHistory,
   patchQuoteReview,
   prepareQuoteConfirmation,
+  undoQuoteRevision,
   type ConfirmDraftResponse,
+  type QuoteAdditionalCharge,
   type QuoteCustomField,
   type QuoteDocumentConfig,
   type QuoteHiddenSections,
   type QuoteReviewDetail,
+  type QuoteRevisionHistoryEntry,
 } from "@/lib/commercial/api";
 import { describeApiError } from "@/lib/api/errors";
 
@@ -57,7 +64,9 @@ interface EditableLine {
   quotedQuantity: string;
   unit: string;
   unitPrice: string;
+  catalogUnitPrice: string | null;
   discountPct: string;
+  hsnSacCode: string;
   stockStatus: string;
   deleted: boolean;
   isNew: boolean;
@@ -226,10 +235,15 @@ export function QuotePreviewEditorModal({
   const [taxRatePct, setTaxRatePct] = React.useState("18");
   const [taxInclusive, setTaxInclusive] = React.useState(false);
 
-  // Lines, custom fields, hidden sections
+  // Lines, additional charges, custom fields, hidden sections, revision history
   const [lines, setLines] = React.useState<EditableLine[]>([]);
+  const [additionalCharges, setAdditionalCharges] = React.useState<QuoteAdditionalCharge[]>([]);
   const [customFields, setCustomFields] = React.useState<QuoteCustomField[]>([]);
   const [hiddenSections, setHiddenSections] = React.useState<QuoteHiddenSections>({});
+  const [historyOpen, setHistoryOpen] = React.useState(false);
+  const [revisions, setRevisions] = React.useState<QuoteRevisionHistoryEntry[]>([]);
+  const [undoing, setUndoing] = React.useState(false);
+  const canManageAdminFields = review?.canManageAdminFields !== false;
 
   const hydrateFromReview = React.useCallback((rev: QuoteReviewDetail) => {
     setReview(rev);
@@ -303,6 +317,7 @@ export function QuotePreviewEditorModal({
 
     setCustomFields(Array.isArray(cfg.customFields) ? cfg.customFields : []);
     setHiddenSections(cfg.hiddenSections ?? {});
+    setAdditionalCharges(Array.isArray(rev.terms?.additionalCharges) ? rev.terms.additionalCharges : []);
 
     const activeLines = rev.lines.filter((l) => !l.excluded);
     setLines(
@@ -322,7 +337,9 @@ export function QuotePreviewEditorModal({
           quotedQuantity: (l.quotedQuantity ?? l.requestedQuantity ?? "1").replace(/\.0+$/, ""),
           unit: (l.unit || "units").replace(/^per[_\s]+/i, "").replace(/_/g, " "),
           unitPrice: l.unitPrice ? String(Number(l.unitPrice)) : "0",
+          catalogUnitPrice: typeof meta.catalogUnitPrice === "string" ? meta.catalogUnitPrice : null,
           discountPct: l.discountPct ? String(Number(l.discountPct)) : "0",
+          hsnSacCode: typeof meta.hsnSacCode === "string" ? meta.hsnSacCode : "",
           stockStatus: l.stockStatus || "unknown",
           deleted: false,
           isNew: false,
@@ -331,6 +348,35 @@ export function QuotePreviewEditorModal({
     );
     setDirty(false);
   }, []);
+
+  const loadRevisions = React.useCallback(async () => {
+    try {
+      const res = await getQuoteRevisionHistory(workspaceId, reviewId, audience);
+      setRevisions(res.entries ?? []);
+    } catch {
+      // Non-blocking history fetch
+    }
+  }, [audience, reviewId, workspaceId]);
+
+  const handleUndo = async () => {
+    if (!review || readOnly || undoing) return;
+    setUndoing(true);
+    setError(null);
+    try {
+      const restored = await undoQuoteRevision(workspaceId, review.id, review.revision, audience);
+      const refreshedPreview = await getQuoteReviewPreview(workspaceId, restored.id, audience);
+      hydrateFromReview(restored);
+      setPreviewHtml(refreshedPreview.html);
+      setTemplateName(refreshedPreview.templateName);
+      onReviewSaved?.(restored);
+      void loadRevisions();
+      onToast?.("Reverted last revision.");
+    } catch (err) {
+      setError(describeApiError(err, "Could not undo revision."));
+    } finally {
+      setUndoing(false);
+    }
+  };
 
   const loadData = React.useCallback(async () => {
     setLoading(true);
@@ -429,18 +475,24 @@ export function QuotePreviewEditorModal({
     const totalDiscount = lineDiscTotal + orderDisc;
     const netSubtotal = Math.max(0, gross - totalDiscount);
     const shipping = freightMode === "chargeable" ? Math.max(0, parseNum(freightAmount)) : 0;
-    const taxableBase = netSubtotal + shipping;
+    const extraChargesTotal = additionalCharges.reduce((sum, ch) => sum + Math.max(0, parseNum(ch.amount)), 0);
+    const taxableExtraCharges = additionalCharges.reduce(
+      (sum, ch) => sum + (ch.taxable !== false ? Math.max(0, parseNum(ch.amount)) : 0),
+      0,
+    );
+    const nonTaxableExtraCharges = Math.max(0, extraChargesTotal - taxableExtraCharges);
+    const taxableBase = netSubtotal + shipping + taxableExtraCharges;
 
     let taxAmount = 0;
-    let grandTotal = taxableBase;
+    let grandTotal = taxableBase + nonTaxableExtraCharges;
     if (taxEnabled) {
       const rate = Math.min(100, Math.max(0, parseNum(taxRatePct)));
       if (taxInclusive && rate > 0) {
         taxAmount = taxableBase - taxableBase / (1 + rate / 100);
-        grandTotal = taxableBase;
+        grandTotal = taxableBase + nonTaxableExtraCharges;
       } else {
         taxAmount = (taxableBase * rate) / 100;
-        grandTotal = taxableBase + taxAmount;
+        grandTotal = taxableBase + taxAmount + nonTaxableExtraCharges;
       }
     }
 
@@ -451,11 +503,12 @@ export function QuotePreviewEditorModal({
       totalDiscount,
       netSubtotal,
       shipping,
+      extraChargesTotal,
       taxAmount,
       grandTotal,
       perLineNet,
     };
-  }, [freightAmount, freightMode, lines, orderDiscountMode, orderDiscountValue, taxEnabled, taxInclusive, taxRatePct]);
+  }, [additionalCharges, freightAmount, freightMode, lines, orderDiscountMode, orderDiscountValue, taxEnabled, taxInclusive, taxRatePct]);
 
   const updateLine = (key: string, patch: Partial<EditableLine>) => {
     setLines((prev) => prev.map((l) => (l.key === key ? { ...l, ...patch } : l)));
@@ -491,7 +544,9 @@ export function QuotePreviewEditorModal({
         quotedQuantity: "1",
         unit: "units",
         unitPrice: "0",
+        catalogUnitPrice: null,
         discountPct: "0",
+        hsnSacCode: "",
         stockStatus: "unknown",
         deleted: false,
         isNew: true,
@@ -580,6 +635,7 @@ export function QuotePreviewEditorModal({
             unitPriceOverride: cleanPrice,
             currencyOverride: currency,
             discountPct: cleanDisc,
+            hsnSacCode: l.hsnSacCode.trim() || null,
             stockStatus: l.stockStatus,
             excluded: false,
             excludedAcknowledged: false,
@@ -609,14 +665,18 @@ export function QuotePreviewEditorModal({
         greetingText: greetingText.trim() || null,
         quoteDate: quoteDate.trim() || null,
         referenceCode: referenceNumber.trim() || null,
-        sellerOverrides: {
-          legalName: sellerName.trim() || null,
-          address: sellerAddress.trim() || null,
-          email: sellerEmail.trim() || null,
-          phone: sellerPhone.trim() || null,
-          website: sellerWebsite.trim() || null,
-          taxId: sellerTaxId.trim() || null,
-        },
+        ...(canManageAdminFields
+          ? {
+              sellerOverrides: {
+                legalName: sellerName.trim() || null,
+                address: sellerAddress.trim() || null,
+                email: sellerEmail.trim() || null,
+                phone: sellerPhone.trim() || null,
+                website: sellerWebsite.trim() || null,
+                taxId: sellerTaxId.trim() || null,
+              },
+            }
+          : {}),
         taxOverride: {
           enabled: taxEnabled,
           label: taxLabel.trim() || "GST",
@@ -627,9 +687,22 @@ export function QuotePreviewEditorModal({
         hiddenSections,
       };
 
+      const cleanAdditionalCharges = additionalCharges
+        .filter((c) => c.label.trim() && parseNum(c.amount) >= 0)
+        .map((c) => ({
+          id: c.id,
+          category: c.category,
+          label: c.label.trim(),
+          amount: String(Math.max(0, parseNum(c.amount))),
+          currency,
+          taxable: c.taxable !== false,
+          taxRatePct: c.taxRatePct ?? null,
+        }));
+
       const updated = await patchQuoteReview(workspaceId, review.id, {
         expectedRevision: review.revision,
         audience,
+        editSource: "manual",
         buyerName: buyerName.trim() || null,
         buyerDetails: {
           contactName: buyerContactName.trim() || null,
@@ -660,15 +733,20 @@ export function QuotePreviewEditorModal({
                 currency,
                 label: freightLabel.trim() || "Shipping / Freight",
               },
+        additionalCharges: cleanAdditionalCharges,
         orderDiscount:
           orderDiscountMode === "none"
             ? { mode: "none", value: "0" }
             : { mode: orderDiscountMode, value: String(Math.max(0, parseNum(orderDiscountValue))) },
         terms: {
-          validityDays: validityDays.trim() ? Math.max(1, Math.round(parseNum(validityDays))) : undefined,
-          paymentTerms: paymentTerms.trim() || undefined,
-          deliveryTerms: deliveryTerms.trim() || undefined,
-          warrantyTerms: warrantyTerms.trim() || undefined,
+          ...(canManageAdminFields
+            ? {
+                validityDays: validityDays.trim() ? Math.max(1, Math.round(parseNum(validityDays))) : undefined,
+                paymentTerms: paymentTerms.trim() || undefined,
+                deliveryTerms: deliveryTerms.trim() || undefined,
+                warrantyTerms: warrantyTerms.trim() || undefined,
+              }
+            : {}),
           notes: notes.trim() || undefined,
           documentConfig: cleanDocConfig,
         },
@@ -837,6 +915,24 @@ export function QuotePreviewEditorModal({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !historyOpen;
+                  setHistoryOpen(next);
+                  if (next) void loadRevisions();
+                }}
+                title="View revision history & undo"
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[12px] font-medium transition ${
+                  historyOpen
+                    ? "border-indigo-400 bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300"
+                    : "border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 text-slate-600 dark:text-zinc-300 hover:text-slate-900"
+                }`}
+              >
+                <History className="h-3.5 w-3.5" />
+                History
+              </button>
+
               {!readOnly ? (
                 <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 p-0.5">
                   <button
@@ -877,6 +973,66 @@ export function QuotePreviewEditorModal({
               </button>
             </div>
           </div>
+
+          {/* Collapsible Revision History & Undo Bar */}
+          {historyOpen ? (
+            <div className="border-t border-slate-100 dark:border-zinc-800 bg-slate-50/95 dark:bg-zinc-900/90 px-4 py-2.5 sm:px-5 max-h-44 overflow-y-auto">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
+                  Revision History ({revisions.length})
+                </span>
+                {!readOnly && revisions.some((r) => r.canUndo) ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleUndo()}
+                    disabled={undoing}
+                    className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-white dark:bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 disabled:opacity-50"
+                  >
+                    {undoing ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCcw className="h-3 w-3" />}
+                    Undo Last Change
+                  </button>
+                ) : null}
+              </div>
+              {revisions.length === 0 ? (
+                <p className="text-[11px] text-slate-500">No revision edits recorded yet.</p>
+              ) : (
+                <div className="space-y-1.5">
+                  {revisions.slice(0, 8).map((entry) => (
+                    <div
+                      key={entry.id}
+                      className="flex items-start justify-between gap-2 rounded-md border border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-950 px-2.5 py-1.5 text-[11px]"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-semibold text-slate-700 dark:text-zinc-200">
+                          r{entry.fromRevision} → r{entry.revision}
+                        </span>{" "}
+                        <span
+                          className={`inline-block rounded px-1.5 py-0.2 text-[9.5px] font-semibold uppercase ${
+                            entry.source === "ai"
+                              ? "bg-purple-100 text-purple-700 dark:bg-purple-950/70 dark:text-purple-300"
+                              : "bg-slate-100 text-slate-600 dark:bg-zinc-800 dark:text-zinc-300"
+                          }`}
+                        >
+                          {entry.source}
+                        </span>
+                        <span className="ml-1.5 text-slate-500 dark:text-zinc-400">
+                          {entry.changes.length > 0
+                            ? entry.changes
+                                .slice(0, 3)
+                                .map((c) => c.field)
+                                .join(", ")
+                            : "Updated quotation"}
+                        </span>
+                      </div>
+                      <span className="shrink-0 text-[10px] text-slate-400">
+                        {entry.timestamp ? new Date(entry.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : null}
 
           {/* Compact Word-style Edit Action Strip (ONLY in Edit mode) */}
           {mode === "edit" && !readOnly ? (
@@ -1456,7 +1612,7 @@ export function QuotePreviewEditorModal({
                               </td>
                             ) : null}
 
-                            {/* Unit Rate */}
+                            {/* Unit Rate (with catalog price override indicator) */}
                             <td className="py-2 px-2 text-right">
                               <input
                                 type="number"
@@ -1466,6 +1622,15 @@ export function QuotePreviewEditorModal({
                                 onChange={(e) => updateLine(line.key, { unitPrice: e.target.value })}
                                 className={`${inlineFieldCls} w-24 text-right font-mono text-[11.5px] tabular-nums text-slate-900`}
                               />
+                              {line.catalogUnitPrice &&
+                              Math.abs(parseNum(line.unitPrice) - parseNum(line.catalogUnitPrice)) > 0.005 ? (
+                                <div
+                                  className="mt-0.5 text-[9.5px] font-medium text-amber-600"
+                                  title="Quotation-only price override; master catalog price is unchanged."
+                                >
+                                  Overridden · Cat {fmtCurrency(parseNum(line.catalogUnitPrice), currency)}
+                                </div>
+                              ) : null}
                             </td>
 
                             {/* Per-Line Discount */}
@@ -1608,6 +1773,72 @@ export function QuotePreviewEditorModal({
                       )}
                     </div>
 
+                    {/* Interactive Additional Charges (Packaging, Handling, Installation, Custom) */}
+                    {additionalCharges.map((ch) => (
+                      <div key={ch.id} className="flex items-center justify-between gap-1.5 text-slate-700">
+                        <div className="flex items-center gap-1 min-w-0">
+                          <input
+                            type="text"
+                            value={ch.label}
+                            onChange={(e) => {
+                              setAdditionalCharges((prev) =>
+                                prev.map((x) => (x.id === ch.id ? { ...x, label: e.target.value } : x)),
+                              );
+                              setDirty(true);
+                            }}
+                            className={`${inlineFieldCls} w-28 text-[11px] text-slate-600`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAdditionalCharges((prev) => prev.filter((x) => x.id !== ch.id));
+                              setDirty(true);
+                            }}
+                            title="Remove charge"
+                            className="rounded p-0.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                        <input
+                          type="number"
+                          min="0"
+                          step="any"
+                          value={ch.amount}
+                          onChange={(e) => {
+                            setAdditionalCharges((prev) =>
+                              prev.map((x) => (x.id === ch.id ? { ...x, amount: e.target.value } : x)),
+                            );
+                            setDirty(true);
+                          }}
+                          className="w-24 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-right font-mono text-[11px] text-slate-900 focus:border-indigo-400 focus:outline-none"
+                        />
+                      </div>
+                    ))}
+                    <div className="flex items-center justify-start">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAdditionalCharges((prev) => [
+                            ...prev,
+                            {
+                              id: `chg_${Date.now()}_${prev.length + 1}`,
+                              category: "packaging",
+                              label: "Packaging / Handling",
+                              amount: "0",
+                              currency,
+                              taxable: true,
+                            },
+                          ]);
+                          setDirty(true);
+                        }}
+                        className="inline-flex items-center gap-1 text-[10.5px] font-medium text-indigo-600 hover:text-indigo-700"
+                      >
+                        <Plus className="h-3 w-3" />
+                        Add Charge (Packaging / Install / Custom)
+                      </button>
+                    </div>
+
                     {/* Interactive Tax / GST Row */}
                     <div className="flex items-center justify-between gap-2 text-slate-700">
                       {!taxEnabled ? (
@@ -1699,8 +1930,17 @@ export function QuotePreviewEditorModal({
                         >
                           <X className="h-3 w-3" />
                         </button>
-                        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">
-                          Terms &amp; Conditions
+                        <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                          <span>Terms &amp; Conditions</span>
+                          {!canManageAdminFields ? (
+                            <span
+                              className="inline-flex items-center gap-0.5 rounded bg-slate-100 px-1.5 py-0.5 text-[9px] font-semibold normal-case text-slate-500"
+                              title="Only Workspace Admins can modify company payment, validity, delivery, and warranty terms."
+                            >
+                              <Lock className="h-2.5 w-2.5" />
+                              Admin only
+                            </span>
+                          ) : null}
                         </div>
                         <div className="space-y-1 text-[11px] text-slate-600">
                           <div className="flex items-baseline gap-1.5">
@@ -1708,12 +1948,13 @@ export function QuotePreviewEditorModal({
                             <input
                               type="text"
                               value={paymentTerms}
+                              disabled={!canManageAdminFields}
                               onChange={(e) => {
                                 setPaymentTerms(e.target.value);
                                 setDirty(true);
                               }}
                               placeholder="e.g. 50% advance, balance before dispatch"
-                              className={`${inlineFieldCls} w-full`}
+                              className={`${inlineFieldCls} w-full disabled:cursor-not-allowed disabled:opacity-70`}
                             />
                           </div>
                           <div className="flex items-baseline gap-1.5">
@@ -1722,12 +1963,13 @@ export function QuotePreviewEditorModal({
                               type="number"
                               min="1"
                               value={validityDays}
+                              disabled={!canManageAdminFields}
                               onChange={(e) => {
                                 setValidityDays(e.target.value);
                                 setDirty(true);
                               }}
                               placeholder="e.g. 15"
-                              className={`${inlineFieldCls} w-24`}
+                              className={`${inlineFieldCls} w-24 disabled:cursor-not-allowed disabled:opacity-70`}
                             />
                           </div>
                           <div className="flex items-baseline gap-1.5">
@@ -1735,12 +1977,13 @@ export function QuotePreviewEditorModal({
                             <input
                               type="text"
                               value={deliveryTerms}
+                              disabled={!canManageAdminFields}
                               onChange={(e) => {
                                 setDeliveryTerms(e.target.value);
                                 setDirty(true);
                               }}
                               placeholder="e.g. 7–10 business days"
-                              className={`${inlineFieldCls} w-full`}
+                              className={`${inlineFieldCls} w-full disabled:cursor-not-allowed disabled:opacity-70`}
                             />
                           </div>
                           <div className="flex items-baseline gap-1.5">
@@ -1748,12 +1991,13 @@ export function QuotePreviewEditorModal({
                             <input
                               type="text"
                               value={warrantyTerms}
+                              disabled={!canManageAdminFields}
                               onChange={(e) => {
                                 setWarrantyTerms(e.target.value);
                                 setDirty(true);
                               }}
                               placeholder="e.g. 12 months manufacturer warranty"
-                              className={`${inlineFieldCls} w-full`}
+                              className={`${inlineFieldCls} w-full disabled:cursor-not-allowed disabled:opacity-70`}
                             />
                           </div>
                         </div>

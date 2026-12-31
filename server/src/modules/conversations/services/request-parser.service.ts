@@ -2820,6 +2820,11 @@ export class RequestParserService {
           categoryHint: 'products-services',
           quantity: pair.quantity,
           unit: pair.unit,
+          discountPct: pair.discountPct ?? null,
+          discountAmount: pair.discountAmount ?? null,
+          unitPriceOverride: pair.unitPriceOverride ?? null,
+          taxRatePct: pair.taxRatePct ?? null,
+          hsnSacCode: pair.hsnSacCode ?? null,
           shippingCharges: null,
           buyerName: null,
           buyerContactName: null,
@@ -2871,7 +2876,7 @@ export class RequestParserService {
         /^(?:me|us|it|this|that|these|them|one|please|pls|now|each|only|just|all|products?|items?|lines?|same|total|combined|altogether|with|and|aur|also|plus|add|quote|quotation|qutation|qutaion|qoutation|quation|for|of|in|at|on|to|qty|quantity|quantities|\d+(?:\.\d+)?(?:\s*(?:qty|quantity|quantities|pcs|pieces?|units?|nos?\.?|each))?)$/i;
 
       const NON_ITEM_RESIDUAL_CLAUSE_RE =
-        /^(?:(?:create|craete|make|makr|prepare|generate|draft|write|compose|send|include|add)\s+(?:a\s+|an\s+|the\s+)?(?:short\s+|brief\s+|quick\s+|polite\s+|professional\s+)?(?:quot|qout|quat|qut|quation|qutaion|cover\s+e-?mail|e-?mail|message|note|letter)|(?:billing|delivery|shipping)\s+address\b|(?:they|we)\s+are\s+based|client\s+name|buyer\s+name|on\s+(?:the\s+)?name\s+of|and\s+his\s+number|his\s+number|her\s+number|at\s+(?:the\s+)?company\s+(?:catalog|catalogue)\s+price|attn\s*[:.])/i;
+        /^(?:(?:create|craete|make|makr|prepare|generate|draft|write|compose|send|include|add|retrieve|fetch|apply|use|calculate|format|share)\s+(?:a\s+|an\s+|the\s+)?(?:short\s+|brief\s+|quick\s+|polite\s+|professional\s+|exact\s+|specified\s+|following\s+)?(?:quot|qout|quat|qut|quation|qutaion|cover\s+e-?mail|e-?mail|message|note|letter|products?|items?|quantities|discounts?|totals?)|(?:billing|delivery|shipping)\s+address\b|(?:they|we)\s+are\s+based|client\s+name|buyer\s+name|on\s+(?:the\s+)?name\s+of|and\s+his\s+number|his\s+number|her\s+number|at\s+(?:the\s+)?company\s+(?:catalog|catalogue)\s+price|attn\s*[:.]|make\s+the\s+quot|ready\s+to\s+share|following\s+\d+\s+products?)/i;
 
       const ADDRESS_FRAGMENT_RESIDUAL_RE =
         /^(?:(?:north|south|east|west)\s+phase|phase[\s-]*[a-z0-9]+|sector[\s-]*[a-z0-9]+|block[\s-]*[a-z0-9]+|tower[\s-]*[a-z0-9]+|plot\s*(?:no\.?)?\s*\d+.*|no\.?\s*\d+.*|[a-z]\/\d+.*|.*industrial\s+(?:estate|area|park).*|.*tech\s+park.*|.*main\s+road.*|.*radial\s+road.*|.*ring\s+road.*|[a-z\s]+-\s*\d{5,6}|tamil\s+nadu|maharashtra|karnataka|gujarat|telangana|kerala|rajasthan|west\s+bengal|uttar\s+pradesh|haryana|punjab|delhi|chennai|mumbai|bengaluru|bangalore|hyderabad|pune|kolkata|ahmedabad|surat|noida|gurgaon|gurugram|india|usa|united\s+states|uk|united\s+kingdom|uae|singapore)$/i;
@@ -2960,11 +2965,11 @@ export class RequestParserService {
       );
 
       // ChatGPT-grade AI #1 semantic validation for complex SKU + natural-language quotes:
-      // Whenever OpenAI is active and the message carries ANY non-trivial prose outside the SKU tokens
-      // (buyer company, billing/shipping addresses, terms, mixed named items, or unparsed residual text),
-      // let AI #1 perform full human-level discourse analysis & non-offering isolation!
+      // Skip when lines came cleanly from an explicit Markdown table (already deterministic with exact per-line columns).
+      const hasMarkdownTableLines = structuredPairs.some((p) => p.rawSegment.startsWith('|'));
       const needsAiValidationForSkuQuote =
         this.ai.provider === 'openai' &&
+        !hasMarkdownTableLines &&
         (namedIdx > 0 || totalResidualChars >= 12 || /,|\n/.test(trimmed));
       if (needsAiValidationForSkuQuote) {
         const plannerTimeout = runtime?.budget ? runtime.budget.childTimeoutMs(6_500, 900) : 6_500;

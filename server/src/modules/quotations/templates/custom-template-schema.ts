@@ -1179,6 +1179,49 @@ function renderMetaBarSection(
   </section>`;
 }
 
+function formatStructuredPartyAddressLines(p: {
+  address?: string | null;
+  city?: string | null;
+  state?: string | null;
+  stateCode?: string | null;
+  postalCode?: string | null;
+  cityStateZip?: string | null;
+  country?: string | null;
+}): string[] {
+  const out: string[] = [];
+  const addr = p.address?.trim() || '';
+  if (addr) out.push(addr);
+  const addrLow = addr.toLowerCase();
+  const explicitParts: string[] = [];
+  if (p.city?.trim() && !addrLow.includes(p.city.trim().toLowerCase())) {
+    explicitParts.push(p.city.trim());
+  }
+  if (p.state?.trim()) {
+    const stateDisplay = p.stateCode?.trim()
+      ? `${p.state.trim()} (${p.stateCode.trim()})`
+      : p.state.trim();
+    if (!addrLow.includes(p.state.trim().toLowerCase())) {
+      explicitParts.push(stateDisplay);
+    } else if (p.stateCode?.trim() && !addrLow.includes(`(${p.stateCode.trim()})`) && !addrLow.includes(`state code`)) {
+      explicitParts.push(`State Code: ${p.stateCode.trim()}`);
+    }
+  } else if (p.stateCode?.trim() && !addrLow.includes(p.stateCode.trim())) {
+    explicitParts.push(`State Code: ${p.stateCode.trim()}`);
+  }
+  if (p.postalCode?.trim() && !addrLow.includes(p.postalCode.trim().toLowerCase())) {
+    explicitParts.push(p.postalCode.trim());
+  }
+  if (p.country?.trim() && !addrLow.includes(p.country.trim().toLowerCase())) {
+    explicitParts.push(p.country.trim());
+  }
+  if (explicitParts.length > 0) {
+    out.push(explicitParts.join(', '));
+  } else if (p.cityStateZip?.trim() && !addrLow.includes(p.cityStateZip.trim().toLowerCase())) {
+    out.push(p.cityStateZip.trim());
+  }
+  return out;
+}
+
 function renderPartiesSection(
   doc: QuoteDocument,
   schema: WorkspaceQuoteTemplateSchema,
@@ -1186,11 +1229,11 @@ function renderPartiesSection(
 ): string {
   if (doc.documentConfig?.hiddenSections?.buyerBlock) return '';
   const b = doc.buyer;
+  const billAddrLines = formatStructuredPartyAddressLines(b);
   const billLines = [
     b.legalName?.trim() ? `<div class="party-name">${esc(b.legalName.trim())}</div>` : '',
     b.contactName?.trim() ? `<div>Attn: ${esc(b.contactName.trim())}</div>` : '',
-    b.address?.trim() ? `<div>${esc(b.address.trim())}</div>` : '',
-    b.cityStateZip?.trim() ? `<div>${esc(b.cityStateZip.trim())}</div>` : '',
+    ...billAddrLines.map((ln) => `<div>${esc(ln)}</div>`),
     [b.phone?.trim(), b.email?.trim()].filter(Boolean).length
       ? `<div>${[b.phone?.trim(), b.email?.trim()].filter(Boolean).map((v) => esc(v!)).join(' · ')}</div>`
       : '',
@@ -1200,11 +1243,14 @@ function renderPartiesSection(
     .join('');
 
   const st = doc.documentConfig?.hiddenSections?.shipTo ? null : doc.shipTo;
+  const shipAddrLines = st ? formatStructuredPartyAddressLines(st) : [];
   const shipLines = st
     ? [
         st.legalName?.trim() ? `<div class="party-name">${esc(st.legalName.trim())}</div>` : '',
-        st.address?.trim() ? `<div>${esc(st.address.trim())}</div>` : '',
-        st.cityStateZip?.trim() ? `<div>${esc(st.cityStateZip.trim())}</div>` : '',
+        st.contactName?.trim() ? `<div>Attn: ${esc(st.contactName.trim())}</div>` : '',
+        ...shipAddrLines.map((ln) => `<div>${esc(ln)}</div>`),
+        st.phone?.trim() ? `<div>${esc(st.phone.trim())}</div>` : '',
+        st.taxId?.trim() ? `<div>GSTIN / Tax ID: ${esc(st.taxId.trim())}</div>` : '',
       ]
         .filter(Boolean)
         .join('')
@@ -1228,7 +1274,8 @@ function renderLineItemsSection(
   // Discount column appears STRICTLY ONLY when user requested a discount in prompt/RFQ!
   const showDiscount =
     !doc.documentConfig?.hiddenSections?.discountColumn &&
-    doc.includedLines.some((l) => Number(l.discountPct || 0) > 0);
+    doc.includedLines.some((l) => Number(l.discountPct || 0) > 0 || Number(l.discountAmount || 0) > 0);
+  const showHsn = doc.includedLines.some((l) => Boolean(l.hsnSacCode?.trim()));
   const hideSku = Boolean(doc.documentConfig?.hiddenSections?.skuCodes);
   const isService = schema.category === 'service';
   const heading = sec.title?.trim() || schema.labels.itemsHeading;
@@ -1240,7 +1287,17 @@ function renderLineItemsSection(
       const unitRate = line.unitPrice ? formatMoney(line.unitPrice, line.currency || cur, doc.locale) : '—';
       const amtText = line.lineSubtotal ? formatMoney(line.lineSubtotal, line.currency || cur, doc.locale) : '—';
       const discVal = Number(line.discountPct || 0);
-      const discCell = showDiscount ? `<td class="num">${discVal > 0 ? `${discVal.toFixed(discVal % 1 === 0 ? 0 : 2)}%` : '—'}</td>` : '';
+      const fixedDiscVal = Number(line.discountAmount || 0);
+      const discLabel =
+        discVal > 0 && fixedDiscVal > 0
+          ? `${discVal.toFixed(discVal % 1 === 0 ? 0 : 2)}% + ${formatMoney(String(fixedDiscVal), line.currency || cur, doc.locale)}`
+          : discVal > 0
+            ? `${discVal.toFixed(discVal % 1 === 0 ? 0 : 2)}%`
+            : fixedDiscVal > 0
+              ? formatMoney(String(fixedDiscVal), line.currency || cur, doc.locale)
+              : '—';
+      const discCell = showDiscount ? `<td class="num">${esc(discLabel)}</td>` : '';
+      const hsnCell = showHsn ? `<td class="num">${esc(line.hsnSacCode?.trim() || '—')}</td>` : '';
       const showCodeSub = !hideSku && Boolean(line.itemCode && line.itemCode.trim() && line.itemCode.trim() !== 'QUOTE-ONLY');
       const descSub = line.description?.trim() && line.description.trim().toLowerCase() !== (line.itemTitle || '').trim().toLowerCase()
         ? `<div class="item-code" style="font-family:inherit">${esc(line.description.trim())}</div>`
@@ -1253,6 +1310,7 @@ function renderLineItemsSection(
           ${showCodeSub ? `<div class="item-code">${esc(line.itemCode!)}</div>` : ''}
           ${descSub}
         </td>
+        ${hsnCell}
         <td class="num">${esc(qtyText)}</td>
         <td class="num">${esc(unitRate)}</td>
         ${discCell}
@@ -1269,6 +1327,7 @@ function renderLineItemsSection(
         <tr>
           <th class="ord">#</th>
           <th>${isService ? 'SERVICE / DELIVERABLE' : 'ITEM & SPECIFICATION'}</th>
+          ${showHsn ? '<th class="num">HSN/SAC</th>' : ''}
           <th class="num">${isService ? 'QTY / EFFORT' : 'QTY'}</th>
           <th class="num">${isService ? 'RATE' : 'UNIT PRICE'}</th>
           ${showDiscount ? '<th class="num">DISC.</th>' : ''}
@@ -1323,11 +1382,32 @@ function renderTotalsSection(
   if (freight && freight.gt(0)) {
     rows.push(`<div class="tot-row"><span>${esc(t.freightLabel || 'Shipping & Freight')}</span><span>${esc(formatMoney(freight.toFixed(2), cur, doc.locale))}</span></div>`);
   }
+  for (const ch of t.additionalCharges ?? []) {
+    const chAmt = moneyDecimal(ch.amount);
+    if (chAmt && chAmt.gt(0)) {
+      const taxTag =
+        ch.taxable && ch.taxRatePct
+          ? t.taxInclusive
+            ? ` (incl. ${ch.taxRatePct}% tax)`
+            : ` (+${ch.taxRatePct}% tax)`
+          : '';
+      rows.push(`<div class="tot-row"><span>${esc(ch.label)}${esc(taxTag)}</span><span>${esc(formatMoney(chAmt.toFixed(2), cur, doc.locale))}</span></div>`);
+    }
+  }
   if (t.taxConfirmed && tax && tax.gt(0)) {
-    const rawTaxLabel = t.taxLabel || schema.labels.taxLabel;
-    const taxDisplayLabel =
-      t.taxInclusive && !/\bincl/i.test(rawTaxLabel) ? `${rawTaxLabel} (incl.)` : rawTaxLabel;
-    rows.push(`<div class="tot-row"><span>${esc(taxDisplayLabel)}</span><span>${esc(formatMoney(tax.toFixed(2), cur, doc.locale))}</span></div>`);
+    if (t.taxBreakdown && t.taxBreakdown.length > 0) {
+      for (const comp of t.taxBreakdown) {
+        const compAmt = moneyDecimal(comp.amount);
+        if (compAmt && compAmt.gt(0)) {
+          rows.push(`<div class="tot-row"><span>${esc(comp.label)}</span><span>${esc(formatMoney(compAmt.toFixed(2), cur, doc.locale))}</span></div>`);
+        }
+      }
+    } else {
+      const rawTaxLabel = t.taxLabel || schema.labels.taxLabel;
+      const taxDisplayLabel =
+        t.taxInclusive && !/\bincl/i.test(rawTaxLabel) ? `${rawTaxLabel} (incl.)` : rawTaxLabel;
+      rows.push(`<div class="tot-row"><span>${esc(taxDisplayLabel)}</span><span>${esc(formatMoney(tax.toFixed(2), cur, doc.locale))}</span></div>`);
+    }
   }
   if (grand) {
     rows.push(
@@ -1485,10 +1565,25 @@ export function renderWorkspaceQuoteTemplateHtml(
           return renderSignatureSection(doc, schema, sec);
         case 'footer':
           return renderFooterSection(doc, schema, sec);
+        case 'bank_details': {
+          const bd = doc.bankDetails;
+          const bankLines: string[] = [];
+          if (bd?.bankName) bankLines.push(`<strong>Bank:</strong> ${esc(bd.bankName)}`);
+          if (bd?.accountName) bankLines.push(`<strong>Account Name:</strong> ${esc(bd.accountName)}`);
+          if (bd?.accountNumber) bankLines.push(`<strong>Account No:</strong> ${esc(bd.accountNumber)}`);
+          if (bd?.ifscCode) bankLines.push(`<strong>IFSC:</strong> ${esc(bd.ifscCode)}`);
+          if (bd?.branchName) bankLines.push(`<strong>Branch:</strong> ${esc(bd.branchName)}`);
+          if (bd?.swiftCode) bankLines.push(`<strong>SWIFT:</strong> ${esc(bd.swiftCode)}`);
+          if (bd?.upiId) bankLines.push(`<strong>UPI:</strong> ${esc(bd.upiId)}`);
+          if (bd?.notes) bankLines.push(esc(bd.notes));
+          if (bankLines.length > 0) {
+            return `<section class="sec sec-text-block sec-bank" data-section-id="${esc(sec.id)}"${sectionInlineStyle(sec)}><div class="sec-heading">${esc(sec.title?.trim() || 'Bank & Payment Details')}</div><div class="body-copy">${bankLines.join(' &nbsp;·&nbsp; ')}</div></section>`;
+          }
+          return renderTextBlockSection(sec);
+        }
         case 'project_scope':
         case 'delivery_schedule':
         case 'warranty_sla':
-        case 'bank_details':
         case 'custom_text':
         default:
           return renderTextBlockSection(sec);
@@ -1618,7 +1713,7 @@ export function renderWorkspaceQuoteTemplateHtml(
   .meta-item { display: flex; gap: 6px; align-items: baseline; }
   .meta-k { font-size: 0.82em; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: ${mutedColor}; }
   .meta-v { font-weight: 600; color: ${textColor}; }
-  .sec-parties { display: grid; gap: 14px; }
+  .sec-parties { display: grid; gap: 14px; break-inside: avoid; page-break-inside: avoid; }
   .sec-parties.two-col { grid-template-columns: 1fr 1fr; }
   .sec-parties.one-col { grid-template-columns: 1fr; }
   .party-card {
@@ -1628,6 +1723,8 @@ export function renderWorkspaceQuoteTemplateHtml(
     border-radius: ${t.borderRadiusPx}px;
     font-size: 0.94em;
     line-height: 1.48;
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
   .party-label {
     font-size: 0.78em; font-weight: 800; letter-spacing: 0.08em;
@@ -1646,6 +1743,8 @@ export function renderWorkspaceQuoteTemplateHtml(
     margin-bottom: 7px;
   }
   .items-table { width: 100%; border-collapse: collapse; }
+  .items-table thead { display: table-header-group; }
+  .items-table tbody tr { break-inside: avoid; page-break-inside: avoid; }
   .items-table th {
     padding: ${cellPad};
     font-size: 0.8em;
@@ -1686,15 +1785,17 @@ export function renderWorkspaceQuoteTemplateHtml(
   .tbl-rounded-cards tbody td { border-bottom: 1px solid ${borderColor}; }
   .tbl-rounded-cards tbody tr:nth-child(odd) td { background: rgba(255,255,255,0.6); }
 
-  .sec-totals { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+  .sec-totals { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; break-inside: avoid; page-break-inside: avoid; }
   .custom-fields-bar { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 6px; font-size: 0.86em; }
   .cf-chip { display: inline-flex; gap: 5px; align-items: baseline; }
   .totals-card {
-    width: 300px;
+    width: 320px;
     padding: 12px 15px;
     background: ${surfaceBg};
     border: 1px solid ${borderColor};
     border-radius: ${t.borderRadiusPx}px;
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
   .tot-row {
     display: flex; justify-content: space-between; align-items: baseline;
@@ -1712,10 +1813,12 @@ export function renderWorkspaceQuoteTemplateHtml(
     background: ${surfaceBg};
     border-left: 3px solid ${accent};
     border-radius: 0 ${t.borderRadiusPx}px ${t.borderRadiusPx}px 0;
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
   .terms-list { margin: 0; padding-left: 16px; }
   .terms-list li { margin-bottom: 3px; }
-  .sec-signature { display: flex; justify-content: space-between; gap: 36px; margin-top: 14px; }
+  .sec-signature { display: flex; justify-content: space-between; gap: 36px; margin-top: 14px; break-inside: avoid; page-break-inside: avoid; }
   .sig-col { width: 220px; }
   .sig-line { height: 34px; border-bottom: 1.5px solid ${borderColor}; margin-bottom: 6px; }
   .sig-label { font-weight: 700; font-size: 0.9em; color: ${textColor}; }

@@ -176,14 +176,26 @@ export function resolveTargetCase(
   return { matchKind: 'expired', casePointer: cases[cases.length - 1], explicitlyNamed: false };
 }
 
-/** Matches a natural-language item phrase against review lines by singularized token overlap. */
+/** Matches a natural-language item phrase or SKU code against review lines. */
 export function matchLineByPhrase(
   phrase: string,
   lines: readonly ReviewLineLike[],
 ): ReviewLineLike | null {
+  const rawLow = phrase.trim().toLowerCase();
+  if (!rawLow) return null;
+
+  // Priority 1: Exact SKU / itemCode match (case-insensitive word boundary)
+  for (const line of lines) {
+    if (line.excluded || !line.itemCode) continue;
+    const code = line.itemCode.trim().toLowerCase();
+    if (code.length >= 3 && new RegExp(`(?:^|[^a-z0-9])${code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^a-z0-9])`, 'i').test(rawLow)) {
+      return line;
+    }
+  }
+
   const phraseTokens = tokenizeCaseWord(phrase)
     .map(singular)
-    .filter((t) => !/^(?:only|sirf|bas|please|pls|the|all|for|qty|quantity|nos|pcs|units?|kar|karo|do|se|ko|hatao|remove|delete|drop|change|update|set|make|add|more)$/.test(t));
+    .filter((t) => !/^(?:only|sirf|bas|please|pls|the|all|for|from|this|that|quote|quotation|qty|quantity|nos|pcs|units?|kar|karo|do|se|ko|hatao|remove|delete|drop|change|update|override|set|make|add|more)$/.test(t));
   if (phraseTokens.length === 0) return null;
 
   let best: { line: ReviewLineLike; score: number } | null = null;
@@ -521,31 +533,6 @@ export function parseScopedCaseCommand(
     return { ...empty, kind: 'status_query' };
   }
 
-  // 4) Quote-only unavailable custom item ("12 mounting kits, ₹450 each, for model X, sirf is quote mein")
-  const isQuoteOnlyCustom =
-    /\b(?:sirf\s+(?:is|iss)\s+quote\s+mein|only\s+(?:for|in)\s+this\s+quote|quote[\s-]?only|don'?t\s+add\s+to\s+catalog)\b/i.test(
-      trimmed,
-    );
-  if (isQuoteOnlyCustom) {
-    const customM =
-      /(?:add\s+)?(\d+(?:\.\d+)?)\s+([A-Za-z][A-Za-z0-9\s-]{2,60}?)\s*(?:,|at|@)?\s*(?:₹|rs\.?|inr|\$|usd)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:each|per\s+unit|\/-)?(?:\s*,\s*([^,]+?))?(?:\s*,?\s*(?:sirf\s+(?:is|iss)\s+quote|only\s+(?:for|in)\s+this\s+quote|quote[\s-]?only))/i.exec(
-        trimmed,
-      );
-    if (customM?.[1] && customM[2] && customM[3]) {
-      return {
-        ...empty,
-        kind: 'scoped_edit',
-        quoteOnlyCustomLine: {
-          quantity: customM[1],
-          title: customM[2].trim(),
-          unitPrice: customM[3].replace(/,/g, ''),
-          currency: /\$|\busd\b/i.test(trimmed) ? 'USD' : 'INR',
-          note: customM[4]?.trim() || null,
-        },
-      };
-    }
-  }
-
   // 5) Compound / single scoped edits!
   const quantityEdits: ScopedQuoteEditPlan['quantityEdits'] = [];
   const priceEdits: NonNullable<ScopedQuoteEditPlan['priceEdits']> = [];
@@ -553,6 +540,7 @@ export function parseScopedCaseCommand(
   const lineDiscountOverrides: NonNullable<ScopedQuoteEditPlan['lineDiscountOverrides']> = [];
   const customFieldsToAdd: NonNullable<ScopedQuoteEditPlan['customFieldsToAdd']> = [];
   const hiddenSectionsPatch: Record<string, boolean> = {};
+  let quoteOnlyCustomLine: ScopedQuoteEditPlan['quoteOnlyCustomLine'] = null;
   let buyerName: string | null = null;
   let buyerContactName: string | null = null;
   let buyerPhone: string | null = null;
@@ -673,16 +661,21 @@ export function parseScopedCaseCommand(
     }
   }
 
-  // Split into clauses while keeping address phrases and corporate/title abbreviations ("Pvt. Ltd.", "Mr.", "No.") intact
+  // Strip leading meta-opener ("Update this quotation:" / "Edit this quote:") and split cleanly across
+  // numbered steps ("1. ... 2. ..."), newlines, semicolons, and coordinated clauses while keeping "Pvt. Ltd." intact!
+  const normalizedForClauses = trimmed
+    .replace(/^(?:please\s+|pls\s+)?(?:update|edit|modify|revise|change)\s+(?:this|the|my|current)\s+(?:quot(?:e|ation)|draft)\s*[:\-–—]?\s*/i, '')
+    .replace(/(?:^|\s)(\d{1,2})\.\s+(?=[A-Za-z])/g, '\n');
+
   const clauses =
     deliveryAddress || billingAddress
       ? []
-      : trimmed
+      : normalizedForClauses
           .split(
-            /\s*(?:(?:(?<!\b(?:pvt|ltd|inc|corp|co|no|mr|mrs|ms|dr|st|rd|sr|jr))\.(?=\s|$))|[;\n]+|\s+\band\b\s+|\s+\baur\b\s+|,\s+(?=(?:add|set|change|update|hide|show|remove|omit|waive|apply|include|enable|disable|rename|make|keep|don'?t\s+show)\b))\s*/i,
+            /\s*(?:(?:(?<!\b(?:pvt|ltd|inc|corp|co|no|mr|mrs|ms|dr|st|rd|sr|jr))\.(?=\s|$))|[;\n]+|\s+\band\b\s+|\s+\baur\b\s+|,\s+(?=(?:add|set|change|update|override|hide|show|remove|omit|waive|apply|include|enable|disable|rename|make|keep|don'?t\s+show)\b))\s*/i,
           )
-          .map((c) => c.trim())
-          .filter(Boolean);
+          .map((c) => c.replace(/^(?:\d{1,2}[.)]\s*|[-•*]\s*)/, '').trim())
+          .filter((c) => c.length >= 2 && !/^\d+$/.test(c));
 
   for (const clause of clauses) {
     if (/^(?:baaki\s+same|baki\s+same|rest\s+same|billing\s+same|others?\s+same)$/i.test(clause)) {
@@ -881,13 +874,13 @@ export function parseScopedCaseCommand(
       continue;
     }
 
-    // 5b-vii) Unit price / rate edit on a line ("change price of item 2 to 2000", "set rate of DSDR0046 to ₹1,950")
+    // 5b-vii) Unit price / rate edit on a line ("change price of item 2 to 2000", "override unit price of DAHD0043 to ₹15,500 for this quote only")
     if (/\b(?:price|rate|unit\s+price|unit\s+rate|cost)\b/i.test(clause)) {
       const ordPriceM =
-        /\b(?:price|rate|unit\s+price|unit\s+rate|cost)\s+(?:of|for)\s+(?:line|item|#)\s*(\d+)\s*(?:to|as|at|=|:)?\s*(?:₹|rs\.?|inr|\$)?\s*(\d[\d,]*(?:\.\d+)?)\b/i.exec(
+        /\b(?:price|rate|unit\s+price|unit\s+rate|cost)\s+(?:of|for)\s+(?:line|item|#)\s*(\d+)\s*(?:from\s+(?:₹|rs\.?|inr|\$)?\s*\d[\d,]*(?:\.\d+)?\s+)?(?:to|as|at|=|:)?\s*(?:₹|rs\.?|inr|\$)?\s*(\d[\d,]*(?:\.\d+)?)\b/i.exec(
           clause,
         ) ??
-        /\b(?:line|item|#)\s*(\d+)\s*(?:price|rate|unit\s+price|unit\s+rate)\s*(?:to|as|at|=|:)?\s*(?:₹|rs\.?|inr|\$)?\s*(\d[\d,]*(?:\.\d+)?)\b/i.exec(
+        /\b(?:line|item|#)\s*(\d+)\s*(?:price|rate|unit\s+price|unit\s+rate)\s*(?:from\s+(?:₹|rs\.?|inr|\$)?\s*\d[\d,]*(?:\.\d+)?\s+)?(?:to|as|at|=|:)?\s*(?:₹|rs\.?|inr|\$)?\s*(\d[\d,]*(?:\.\d+)?)\b/i.exec(
           clause,
         );
       if (ordPriceM?.[1] && ordPriceM?.[2]) {
@@ -903,7 +896,7 @@ export function parseScopedCaseCommand(
         }
       }
       const namedPriceM =
-        /\b(?:change|set|update|make)\s+(?:the\s+)?(?:unit\s+)?(?:price|rate)\s+(?:of|for)\s+(.+?)\s+(?:to|as|at|=)\s*(?:₹|rs\.?|inr|\$)?\s*(\d[\d,]*(?:\.\d+)?)\b/i.exec(
+        /\b(?:override|change|set|update|make|revise|modify|edit|adjust)\s+(?:the\s+)?(?:unit\s+)?(?:price|rate)\s+(?:of|for)\s+(.+?)\s+(?:from\s+(?:₹|rs\.?|inr|\$)?\s*\d[\d,]*(?:\.\d+)?\s+)?(?:to|as|at|=)\s*(?:₹|rs\.?|inr|\$)?\s*(\d[\d,]*(?:\.\d+)?)\b/i.exec(
           clause,
         );
       if (namedPriceM?.[1] && namedPriceM?.[2]) {
@@ -917,6 +910,40 @@ export function parseScopedCaseCommand(
           });
           continue;
         }
+      }
+    }
+
+    // 5b-viii) Quote-only unavailable custom item ("12 mounting kits, ₹450 each, for model X, sirf is quote mein")
+    //          Runs PER CLAUSE strictly after price overrides, with strict word boundary + stopword guards so
+    //          existing SKU overrides ("Override unit price of DAHD0043 to ₹15,500 for this quote only") NEVER
+    //          create phantom items like "43 pcs of to @ ₹15"!
+    const clauseIsQuoteOnlyCustom =
+      /\b(?:sirf\s+(?:is|iss)\s+quote\s+mein|only\s+(?:for|in)\s+this\s+quote|for\s+this\s+quote\s+only|quote[\s-]?only|don'?t\s+add\s+to\s+catalog)\b/i.test(
+        clause,
+      ) && !/\b(?:override|change|update|set|revise)\s+(?:the\s+)?(?:unit\s+)?(?:price|rate)\b/i.test(clause);
+    if (clauseIsQuoteOnlyCustom && !quoteOnlyCustomLine) {
+      const customM =
+        /(?:^|\b(?:add|include)\s+|\b)(\d+(?:\.\d+)?)\s+(?:(?:pcs|pieces?|units?|nos?\.?|sets?)\s+(?:of\s+)?)?([A-Za-z][A-Za-z0-9\s-]{2,60}?)\s*(?:,|at|@)\s*(?:₹|rs\.?|inr|\$|usd)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:each|per\s+unit|\/-)?(?:\s*,\s*([^,]+?))?(?:\s*,?\s*(?:sirf\s+(?:is|iss)\s+quote|only\s+(?:for|in)\s+this\s+quote|for\s+this\s+quote\s+only|quote[\s-]?only))/i.exec(
+          clause,
+        );
+      const rawCustomTitle = customM?.[2]?.trim() ?? '';
+      const STOP_CUSTOM_TITLE_RE = /^(?:to|for|of|in|at|on|by|from|with|as|only|this|that|quote|quotation|price|rate|unit|item|product)$/i;
+      if (
+        customM?.[1] &&
+        rawCustomTitle.length >= 3 &&
+        /[A-Za-z]{3,}/.test(rawCustomTitle) &&
+        !STOP_CUSTOM_TITLE_RE.test(rawCustomTitle) &&
+        customM[3] &&
+        !matchLineByPhrase(rawCustomTitle, activeLines)
+      ) {
+        quoteOnlyCustomLine = {
+          quantity: customM[1],
+          title: rawCustomTitle,
+          unitPrice: customM[3].replace(/,/g, ''),
+          currency: /\$|\busd\b/i.test(clause) ? 'USD' : 'INR',
+          note: customM[4]?.trim() || null,
+        };
+        continue;
       }
     }
 
@@ -1055,13 +1082,34 @@ export function parseScopedCaseCommand(
         }
       }
 
-      // Named item target ("Sirf sensor faucets 12 kar do", "change sensor faucets to 12")
+      // Explicit "change/update/set quantity of <SKU or item name> [from X] to Y"
+      const qtyOfItemM =
+        /\b(?:change|update|set|make|modify|revise|adjust|increase|decrease|reduce)\s+(?:the\s+)?(?:qty|quantity)\s+(?:of|for)\s+([A-Za-z0-9][A-Za-z0-9\s\-_/]{1,60}?)\s+(?:from\s+\d+(?:\.\d+)?\s+)?(?:to|by|as|=)\s*(\d+(?:\.\d+)?)\b/i.exec(
+          cleanedItemClause,
+        );
+      if (qtyOfItemM?.[1] && qtyOfItemM?.[2]) {
+        const hit = matchLineByPhrase(qtyOfItemM[1].trim(), activeLines);
+        if (hit && !quantityEdits.some((q) => q.lineId === hit.id)) {
+          const val = isDeltaSub ? `-${qtyOfItemM[2]}` : qtyOfItemM[2];
+          quantityEdits.push({
+            lineId: hit.id,
+            ordinal: hit.ordinal,
+            label: hit.itemTitle || hit.requirementText,
+            mode: isDeltaAdd || isDeltaSub ? 'delta' : 'set',
+            value: val,
+            previousQty: hit.quotedQuantity,
+          });
+          continue;
+        }
+      }
+
+      // Named item or SKU target ("Sirf sensor faucets 12 kar do", "change DAHD0081 from 8 to 12")
       // Mandatory whitespace before quantity prevents splitting "12" into "1" + "2"!
       const namedQtyM =
-        /^([A-Za-z][A-Za-z\s-]{2,60}?)\s+(?:(?:ko|ki\s+qty|ki\s+quantity|qty|quantity|to|by|=)\s+)?(\d+(?:\.\d+)?)\s*(?:pcs|pieces?|units?|nos?\.?|qty|quantities?)?\s*(?:kar\s+do|kardo|karo|kar\s+dijiye|rakh\s+do|badha\s+do|kam\s+kar)?$/i.exec(
+        /^([A-Za-z][A-Za-z0-9\s\-_/]{2,60}?)\s+(?:(?:ko|ki\s+qty|ki\s+quantity|qty|quantity|to|by|=)\s+)?(\d+(?:\.\d+)?)\s*(?:pcs|pieces?|units?|nos?\.?|qty|quantities?)?\s*(?:kar\s+do|kardo|karo|kar\s+dijiye|rakh\s+do|badha\s+do|kam\s+kar)?$/i.exec(
           cleanedItemClause,
         ) ??
-        /\b(?:change|update|set|make|increase|decrease|reduce)\s+([A-Za-z][A-Za-z\s-]{2,60}?)\s+(?:(?:qty|quantity)\s+)?(?:to|by|=)\s+(\d+(?:\.\d+)?)\b/i.exec(
+        /\b(?:change|update|set|make|increase|decrease|reduce)\s+([A-Za-z][A-Za-z0-9\s\-_/]{1,60}?)\s+(?:(?:qty|quantity)\s+)?(?:from\s+\d+(?:\.\d+)?\s+)?(?:to|by|=)\s+(\d+(?:\.\d+)?)\b/i.exec(
           cleanedItemClause,
         );
       if (namedQtyM?.[1] && namedQtyM[2]) {
@@ -1089,6 +1137,7 @@ export function parseScopedCaseCommand(
     quantityEdits.length > 0 ||
     priceEdits.length > 0 ||
     removals.length > 0 ||
+    Boolean(quoteOnlyCustomLine) ||
     Boolean(buyerName) ||
     Boolean(buyerContactName) ||
     Boolean(buyerPhone) ||
@@ -1138,6 +1187,7 @@ export function parseScopedCaseCommand(
       hiddenSectionsPatch: Object.keys(hiddenSectionsPatch).length > 0 ? hiddenSectionsPatch : undefined,
       documentTitle,
       greetingText,
+      quoteOnlyCustomLine,
       keepBillingSame,
     };
   }

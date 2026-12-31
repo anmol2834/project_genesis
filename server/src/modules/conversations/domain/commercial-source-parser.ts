@@ -38,6 +38,11 @@ export interface ScopedLineToken {
   sku: string;
   quantity: string | null;
   unit: string | null;
+  discountPct?: number | null;
+  discountAmount?: string | null;
+  unitPriceOverride?: string | null;
+  taxRatePct?: number | null;
+  hsnSacCode?: string | null;
   rawSegment: string;
   start: number;
   end: number;
@@ -463,15 +468,14 @@ function findRecipientSpans(norm: string): Array<{
   }
 
   // 2) Explicit billing AND delivery/shipping address clauses (captures BOTH independently in one message!):
-  //    e.g. "Billing address is 302, Business Square... Delivery address is Warehouse 7..."
-  //    e.g. "Their billing address is 24 MG Road, Bengaluru 560001 and delivery will be at Plot 18, Whitefield Main Road, Bengaluru 560066."
+  //    Protects abbreviations like "S.G. Highway", "Pvt. Ltd.", "No. 402" from premature period truncation!
   const billingAddrRe =
-    /\b(?:their\s+|our\s+|the\s+)?billing\s+address\s*(?:is\s+|[:=-]\s*|\s+)(?!\s*(?:is|same|unchanged)\b)([^\n]+?)(?=(?:\s*(?:[.;\n]|\b(?:and\s+)?(?:delivery|shipping|dispatch)\b|\b(?:they|we|he|she|also|please|give|apply|payment|discount|add|quote|create|need|note|items?|include)\b)|$))/gi;
+    /\b(?:their\s+|our\s+|the\s+)?billing\s+address\s*(?:is\s+|[:=-]\s*|\s+)(?!\s*(?:is|same|unchanged)\b)([^\n]+?)(?=(?:\s*(?:;\s*|\n|\s+-\s+(?=(?:customer|company|contact|billing|shipping|delivery|gstin|gst|tax|state|city|postal|pin|zip|country|phone|mobile|email|use\s+the)\b)|\.\s+(?=(?:They|We|He|She|Their|Our|Contact|Delivery|Shipping|Dispatch|GSTIN|State|Please|Give|Apply|Payment|Discount|Add|Quote|Create|Need|Note|Items?|Products?|Include|Use)\b)|\b(?:and\s+)?(?:delivery|shipping|dispatch)\s+(?:address|to|will|at)\b|\b(?:gstin|state\s+code|use\s+the\s+following)\b|\b(?:state|items?|products?)\s*:|\b(?:they|we|he|she|please|give|apply|payment|discount|items?|products?)\s+(?:need|want|require|give|apply|are|is)\b)|$))/gi;
   for (const m of norm.matchAll(billingAddrRe)) {
     const start = m.index ?? 0;
     const end = start + m[0].length;
     if (results.some((r) => start < r.end && end > r.start)) continue;
-    const content = m[1].trim().replace(/[,;\s]+$/, '');
+    const content = m[1].trim().replace(/[,;\s\-]+$/, '');
     if (content.length >= 4) {
       results.push({ start, end, content, isAddressOnly: true, addressKind: 'billing' });
     }
@@ -1162,16 +1166,428 @@ function extractScopedLinesFromEligibleSpans(
 }
 
 /**
+ * Detects accidentally double-pasted prompts (e.g. a truncated paste of rows 1..13
+ * immediately followed by the complete paste of rows 1..15 starting with the same
+ * opening sentence) and keeps the complete copy cleanly.
+ */
+export function deduplicateRepeatedPrompt(norm: string): string {
+  if (norm.length < 120) return norm;
+  const anchorLen = Math.min(48, Math.floor(norm.length / 3));
+  if (anchorLen < 28) return norm;
+  const anchor = norm.slice(0, anchorLen);
+  const secondIdx = norm.indexOf(anchor, anchorLen);
+  if (secondIdx > 0) {
+    const firstPart = norm.slice(0, secondIdx);
+    const secondPart = norm.slice(secondIdx);
+    // Keep the longer/complete copy when the opening prompt was accidentally pasted twice
+    if (secondPart.length >= firstPart.length * 0.85) {
+      return secondPart.trim();
+    }
+  }
+  return norm;
+}
+
+interface StructuredPartyExtraction {
+  spans: RoleSpan[];
+  facts: Partial<WholeMessageCommercialFacts>;
+}
+
+const PARTY_FIELD_LABEL_RE =
+  /(?:^|[\n|]|\s+-\s+|\s+•\s+|\s+\*\s+|\s+)(?:\*\*)?(customer\s+name|company\s+name|buyer\s+name|client\s+name|ship\s*to\s+company|shipping\s+company|consignee\s+name|contact\s+person|contact\s+name|attn\.?|phone(?:\s+no\.?|\s+number)?|mobile(?:\s+no\.?|\s+number)?|email(?:\s+id|\s+address)?|e-mail|billing\s+address|shipping\s+address|delivery\s+address|address|city|state\s+code|state|postal\s+code|pin\s*code|zip(?:\s+code)?|country|gstin|gst\s*(?:no\.?|number)|tax\s*id)(?:\*\*)?\s*:\s*/gi;
+
+function extractStructuredMarkdownPartyBlocks(norm: string): StructuredPartyExtraction {
+  const spans: RoleSpan[] = [];
+  const facts: Partial<WholeMessageCommercialFacts> = {};
+
+  // Match explicit **Billing Details** / **Shipping Details** / **Buyer Details** sections
+  // up to the next section header, markdown table, or item list introducer.
+  const sectionHeaderRe =
+    /(?:\*\*|#{1,4}\s*)?\b(billing\s+details|buyer\s+details|customer\s+details|client\s+details|bill\s+to(?:\s+details)?|shipping\s+details|delivery\s+details|ship\s+to(?:\s+details)?)\b(?:\*\*)?\s*[:\-–—]?\s*/gi;
+  const headers = [...norm.matchAll(sectionHeaderRe)].map((m) => ({
+    kind: /ship|deliver/i.test(m[1]) ? ('shipping' as const) : ('billing' as const),
+    start: m.index ?? 0,
+    contentStart: (m.index ?? 0) + m[0].length,
+  }));
+
+  const stopRe =
+    /(?=(?:\*\*(?:billing|shipping|delivery|buyer|customer|client|product|item|line|quotation|terms|payment|bank)\b|\|\s*(?:no\.?|s\.?\s*no\.?|sr\.?\s*no\.?|#|sku|product|item|code|model)\b|\b(?:use\s+the\s+following|following\s+(?:are\s+the\s+)?(?:products?|items?|skus?|quantities)|items?\s*:|products?\s*:|line\s+items?\s*:|please\s+(?:apply|give|add|quote|create|make|prepare)\b)))/i;
+
+  for (let i = 0; i < headers.length; i += 1) {
+    const h = headers[i];
+    const nextHdrStart = i + 1 < headers.length ? headers[i + 1].start : norm.length;
+    const rawSlice = norm.slice(h.contentStart, nextHdrStart);
+    const stopMatch = stopRe.exec(rawSlice);
+    const sectionEnd = stopMatch ? h.contentStart + stopMatch.index : nextHdrStart;
+    const sectionBody = norm.slice(h.contentStart, sectionEnd);
+
+    const fieldMatches = [...sectionBody.matchAll(PARTY_FIELD_LABEL_RE)];
+    if (fieldMatches.length === 0) continue;
+
+    let maxFieldEnd = h.contentStart;
+    for (let f = 0; f < fieldMatches.length; f += 1) {
+      const fm = fieldMatches[f];
+      const label = fm[1].toLowerCase().replace(/\s+/g, ' ').trim();
+      const valStart = (fm.index ?? 0) + fm[0].length;
+      const valEnd = f + 1 < fieldMatches.length ? (fieldMatches[f + 1].index ?? sectionBody.length) : sectionBody.length;
+      let val = sectionBody
+        .slice(valStart, valEnd)
+        .replace(/[\n\r]+/g, ', ')
+        .replace(/\s*[-–—•|]+\s*$/, '')
+        .replace(/\*\*/g, '')
+        .trim();
+      if (!val) continue;
+      maxFieldEnd = Math.max(maxFieldEnd, h.contentStart + valEnd);
+
+      const isShip = h.kind === 'shipping' || label.startsWith('ship') || label.startsWith('delivery') || label.startsWith('consignee');
+
+      if (label === 'customer name' || label === 'company name' || label === 'buyer name' || label === 'client name' || label === 'ship to company' || label === 'shipping company' || label === 'consignee name') {
+        if (isShip) {
+          if (!facts.buyerShipToName) facts.buyerShipToName = val;
+        } else {
+          if (!facts.buyerName) facts.buyerName = val;
+        }
+      } else if (label === 'contact person' || label === 'contact name' || label.startsWith('attn')) {
+        if (isShip) {
+          if (!facts.buyerShipToContactName) facts.buyerShipToContactName = val;
+        } else {
+          if (!facts.buyerContactName) facts.buyerContactName = val;
+        }
+      } else if (label.startsWith('phone') || label.startsWith('mobile')) {
+        if (isShip) {
+          if (!facts.buyerShipToPhone) facts.buyerShipToPhone = val;
+        } else {
+          if (!facts.buyerPhone) facts.buyerPhone = val;
+        }
+      } else if (label.startsWith('email') || label === 'e-mail') {
+        if (!facts.buyerEmail) facts.buyerEmail = val.toLowerCase();
+      } else if (label === 'billing address' || label === 'shipping address' || label === 'delivery address' || label === 'address') {
+        if (isShip) {
+          if (!facts.buyerShipToAddress) facts.buyerShipToAddress = val;
+        } else {
+          if (!facts.buyerAddress) facts.buyerAddress = val;
+        }
+      } else if (label === 'city') {
+        if (isShip) {
+          if (!facts.buyerShipToCity) facts.buyerShipToCity = val;
+        } else {
+          if (!facts.buyerCity) facts.buyerCity = val;
+        }
+      } else if (label === 'state code') {
+        const codeM = /\b(\d{1,2})\b/.exec(val);
+        if (codeM) {
+          const code = codeM[1].padStart(2, '0');
+          if (isShip) {
+            if (!facts.buyerShipToStateCode) facts.buyerShipToStateCode = code;
+          } else {
+            if (!facts.buyerStateCode) facts.buyerStateCode = code;
+          }
+        }
+      } else if (label === 'state') {
+        if (isShip) {
+          if (!facts.buyerShipToState) facts.buyerShipToState = val;
+        } else {
+          if (!facts.buyerState) facts.buyerState = val;
+        }
+      } else if (label === 'postal code' || label.startsWith('pin') || label.startsWith('zip')) {
+        if (isShip) {
+          if (!facts.buyerShipToPostalCode) facts.buyerShipToPostalCode = val;
+        } else {
+          if (!facts.buyerPostalCode) facts.buyerPostalCode = val;
+        }
+      } else if (label === 'country') {
+        if (isShip) {
+          if (!facts.buyerShipToCountry) facts.buyerShipToCountry = val;
+        } else {
+          if (!facts.buyerCountry) facts.buyerCountry = val;
+        }
+      } else if (label === 'gstin' || label.startsWith('gst') || label === 'tax id') {
+        const cleanTax = val.split(/\s+/)[0]?.trim() ?? val;
+        if (isPlaceholderTaxIdValue(cleanTax)) {
+          if (!isShip && !facts.buyerTaxIdPlaceholder) facts.buyerTaxIdPlaceholder = cleanTax;
+        } else if (/\d/.test(cleanTax)) {
+          if (isShip) {
+            if (!facts.buyerShipToTaxId) facts.buyerShipToTaxId = cleanTax.toUpperCase();
+          } else {
+            if (!facts.buyerTaxId) facts.buyerTaxId = cleanTax.toUpperCase();
+          }
+        }
+      }
+    }
+
+    if (maxFieldEnd > h.start) {
+      spans.push({ start: h.start, end: maxFieldEnd, role: 'recipient_block' });
+    }
+  }
+
+  return { spans, facts };
+}
+
+interface MarkdownTableParseResult {
+  lines: ScopedLineToken[];
+  tableSpans: RoleSpan[];
+  hasPerLineDiscounts: boolean;
+}
+
+/**
+ * Parses Markdown pipe tables — supporting BOTH newline-separated tables and
+ * single-line flattened paste tables (`| No. | Product SKU | Quantity | Discount | |---|---|...| | 1 | DAHD0081 | 8 | 12% | ...`).
+ * Preserves per-line discountPct, fixed discountAmount, unitPriceOverride, taxRatePct, and hsnSacCode.
+ * Deduplicates accidental repeated table pastes when a second table restarts at row #1 with identical SKUs.
+ */
+function extractMarkdownTableLines(norm: string, claimedNonItem: RoleSpan[]): MarkdownTableParseResult {
+  const tableSpans: RoleSpan[] = [];
+  const tables: Array<{ lines: ScopedLineToken[]; start: number; end: number }> = [];
+
+  // Match header row + separator row (`|---|---|...`) even when flattened onto one line with `| |`
+  const tableHeaderRe =
+    /(\|[^|\n]+(?:\|[^|\n]+)+\|)\s*(?:\n\s*)?(\|\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|)/g;
+
+  const headerMatches = [...norm.matchAll(tableHeaderRe)];
+  if (headerMatches.length === 0) {
+    return { lines: [], tableSpans: [], hasPerLineDiscounts: false };
+  }
+
+  for (let hIdx = 0; hIdx < headerMatches.length; hIdx += 1) {
+    const hm = headerMatches[hIdx];
+    const tableStart = hm.index ?? 0;
+    const bodyStart = tableStart + hm[0].length;
+    if (overlapsAny(claimedNonItem, tableStart, bodyStart)) continue;
+
+    const nextTableStart = hIdx + 1 < headerMatches.length ? (headerMatches[hIdx + 1].index ?? norm.length) : norm.length;
+    const headers = hm[1]
+      .split('|')
+      .slice(1, -1)
+      .map((c) => c.trim().toLowerCase());
+    if (headers.length < 2) continue;
+
+    const colCount = headers.length;
+    const colNo = headers.findIndex((h) => /^(?:no\.?|s\.?\s*no\.?|sr\.?\s*no\.?|#|line)$/.test(h));
+    const colSku = headers.findIndex((h) => /\b(?:sku|code|model|part|catalog)\b/.test(h));
+    const colItem = headers.findIndex((h) => /\b(?:product|item|name|description|particulars|service)\b/.test(h));
+    const colQty = headers.findIndex((h) => /\b(?:qty|quantity|nos|units?|pcs|count)\b/.test(h));
+    const colUnit = headers.findIndex((h) => /\b(?:unit|uom)\b/.test(h));
+    const colDisc = headers.findIndex((h) => /\b(?:disc(?:ount)?)\b/.test(h));
+    const colRate = headers.findIndex((h) => /\b(?:rate|unit\s*price|price)\b/.test(h));
+    const colTax = headers.findIndex((h) => /\b(?:tax|gst|vat)\b/.test(h));
+    const colHsn = headers.findIndex((h) => /\b(?:hsn|sac)\b/.test(h));
+
+    // Must have at least a SKU or Item column AND a Qty/Discount/Rate column to treat as a quotation line table
+    const idCol = colSku >= 0 ? colSku : colItem;
+    if (idCol < 0 || (colQty < 0 && colDisc < 0 && colRate < 0)) continue;
+
+    // Extract rows of exact `colCount` cells (`| c1 | c2 | ... | cN |`) sequentially starting from `bodyStart`
+    const bodySlice = norm.slice(bodyStart, nextTableStart);
+    const rowPattern = new RegExp(
+      `\\|(?:[^|\\n]*\\|){${colCount}}`,
+      'g',
+    );
+    const parsedRows: ScopedLineToken[] = [];
+    let tableEnd = bodyStart;
+    let lastRowEndRel = 0;
+
+    for (const rm of bodySlice.matchAll(rowPattern)) {
+      const relStart = rm.index ?? 0;
+      const gap = bodySlice.slice(lastRowEndRel, relStart).trim();
+      // Stop if non-whitespace narrative text breaks the table block
+      if (gap.length > 0 && !/^\|\s*$/.test(gap)) break;
+      const relEnd = relStart + rm[0].length;
+      lastRowEndRel = relEnd;
+      tableEnd = bodyStart + relEnd;
+
+      const cells = rm[0]
+        .split('|')
+        .slice(1, -1)
+        .map((c) => c.trim());
+      if (cells.length !== colCount) continue;
+      // Skip separator or repeated header rows
+      if (cells.every((c) => /^:?-+:?$/.test(c) || c === '')) continue;
+
+      const rawIdCell = cells[idCol] ?? '';
+      if (!rawIdCell) continue;
+      // Extract clean SKU token when SKU column is designated, otherwise keep code/name
+      let skuVal = rawIdCell;
+      if (colSku >= 0) {
+        const skuMatch = COMMERCIAL_SKU_TOKEN_RE.exec(rawIdCell);
+        COMMERCIAL_SKU_TOKEN_RE.lastIndex = 0;
+        if (skuMatch?.[0]) skuVal = skuMatch[0].trim();
+      } else {
+        const skuMatch = COMMERCIAL_SKU_TOKEN_RE.exec(rawIdCell);
+        COMMERCIAL_SKU_TOKEN_RE.lastIndex = 0;
+        if (!skuMatch?.[0]) continue;
+        skuVal = skuMatch[0].trim();
+      }
+
+      let qty: string | null = null;
+      let unit: string | null = null;
+      if (colQty >= 0 && cells[colQty]) {
+        const qm = /^(\d+(?:,\d+)*(?:\.\d+)?)\s*([A-Za-z]+)?/.exec(cells[colQty]);
+        if (qm?.[1]) {
+          const parsedQ = parseNumToken(qm[1]);
+          if (parsedQ && new Decimal(parsedQ).gt(0)) qty = parsedQ;
+          if (qm[2] && UNIT_TOKEN_RE.test(qm[2])) unit = qm[2].toLowerCase();
+        }
+      }
+      if (colUnit >= 0 && cells[colUnit] && !unit) {
+        unit = cells[colUnit].toLowerCase();
+      }
+
+      let discountPct: number | null = null;
+      let discountAmount: string | null = null;
+      if (colDisc >= 0 && cells[colDisc]) {
+        const dCell = cells[colDisc];
+        const pctM = /(\d+(?:\.\d+)?)\s*%/.exec(dCell);
+        const fixedM = /(?:₹|rs\.?|inr|usd|\$)\s*(\d[\d,]*(?:\.\d+)?)/i.exec(dCell);
+        const bareNum = /^(\d+(?:\.\d+)?)$/.exec(dCell);
+        if (pctM?.[1]) {
+          const n = Number(pctM[1]);
+          if (Number.isFinite(n) && n >= 0 && n <= 100) discountPct = n;
+        } else if (fixedM?.[1]) {
+          discountAmount = fixedM[1].replace(/,/g, '');
+        } else if (bareNum?.[1]) {
+          const n = Number(bareNum[1]);
+          if (Number.isFinite(n) && n >= 0 && n <= 100) discountPct = n;
+        }
+      }
+
+      let unitPriceOverride: string | null = null;
+      if (colRate >= 0 && cells[colRate]) {
+        const rmRate = /(\d[\d,]*(?:\.\d+)?)/.exec(cells[colRate]);
+        if (rmRate?.[1]) unitPriceOverride = rmRate[1].replace(/,/g, '');
+      }
+
+      let taxRatePct: number | null = null;
+      if (colTax >= 0 && cells[colTax]) {
+        const tm = /(\d+(?:\.\d+)?)\s*%?/.exec(cells[colTax]);
+        if (tm?.[1]) {
+          const n = Number(tm[1]);
+          if (Number.isFinite(n) && n >= 0 && n <= 100) taxRatePct = n;
+        }
+      }
+
+      let hsnSacCode: string | null = null;
+      if (colHsn >= 0 && cells[colHsn]) {
+        const hmCode = /[A-Za-z0-9]{4,12}/.exec(cells[colHsn]);
+        if (hmCode?.[0]) hsnSacCode = hmCode[0].toUpperCase();
+      }
+
+      // Skip stray trailing row index fragments (e.g. broken row number cell with non-SKU text)
+      if (colNo >= 0 && cells[colNo] && !/^\d+$/.test(cells[colNo]) && !/\d/.test(skuVal)) continue;
+
+      parsedRows.push({
+        sku: skuVal,
+        quantity: qty,
+        unit,
+        discountPct,
+        discountAmount,
+        unitPriceOverride,
+        taxRatePct,
+        hsnSacCode,
+        rawSegment: rm[0].trim(),
+        start: bodyStart + relStart,
+        end: bodyStart + relEnd,
+        quantitySource: qty ? 'explicit' : 'none',
+      });
+    }
+
+    if (parsedRows.length > 0) {
+      tables.push({ lines: parsedRows, start: tableStart, end: tableEnd });
+      tableSpans.push({ start: tableStart, end: tableEnd, role: 'item_clause' });
+    }
+  }
+
+  if (tables.length === 0) {
+    return { lines: [], tableSpans: [], hasPerLineDiscounts: false };
+  }
+
+  // Deduplicate accidental repeated table paste (e.g. truncated 13-row table followed by complete 15-row table)
+  let finalTables = tables;
+  if (tables.length >= 2) {
+    const kept: typeof tables = [];
+    for (const tbl of tables) {
+      const tblSkuSet = new Set(tbl.lines.map((l) => l.sku.toLowerCase()));
+      const duplicateIdx = kept.findIndex((prev) => {
+        const prevSkus = prev.lines.map((l) => l.sku.toLowerCase());
+        const overlap = prevSkus.filter((s) => tblSkuSet.has(s)).length;
+        const minLen = Math.min(prevSkus.length, tbl.lines.length);
+        return minLen >= 2 && overlap / minLen >= 0.7;
+      });
+      if (duplicateIdx >= 0) {
+        if (tbl.lines.length >= kept[duplicateIdx].lines.length) {
+          kept[duplicateIdx] = tbl;
+        }
+      } else {
+        kept.push(tbl);
+      }
+    }
+    finalTables = kept;
+  }
+
+  const allLines = finalTables.flatMap((t) => t.lines);
+  const hasPerLineDiscounts = allLines.some((l) => l.discountPct !== null && l.discountPct !== undefined);
+  return { lines: allLines, tableSpans, hasPerLineDiscounts };
+}
+
+function extractAdditionalChargesFromText(
+  norm: string,
+  claimed: RoleSpan[],
+  currency: string,
+): {
+  charges: NonNullable<WholeMessageCommercialFacts['additionalCharges']>;
+  spans: RoleSpan[];
+} {
+  const charges: NonNullable<WholeMessageCommercialFacts['additionalCharges']> = [];
+  const spans: RoleSpan[] = [];
+  const re =
+    /\b(?:(?:add|include|plus|with|charge)\s+)?(packaging|packing|handling|installation|commissioning|unloading|insurance|inspection)\s*(?:charges?|fees?|cost)?\s*(?:of|is|:|=|@)?\s*(?:₹|rs\.?|inr|usd|\$|€|£)?\s*(\d[\d,]*(?:\.\d+)?)\b|\b(?:₹|rs\.?|inr|usd|\$|€|£)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:\/-)?\s*(packaging|packing|handling|installation|commissioning|unloading|insurance)\s*(?:charges?|fees?|cost)\b/gi;
+
+  for (const m of norm.matchAll(re)) {
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    if (overlapsAny(claimed, start, end)) continue;
+    const rawCat = (m[1] ?? m[4] ?? '').toLowerCase();
+    const rawAmt = (m[2] ?? m[3] ?? '').replace(/,/g, '');
+    if (!rawCat || !rawAmt) continue;
+    const category =
+      rawCat === 'packing' || rawCat === 'packaging'
+        ? ('packaging' as const)
+        : rawCat === 'handling' || rawCat === 'unloading'
+          ? ('handling' as const)
+          : rawCat === 'installation' || rawCat === 'commissioning'
+            ? ('installation' as const)
+            : ('custom' as const);
+    const label = `${rawCat[0].toUpperCase()}${rawCat.slice(1)} Charges`;
+    charges.push({
+      id: `chg_${category}_${charges.length + 1}`,
+      category,
+      label,
+      amount: rawAmt,
+      currency,
+      taxable: true,
+    });
+    spans.push({ start, end, role: 'freight' });
+  }
+  return { charges, spans };
+}
+
+/**
  * Single shared interpretation of a commercial message (chat turn, follow-up, or RFQ caption).
  */
 export function parseCommercialMessage(rawText: string): ParsedCommercialMessage {
-  const norm = normalizePreserveLines(rawText).trim();
+  const norm = deduplicateRepeatedPrompt(normalizePreserveLines(rawText).trim());
   const spans: RoleSpan[] = [];
   const facts: WholeMessageCommercialFacts = {};
+
+  // 0) High-priority structured Billing & Shipping Details parser (**Billing Details** - Customer Name: ... - Billing Address: ... - GSTIN: ... - State: ... - State Code: ...)
+  const structuredParty = extractStructuredMarkdownPartyBlocks(norm);
+  if (structuredParty.spans.length > 0) {
+    spans.push(...structuredParty.spans);
+    Object.assign(facts, structuredParty.facts);
+  }
 
   // 1) Identify recipient/signature/address blocks FIRST so they are isolated from SKU scanning
   const recipientBlocks = findRecipientSpans(norm);
   for (const blk of recipientBlocks) {
+    if (overlapsAny(spans, blk.start, blk.end)) continue;
     spans.push({ start: blk.start, end: blk.end, role: blk.isAddressOnly ? 'address' : 'recipient_block' });
     if (blk.isAddressOnly) {
       if (!blk.content.trim()) continue;
@@ -1211,10 +1627,10 @@ export function parseCommercialMessage(rawText: string): ParsedCommercialMessage
   // 2) Extract whole-message contact person, tax ID, email, phone outside recipient blocks if not already found
   if (!facts.buyerContactName) {
     const contactPersonRe =
-      /\b(?:contact\s+person|contact\s+name|attn\.?|attention|kind\s+attn\.?)\s*[:=-]\s*([A-Za-z][A-Za-z.\s'-]{1,60}?)(?=(?:\s*(?:\.|,|\n|;|\b(?:billing|delivery|shipping|address|phone|mobile|email|gst|gstin|items?|products?)\b|$)))/i;
+      /\b(?:contact\s+person|contact\s+name|attn\.?|attention|kind\s+attn\.?)\s*[:=-]\s*([A-Za-z][A-Za-z.\s'-]{1,60}?)(?=(?:\s*(?:\s+-\s+|\.|,|\n|;|\b(?:billing|delivery|shipping|address|phone|mobile|email|gst|gstin|state|city|postal|country|items?|products?)\b|$)))/i;
     const cpM = contactPersonRe.exec(norm);
     if (cpM?.[1] && !overlapsAny(spans, cpM.index, cpM.index + cpM[0].length)) {
-      const cleanedContact = cpM[1].trim().replace(/[.,;:\s]+$/, '');
+      const cleanedContact = cpM[1].trim().replace(/[.,;:\s\-]+$/, '');
       if (cleanedContact.length >= 2 && !/\d/.test(cleanedContact)) {
         facts.buyerContactName = cleanedContact;
         let cpEnd = cpM.index + cpM[0].length;
@@ -1313,19 +1729,37 @@ export function parseCommercialMessage(rawText: string): ParsedCommercialMessage
     }
   }
 
+  // 3b) Extract structured additional charges (packaging, handling, installation, custom)
+  const addChargesHit = extractAdditionalChargesFromText(norm, spans, currency);
+  if (addChargesHit.charges.length > 0) {
+    facts.additionalCharges = addChargesHit.charges;
+    spans.push(...addChargesHit.spans);
+  }
+
+  // 3c) Parse Markdown product tables BEFORE whole-message discount scanning so per-line table
+  //     discounts (e.g. `| 1 | DAHD0081 | 8 | 12% |`) are preserved per SKU and NEVER clobbered!
+  const mdTables = extractMarkdownTableLines(norm, spans);
+  if (mdTables.tableSpans.length > 0) {
+    spans.push(...mdTables.tableSpans);
+  }
+
   // 4) Discount percentage (mask the entire standalone discount phrase/sentence including indirect objects
   //    like "Please give them a 10% discount." or bare trailing "Apply 10%" when NOT tax/advance!)
-  const discMatch =
-    /\b(?:(?:please|pls)\s+)?(?:(?:give|apply|add|offer|grant|provide|with|allow)\s+(?:(?:them|us|him|her|me|client|buyer|customer|the\s+(?:client|buyer|customer))\s+)?)?(?:a\s+|an\s+)?(\d+(?:\.\d+)?)\s*%\s*(?:off|discount)(?:\s+(?:for\s+(?:them|us|the\s+client)|on\s+(?:all\s+)?(?:products?|items?|lines?|everything|total|order)|overall))?[.!]?|\b(?:(?:please|pls)\s+)?(?:(?:give|apply|add|offer|grant|provide|allow)\s+(?:(?:them|us|him|her|me|client|buyer|customer|the\s+(?:client|buyer|customer))\s+)?)?(?:a\s+|an\s+)?discount\s*(?:of|:|=)?\s*(\d+(?:\.\d+)?)\s*%(?:\s+(?:for\s+(?:them|us|the\s+client)|on\s+(?:all\s+)?(?:products?|items?|lines?|everything|total|order)|overall))?[.!]?|\b(?:(?:please|pls)\s+)?(?:apply|give|offer|grant)\s+(?:(?:them|us|the\s+client)\s+)?(?:a\s+)?(\d+(?:\.\d+)?)\s*%(?!\s*(?:gst|igst|cgst|sgst|vat|tax|advance|deposit|down\s*payment))(?:\s+(?:on\s+(?:all\s+)?(?:products?|items?|lines?|total|order)|overall))?[.!]?/i.exec(
-      norm,
-    );
-  const rawDisc = discMatch?.[1] ?? discMatch?.[2] ?? discMatch?.[3];
-  if (rawDisc) {
-    const pct = Number(rawDisc);
-    if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
-      facts.discountPct = pct;
-      if (discMatch && discMatch.index !== undefined) {
-        spans.push({ start: discMatch.index, end: discMatch.index + discMatch[0].length, role: 'discount' });
+  //    Skip if it overlaps a Markdown table or already-claimed span!
+  const discRe =
+    /\b(?:(?:please|pls)\s+)?(?:(?:give|apply|add|offer|grant|provide|with|allow)\s+(?:(?:them|us|him|her|me|client|buyer|customer|the\s+(?:client|buyer|customer))\s+)?)?(?:a\s+|an\s+)?(\d+(?:\.\d+)?)\s*%\s*(?:off|discount)(?:\s+(?:for\s+(?:them|us|the\s+client)|on\s+(?:all\s+)?(?:products?|items?|lines?|everything|total|order)|overall))?[.!]?|\b(?:(?:please|pls)\s+)?(?:(?:give|apply|add|offer|grant|provide|allow)\s+(?:(?:them|us|him|her|me|client|buyer|customer|the\s+(?:client|buyer|customer))\s+)?)?(?:a\s+|an\s+)?discount\s*(?:of|:|=)?\s*(\d+(?:\.\d+)?)\s*%(?:\s+(?:for\s+(?:them|us|the\s+client)|on\s+(?:all\s+)?(?:products?|items?|lines?|everything|total|order)|overall))?[.!]?|\b(?:(?:please|pls)\s+)?(?:apply|give|offer|grant)\s+(?:(?:them|us|the\s+client)\s+)?(?:a\s+)?(\d+(?:\.\d+)?)\s*%(?!\s*(?:gst|igst|cgst|sgst|vat|tax|advance|deposit|down\s*payment))(?:\s+(?:on\s+(?:all\s+)?(?:products?|items?|lines?|total|order)|overall))?[.!]?/gi;
+  if (!mdTables.hasPerLineDiscounts) {
+    for (const discMatch of norm.matchAll(discRe)) {
+      const mStart = discMatch.index ?? 0;
+      const mEnd = mStart + discMatch[0].length;
+      if (overlapsAny(spans, mStart, mEnd)) continue;
+      const rawDisc = discMatch[1] ?? discMatch[2] ?? discMatch[3];
+      if (!rawDisc) continue;
+      const pct = Number(rawDisc);
+      if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+        facts.discountPct = pct;
+        spans.push({ start: mStart, end: mEnd, role: 'discount' });
+        break;
       }
     }
   }
@@ -1368,7 +1802,8 @@ export function parseCommercialMessage(rawText: string): ParsedCommercialMessage
 
   // 7) Extract scoped SKU lines ONLY from eligible item spans (excluding recipient, address, freight, discount, phone, email, tax spans!)
   const docRefs = extractCommercialDocRefs(norm);
-  const { lines, combinedTotals } = extractScopedLinesFromEligibleSpans(norm, eligibleItemSpans, docRefs, spans);
+  const { lines: inlineLines, combinedTotals } = extractScopedLinesFromEligibleSpans(norm, eligibleItemSpans, docRefs, spans);
+  const lines = [...mdTables.lines, ...inlineLines].sort((a, b) => a.start - b.start);
 
   const eligibleItemText = eligibleItemSpans
     .map((s) => s.text)

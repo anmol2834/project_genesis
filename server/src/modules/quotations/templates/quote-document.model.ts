@@ -46,6 +46,10 @@ export interface QuotePartyBlock {
   tradingName?: string | null;
   contactName?: string | null;
   address?: string | null;
+  city?: string | null;
+  state?: string | null;
+  stateCode?: string | null;
+  postalCode?: string | null;
   cityStateZip?: string | null;
   country?: string | null;
   email?: string | null;
@@ -53,6 +57,28 @@ export interface QuotePartyBlock {
   website?: string | null;
   taxId?: string | null;
   registrationLabel?: string | null;
+}
+
+export interface QuoteBankDetails {
+  bankName?: string | null;
+  accountName?: string | null;
+  accountNumber?: string | null;
+  ifscCode?: string | null;
+  branchName?: string | null;
+  swiftCode?: string | null;
+  upiId?: string | null;
+  notes?: string | null;
+}
+
+export interface QuoteAdditionalChargeDoc {
+  id: string;
+  category: 'shipping' | 'freight' | 'packaging' | 'handling' | 'installation' | 'custom';
+  label: string;
+  amount: string;
+  taxable: boolean;
+  taxRatePct?: string | null;
+  taxAmount: string;
+  totalAmount: string;
 }
 
 export interface QuoteSellerLogo {
@@ -83,8 +109,11 @@ export interface QuoteDocumentLine {
   unit: string | null;
   billingBasis: string | null;
   unitPrice: string | null;
+  catalogUnitPrice?: string | null;
+  priceOverridden?: boolean;
   currency: string | null;
   discountPct: string;
+  discountAmount?: string | null;
   lineGross: string | null;
   lineDiscount: string | null;
   lineSubtotal: string | null;
@@ -138,7 +167,11 @@ export interface QuoteCanonicalTotals {
   freightMode?: 'included' | 'chargeable' | 'waived' | 'inapplicable' | 'unresolved' | null;
   freightAmount?: string | null;
   freightLabel?: string | null;
-  taxBreakdown?: Array<{ label: string; ratePct: string; amount: string }>;
+  additionalCharges?: QuoteAdditionalChargeDoc[];
+  additionalChargesTotal?: string | null;
+  additionalChargesTaxTotal?: string | null;
+  supplyType?: 'intrastate' | 'interstate' | 'ut' | 'export' | 'none' | null;
+  taxBreakdown?: Array<{ label: string; ratePct: string; amount: string; code?: string }>;
   /** Optional separately-labeled refundable deposit (never folded into rental charge). */
   refundableDepositTotal?: string | null;
 }
@@ -230,6 +263,7 @@ export interface QuoteDocument {
     assumptions?: string[];
     notes?: string;
   };
+  bankDetails?: QuoteBankDetails | null;
   signatory?: {
     name?: string | null;
     title?: string | null;
@@ -307,18 +341,45 @@ export function normalizeCanonicalTotals(
         : null,
     freightAmount: typeof obj.freightAmount === 'string' ? obj.freightAmount : null,
     freightLabel: typeof obj.freightLabel === 'string' ? obj.freightLabel : null,
-    taxBreakdown: Array.isArray(obj.taxBreakdown)
-      ? (obj.taxBreakdown as Array<{ label: string; ratePct: string; amount: string }>)
+    additionalCharges: Array.isArray(obj.additionalCharges)
+      ? (obj.additionalCharges as QuoteAdditionalChargeDoc[])
       : undefined,
+    additionalChargesTotal: typeof obj.additionalChargesTotal === 'string' ? obj.additionalChargesTotal : null,
+    additionalChargesTaxTotal: typeof obj.additionalChargesTaxTotal === 'string' ? obj.additionalChargesTaxTotal : null,
+    supplyType:
+      obj.supplyType === 'intrastate' ||
+      obj.supplyType === 'interstate' ||
+      obj.supplyType === 'ut' ||
+      obj.supplyType === 'export' ||
+      obj.supplyType === 'none'
+        ? obj.supplyType
+        : null,
+    taxBreakdown: Array.isArray(obj.taxBreakdown)
+      ? (obj.taxBreakdown as Array<{ label: string; ratePct: string; amount: string; code?: string }>)
+      : Array.isArray(obj.taxComponents)
+        ? (obj.taxComponents as Array<{ code?: string; label: string; rate: string; amount: string }>).map((c) => {
+            const rNum = Number(c.rate);
+            const pctStr = Number.isFinite(rNum)
+              ? String(rNum <= 1 ? Math.round(rNum * 10000) / 100 : rNum)
+              : c.rate;
+            return {
+              code: c.code,
+              label: c.label,
+              ratePct: pctStr,
+              amount: c.amount,
+            };
+          })
+        : undefined,
     refundableDepositTotal: typeof obj.refundableDepositTotal === 'string' ? obj.refundableDepositTotal : null,
   };
 }
 
-/** Computes canonical per-line gross, discount, and net using Decimal ROUND_HALF_UP. */
+/** Computes canonical per-line gross, discount (% and/or fixed), and net using Decimal ROUND_HALF_UP. */
 export function computeCanonicalLineAmounts(line: {
   unitPrice: string | null;
   quotedQuantity: string | null;
   discountPct: string | number;
+  discountAmount?: string | number | null;
 }): { lineGross: string | null; lineDiscount: string | null; lineSubtotal: string | null } {
   if (!line.unitPrice || !line.quotedQuantity) {
     return { lineGross: null, lineDiscount: null, lineSubtotal: null };
@@ -327,8 +388,13 @@ export function computeCanonicalLineAmounts(line: {
     const unit = new Decimal(line.unitPrice);
     const qty = new Decimal(line.quotedQuantity);
     const discPct = new Decimal(line.discountPct || 0);
+    const fixedDisc =
+      line.discountAmount !== undefined && line.discountAmount !== null && String(line.discountAmount).trim() !== ''
+        ? Decimal.max(0, new Decimal(String(line.discountAmount).replace(/,/g, '')))
+        : new Decimal(0);
     const gross = unit.times(qty).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-    const disc = gross.times(discPct).div(100).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    const pctDisc = gross.times(discPct).div(100).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    const disc = Decimal.min(gross, pctDisc.plus(fixedDisc)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
     const net = gross.minus(disc).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
     return {
       lineGross: gross.toFixed(2),

@@ -66,6 +66,9 @@ const QTY_HEADER_RE = /\b(qty|quantity|nos|units?|count|volume|order[\s_-]?qty|r
 const UNIT_HEADER_RE = /\b(uom|unit|measure)\b/i;
 const TIER_HEADER_RE = /\b(tier|price[\s_-]?list|segment|buyer[\s_-]?type|channel|dealer|wholesale|retail)\b/i;
 const NOTES_HEADER_RE = /\b(notes?|remarks?|condition|spec|delivery|location)\b/i;
+const DISCOUNT_HEADER_RE = /\b(disc(?:ount)?(?:\s*%)?)\b/i;
+const TAX_HEADER_RE = /\b(tax|gst|vat)(?:\s*rate|\s*%)?\b/i;
+const HSN_HEADER_RE = /\b(hsn|sac)(?:[\s_-]?code)?\b/i;
 
 const PDF_BOILERPLATE_LINE_RE =
   /^(?:(?:rfq\s*(?:no|number|ref|date)|ref(?:erence)?\s*(?:no|number)?|quote\s*ref|enquiry\s*(?:no|date)|inquiry\s*(?:no|date)|po\s*(?:no|number|date)|date|dated|gstin|gst\s*no|pan\s*no|cin|tan|vat\s*(?:id|no)|tax\s*id|phone|tel(?:ephone)?|mob(?:ile)?|contact(?:\s*person)?|email|e-mail|web(?:site)?|subject|attn|kind\s*attn|to|from|ship\s*to|bill\s*to|consignee|buyer(?:\s*name)?|customer(?:\s*name)?|vendor(?:\s*name)?|delivery\s*address|shipping\s*address|billing\s*address|payment\s*terms|delivery\s*terms|delivery\s*schedule|warranty\s*terms|validity|freight\s*terms|packing\s*(?:&|and)\s*forwarding|bank\s*(?:name|details|account)|account\s*(?:no|number|name)|a\/c\s*no|ifsc(?:\s*code)?|swift(?:\s*code)?|branch(?:\s*name)?)\s*[:#-]|page\s+\d+\s*(?:of\s+\d+)?$|dear\s+(?:sir|madam|team)\b|thank(?:s|\s+you)\b|(?:warm|best|kind)\s+regards\b|yours\s+(?:sincerely|faithfully|truly)\b|authorized\s+signatory\b|for\s+[A-Z][A-Za-z0-9&.\s]{2,50}\b(?:pvt\.?\s*ltd\.?|private\s+limited|limited|ltd\.?|llp|inc\.?)\s*$|e\.?\s*&\s*o\.?\s*e\.?$|subject\s+to\s+[\w\s]+\s+jurisdiction\b|terms\s*(?:&|and)\s*conditions\b|(?:sub[\s-]?total|grand\s+total|net\s+total|total\s+(?:amount|value|payable))\b)/i;
@@ -400,6 +403,9 @@ export class RfqParserService {
     const unitCol = findCol(UNIT_HEADER_RE);
     const tierCol = findCol(TIER_HEADER_RE);
     const notesCol = findCol(NOTES_HEADER_RE);
+    const discCol = findCol(DISCOUNT_HEADER_RE);
+    const taxCol = findCol(TAX_HEADER_RE);
+    const hsnCol = findCol(HSN_HEADER_RE);
 
     let currentSharedHeading: string | null = null;
     let hiddenRowsSkipped = 0;
@@ -446,6 +452,24 @@ export class RfqParserService {
       const rawUnit = cellAt(unitCol);
       const rawTier = cellAt(tierCol);
       const rawNotes = cellAt(notesCol);
+      const rawDisc = cellAt(discCol);
+      const rawTax = cellAt(taxCol);
+      const rawHsn = cellAt(hsnCol);
+      const parsedRowDiscountPct = (() => {
+        if (!rawDisc) return null;
+        const m = /(\d+(?:\.\d+)?)\s*%?/.exec(rawDisc);
+        if (!m?.[1]) return null;
+        const n = Number(m[1]);
+        return Number.isFinite(n) && n >= 0 && n <= 100 ? n : null;
+      })();
+      const parsedRowTaxPct = (() => {
+        if (!rawTax) return null;
+        const m = /(\d+(?:\.\d+)?)\s*%?/.exec(rawTax);
+        if (!m?.[1]) return null;
+        const n = Number(m[1]);
+        return Number.isFinite(n) && n >= 0 && n <= 100 ? n : null;
+      })();
+      const parsedRowHsn = rawHsn && /[A-Za-z0-9]{4,12}/.test(rawHsn) ? rawHsn.trim().toUpperCase() : null;
 
       const rawText = nonEmpty.map((c) => c.display.trim()).join(' | ');
       // Skip non-demand commercial metadata rows (addresses, Bill/Ship To, bank details, payment/delivery terms, signatories)
@@ -547,6 +571,9 @@ export class RfqParserService {
 
         const conditions: Record<string, unknown> = {};
         if (rawNotes) conditions.notes = rawNotes;
+        if (parsedRowDiscountPct !== null) conditions.discountPct = parsedRowDiscountPct;
+        if (parsedRowTaxPct !== null) conditions.taxRatePct = parsedRowTaxPct;
+        if (parsedRowHsn) conditions.hsnSacCode = parsedRowHsn;
         if (hasMissingFormula) {
           conditions.staleOrMissingFormula = true;
           conditions.needsHumanReview = true;

@@ -49,17 +49,50 @@ export const buyerDetailsSchema = z
     email: z.string().trim().max(200).nullable().optional(),
     phone: z.string().trim().max(60).nullable().optional(),
     address: z.string().trim().max(500).nullable().optional(),
+    city: z.string().trim().max(120).nullable().optional(),
+    state: z.string().trim().max(120).nullable().optional(),
+    stateCode: z.string().trim().max(10).nullable().optional(),
+    postalCode: z.string().trim().max(30).nullable().optional(),
     cityStateZip: z.string().trim().max(200).nullable().optional(),
     country: z.string().trim().max(120).nullable().optional(),
     taxId: z.string().trim().max(80).nullable().optional(),
     referenceNumber: z.string().trim().max(120).nullable().optional(),
     projectTitle: z.string().trim().max(240).nullable().optional(),
     shipToName: z.string().trim().max(200).nullable().optional(),
+    shipToContactName: z.string().trim().max(200).nullable().optional(),
+    shipToPhone: z.string().trim().max(60).nullable().optional(),
+    shipToTaxId: z.string().trim().max(80).nullable().optional(),
     shipToAddress: z.string().trim().max(500).nullable().optional(),
+    shipToCity: z.string().trim().max(120).nullable().optional(),
+    shipToState: z.string().trim().max(120).nullable().optional(),
+    shipToStateCode: z.string().trim().max(10).nullable().optional(),
+    shipToPostalCode: z.string().trim().max(30).nullable().optional(),
+    shipToCountry: z.string().trim().max(120).nullable().optional(),
     signatoryName: z.string().trim().max(200).nullable().optional(),
     signatoryTitle: z.string().trim().max(200).nullable().optional(),
   })
   .optional();
+
+export const additionalChargeSchema = z.object({
+  id: z.string().trim().min(1).max(80),
+  category: z.enum(['shipping', 'freight', 'packaging', 'handling', 'installation', 'custom']).default('custom'),
+  label: z.string().trim().min(1).max(160),
+  amount: nonNegDecimal,
+  currency: z.string().trim().min(3).max(8).nullable().optional(),
+  taxable: z.boolean().default(true),
+  taxRatePct: z.coerce.number().min(0).max(100).nullable().optional(),
+});
+
+export const bankDetailsSchema = z.object({
+  bankName: z.string().trim().max(160).nullable().optional(),
+  accountName: z.string().trim().max(200).nullable().optional(),
+  accountNumber: z.string().trim().max(80).nullable().optional(),
+  ifscCode: z.string().trim().max(40).nullable().optional(),
+  branchName: z.string().trim().max(160).nullable().optional(),
+  swiftCode: z.string().trim().max(40).nullable().optional(),
+  upiId: z.string().trim().max(120).nullable().optional(),
+  notes: z.string().trim().max(400).nullable().optional(),
+});
 
 export const freightChargeSchema = z
   .object({
@@ -114,6 +147,9 @@ export const quoteReviewLineInputSchema = z.object({
   location: z.string().trim().max(120).default('default'),
   siteName: z.string().trim().max(200).nullable().optional(),
   discountPct: z.coerce.number().min(0).max(100).default(0),
+  discountAmount: nonNegDecimal.nullable().optional(),
+  taxRatePct: z.coerce.number().min(0).max(100).nullable().optional(),
+  hsnSacCode: z.string().trim().max(32).nullable().optional(),
   unitPriceOverride: nonNegDecimal.nullable().optional(),
   currencyOverride: z.string().trim().min(3).max(8).nullable().optional(),
   excluded: z.boolean().default(false),
@@ -148,7 +184,9 @@ export const createQuoteReviewSchema = z.object({
   templateId: quoteTemplateIdSchema.optional(),
   locale: z.string().trim().max(20).optional(),
   freightCharge: freightChargeSchema,
+  additionalCharges: z.array(additionalChargeSchema).max(50).optional(),
   orderDiscount: orderDiscountSchema,
+  bankDetails: bankDetailsSchema.nullable().optional(),
   idempotencyKey: z.string().trim().min(4).max(128).optional(),
   terms: z
     .object({
@@ -232,8 +270,11 @@ export const patchQuoteReviewSchema = z.object({
   sellerLogoAssetId: uuid.nullable().optional(),
   locale: z.string().trim().max(20).optional(),
   freightCharge: freightChargeSchema,
+  additionalCharges: z.array(additionalChargeSchema).max(50).optional(),
   orderDiscount: orderDiscountSchema,
+  bankDetails: bankDetailsSchema.nullable().optional(),
   documentConfig: quoteDocumentConfigSchema,
+  editSource: z.enum(['ai', 'manual']).optional(),
   cancel: z.boolean().optional(),
   terms: z
     .object({
@@ -262,6 +303,9 @@ export const patchQuoteReviewSchema = z.object({
         location: z.string().trim().max(120).optional(),
         siteName: z.string().trim().max(200).nullable().optional(),
         discountPct: z.coerce.number().min(0).max(100).optional(),
+        discountAmount: nonNegDecimal.nullable().optional(),
+        taxRatePct: z.coerce.number().min(0).max(100).nullable().optional(),
+        hsnSacCode: z.string().trim().max(32).nullable().optional(),
         excluded: z.boolean().optional(),
         excludedAcknowledged: z.boolean().optional(),
         shortfallResolution: z.enum(['partial', 'alternative', 'other_location', 'lead_time', 'defer']).nullable().optional(),
@@ -391,6 +435,24 @@ export const quoteTypedCommandSchema = z.object({
       lineId: uuid,
       excluded: z.boolean(),
       reason: z.string().trim().max(300).optional(),
+    }),
+    z.object({
+      kind: z.literal('override_price'),
+      lineId: uuid,
+      unitPrice: nonNegDecimal,
+      reason: z.string().trim().max(300).optional(),
+    }),
+    z.object({
+      kind: z.literal('update_additional_charges'),
+      additionalCharges: z.array(additionalChargeSchema).max(50),
+    }),
+    z.object({
+      kind: z.literal('update_order_discount'),
+      orderDiscount: orderDiscountSchema,
+    }),
+    z.object({
+      kind: z.literal('add_line'),
+      line: quoteReviewLineInputSchema,
     }),
   ]),
 });

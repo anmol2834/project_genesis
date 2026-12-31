@@ -167,10 +167,50 @@ export interface QuoteReviewLineView {
   metadata?: Record<string, unknown>;
 }
 
+export interface QuoteAdditionalCharge {
+  id: string;
+  category: "shipping" | "freight" | "packaging" | "handling" | "installation" | "custom";
+  label: string;
+  amount: string;
+  currency?: string | null;
+  taxable?: boolean;
+  taxRatePct?: number | null;
+}
+
+export interface QuoteBankDetails {
+  bankName?: string | null;
+  accountName?: string | null;
+  accountNumber?: string | null;
+  ifscCode?: string | null;
+  branchName?: string | null;
+  swiftCode?: string | null;
+  upiId?: string | null;
+  notes?: string | null;
+}
+
+export interface QuoteRevisionHistoryEntry {
+  id: string;
+  quotationId: string;
+  revision: number;
+  fromRevision: number;
+  timestamp: string;
+  userId: string | null;
+  source: "ai" | "manual";
+  changes: Array<{ field: string; previousValue: unknown; newValue: unknown }>;
+  canUndo: boolean;
+}
+
+export interface QuoteRevisionHistoryResponse {
+  quotationId: string;
+  currentRevision: number;
+  entries: QuoteRevisionHistoryEntry[];
+}
+
 export interface QuoteReviewDetail {
   id: string;
   threadId: string | null;
   rfqJobId: string | null;
+  canManageAdminFields?: boolean;
   buyerName: string | null;
   buyerScope: string | null;
   buyerDetails?: Record<string, string | null | undefined>;
@@ -215,6 +255,8 @@ export interface QuoteReviewDetail {
       mode: "none" | "percent" | "fixed";
       value: string;
     };
+    additionalCharges?: QuoteAdditionalCharge[];
+    bankDetails?: QuoteBankDetails | null;
     documentConfig?: QuoteDocumentConfig | null;
   };
   unresolvedDecisions: UnresolvedDecisionView[];
@@ -567,6 +609,9 @@ export function patchQuoteReview(
       mode: "none" | "percent" | "fixed";
       value: string;
     } | null;
+    additionalCharges?: QuoteAdditionalCharge[];
+    bankDetails?: QuoteBankDetails | null;
+    editSource?: "ai" | "manual";
     documentConfig?: QuoteDocumentConfig | null;
     terms?: {
       validityDays?: number;
@@ -592,6 +637,9 @@ export function patchQuoteReview(
       siteName?: string | null;
       shortfallResolution?: "partial" | "alternative" | "other_location" | "lead_time" | "defer" | null;
       discountPct?: number;
+      discountAmount?: string | null;
+      taxRatePct?: number | null;
+      hsnSacCode?: string | null;
       excluded?: boolean;
       excludedAcknowledged?: boolean;
       overrideReason?: string | null;
@@ -619,6 +667,99 @@ export function patchQuoteReview(
     `/workspaces/${encodeURIComponent(workspaceId)}/quotations/reviews/${encodeURIComponent(reviewId)}`,
     {
       method: "PATCH",
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+export function getQuoteRevisionHistory(
+  workspaceId: string,
+  reviewId: string,
+  audience: Audience,
+): Promise<QuoteRevisionHistoryResponse> {
+  return apiRequest<QuoteRevisionHistoryResponse>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/reviews/${encodeURIComponent(reviewId)}/revisions?audience=${encodeURIComponent(audience)}`,
+  );
+}
+
+export function undoQuoteRevision(
+  workspaceId: string,
+  reviewId: string,
+  expectedRevision: number,
+  audience: Audience,
+): Promise<QuoteReviewDetail> {
+  return apiRequest<QuoteReviewDetail>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/reviews/${encodeURIComponent(reviewId)}/undo`,
+    {
+      method: "POST",
+      body: JSON.stringify({ expectedRevision, audience }),
+    },
+  );
+}
+
+export interface DirectPdfEditRecordView {
+  page: number;
+  matchedBy: string;
+  anchorLabel: string | null;
+  originalText: string;
+  replacementText: string;
+  redactedBox: { x1: number; y1: number; x2: number; y2: number };
+  insertedBox: { x1: number; y1: number; x2: number; y2: number };
+  fontSize: number;
+  originalFontSize: number;
+  isBold: boolean;
+  align: "left" | "center" | "right";
+  textColorHex: string;
+  backgroundColorHex: string;
+}
+
+export interface DirectPdfEditResponse {
+  draftId: string;
+  draftCode: string;
+  pdfStatus: "ready";
+  pdfSha256: string;
+  pdfSizeBytes: number;
+  pageCount: number;
+  editsApplied: DirectPdfEditRecordView[];
+  unresolvedRequests: unknown[];
+  verification: {
+    passed: boolean;
+    iterations: number;
+    overlapsDetected: number;
+    clippingDetected: number;
+    readbackVerified: boolean;
+    adjustmentsMade: string[];
+    warnings: string[];
+  };
+  durationMs: number;
+}
+
+export function directEditDraftPdf(
+  workspaceId: string,
+  draftId: string,
+  input: {
+    audience: Audience;
+    instruction?: string;
+    edits?: Array<{
+      mode?: "relative_to_label" | "table_cell" | "exact_text" | "bbox";
+      page?: number;
+      anchorLabel?: string;
+      direction?: "right" | "below" | "auto";
+      rowAnchor?: string;
+      columnHeader?: string;
+      matchText?: string;
+      bbox?: [number, number, number, number];
+      replacementText: string;
+      fontSize?: number;
+      colorHex?: string;
+      align?: "left" | "center" | "right";
+    }>;
+  },
+): Promise<DirectPdfEditResponse> {
+  return apiRequest<DirectPdfEditResponse>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/quotations/drafts/${encodeURIComponent(draftId)}/direct-pdf-edit`,
+    {
+      method: "POST",
       body: JSON.stringify(input),
     },
   );

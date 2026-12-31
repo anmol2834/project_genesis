@@ -302,7 +302,160 @@ export interface CommercialLineInput {
   unitPrice: string | null;
   currency: string | null;
   discountPct?: string | null;
+  /** Optional fixed currency discount for this line (applied alongside or instead of discountPct). */
+  discountAmount?: string | null;
+  /** Optional per-line tax rate percentage (e.g. "18", "12", "5", "0") overriding workspace defaultRate. */
+  taxRatePct?: string | number | null;
+  hsnSacCode?: string | null;
+  catalogUnitPrice?: string | null;
+  priceOverridden?: boolean;
   excluded?: boolean;
+}
+
+export type AdditionalChargeCategory =
+  | 'shipping'
+  | 'freight'
+  | 'packaging'
+  | 'handling'
+  | 'installation'
+  | 'custom';
+
+export interface AdditionalChargeInput {
+  id: string;
+  category: AdditionalChargeCategory;
+  label: string;
+  amount: string;
+  currency?: string | null;
+  taxable?: boolean;
+  /** Optional tax rate percentage (e.g. 18 for 18%). Defaults to quotation default tax rate when taxable=true. */
+  taxRatePct?: string | number | null;
+}
+
+export interface ComputedAdditionalCharge {
+  id: string;
+  category: AdditionalChargeCategory;
+  label: string;
+  amount: string;
+  taxable: boolean;
+  taxRatePct: string | null;
+  taxAmount: string;
+  totalAmount: string;
+}
+
+export interface IndianGstStateInfo {
+  code: string;
+  name: string;
+  isUnionTerritory: boolean;
+  aliases?: string[];
+}
+
+export const INDIAN_GST_STATES: readonly IndianGstStateInfo[] = [
+  { code: '01', name: 'Jammu and Kashmir', isUnionTerritory: false, aliases: ['jammu & kashmir', 'j&k', 'jk'] },
+  { code: '02', name: 'Himachal Pradesh', isUnionTerritory: false, aliases: ['hp'] },
+  { code: '03', name: 'Punjab', isUnionTerritory: false, aliases: ['pb'] },
+  { code: '04', name: 'Chandigarh', isUnionTerritory: true, aliases: ['ch'] },
+  { code: '05', name: 'Uttarakhand', isUnionTerritory: false, aliases: ['uttaranchal', 'uk', 'ua'] },
+  { code: '06', name: 'Haryana', isUnionTerritory: false, aliases: ['hr'] },
+  { code: '07', name: 'Delhi', isUnionTerritory: false, aliases: ['new delhi', 'nct of delhi', 'dl'] },
+  { code: '08', name: 'Rajasthan', isUnionTerritory: false, aliases: ['rj'] },
+  { code: '09', name: 'Uttar Pradesh', isUnionTerritory: false, aliases: ['up'] },
+  { code: '10', name: 'Bihar', isUnionTerritory: false, aliases: ['br'] },
+  { code: '11', name: 'Sikkim', isUnionTerritory: false, aliases: ['sk'] },
+  { code: '12', name: 'Arunachal Pradesh', isUnionTerritory: false, aliases: ['ar'] },
+  { code: '13', name: 'Nagaland', isUnionTerritory: false, aliases: ['nl'] },
+  { code: '14', name: 'Manipur', isUnionTerritory: false, aliases: ['mn'] },
+  { code: '15', name: 'Mizoram', isUnionTerritory: false, aliases: ['mz'] },
+  { code: '16', name: 'Tripura', isUnionTerritory: false, aliases: ['tr'] },
+  { code: '17', name: 'Meghalaya', isUnionTerritory: false, aliases: ['ml'] },
+  { code: '18', name: 'Assam', isUnionTerritory: false, aliases: ['as'] },
+  { code: '19', name: 'West Bengal', isUnionTerritory: false, aliases: ['wb'] },
+  { code: '20', name: 'Jharkhand', isUnionTerritory: false, aliases: ['jh'] },
+  { code: '21', name: 'Odisha', isUnionTerritory: false, aliases: ['orissa', 'od', 'or'] },
+  { code: '22', name: 'Chhattisgarh', isUnionTerritory: false, aliases: ['cg', 'ct'] },
+  { code: '23', name: 'Madhya Pradesh', isUnionTerritory: false, aliases: ['mp'] },
+  { code: '24', name: 'Gujarat', isUnionTerritory: false, aliases: ['gj', 'gujrat'] },
+  { code: '26', name: 'Dadra and Nagar Haveli and Daman and Diu', isUnionTerritory: true, aliases: ['daman and diu', 'dadra and nagar haveli', 'dn', 'dd', 'dnhdd'] },
+  { code: '27', name: 'Maharashtra', isUnionTerritory: false, aliases: ['mh'] },
+  { code: '28', name: 'Andhra Pradesh (Old)', isUnionTerritory: false },
+  { code: '29', name: 'Karnataka', isUnionTerritory: false, aliases: ['ka'] },
+  { code: '30', name: 'Goa', isUnionTerritory: false, aliases: ['ga'] },
+  { code: '31', name: 'Lakshadweep', isUnionTerritory: true, aliases: ['ld'] },
+  { code: '32', name: 'Kerala', isUnionTerritory: false, aliases: ['kl'] },
+  { code: '33', name: 'Tamil Nadu', isUnionTerritory: false, aliases: ['tamilnadu', 'tn'] },
+  { code: '34', name: 'Puducherry', isUnionTerritory: false, aliases: ['pondicherry', 'py'] },
+  { code: '35', name: 'Andaman and Nicobar Islands', isUnionTerritory: true, aliases: ['andaman and nicobar', 'andaman & nicobar', 'an'] },
+  { code: '36', name: 'Telangana', isUnionTerritory: false, aliases: ['ts', 'tg'] },
+  { code: '37', name: 'Andhra Pradesh', isUnionTerritory: false, aliases: ['ap'] },
+  { code: '38', name: 'Ladakh', isUnionTerritory: true, aliases: ['la'] },
+];
+
+const INDIAN_GST_BY_CODE = new Map<string, IndianGstStateInfo>(INDIAN_GST_STATES.map((s) => [s.code, s]));
+
+/**
+ * Extracts a canonical 2-digit Indian GST state code from GSTIN, explicit stateCode,
+ * state name, or address string. Never fabricates a state if none is present.
+ */
+export function resolveIndianGstState(input: {
+  gstin?: string | null;
+  stateCode?: string | null;
+  state?: string | null;
+  address?: string | null;
+}): IndianGstStateInfo | null {
+  const gstin = (input.gstin ?? '').trim().toUpperCase();
+  if (/^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(gstin)) {
+    const found = INDIAN_GST_BY_CODE.get(gstin.slice(0, 2));
+    if (found) return found;
+  }
+  const rawCode = (input.stateCode ?? '').trim().padStart(2, '0');
+  if (/^\d{2}$/.test(rawCode) && INDIAN_GST_BY_CODE.has(rawCode)) {
+    return INDIAN_GST_BY_CODE.get(rawCode)!;
+  }
+  const stateText = (input.state ?? '').trim().toLowerCase();
+  if (stateText) {
+    for (const s of INDIAN_GST_STATES) {
+      if (s.name.toLowerCase() === stateText || s.aliases?.includes(stateText)) {
+        return s;
+      }
+    }
+  }
+  const addr = (input.address ?? '').toLowerCase();
+  if (addr) {
+    for (const s of INDIAN_GST_STATES) {
+      if (s.name.length >= 4 && new RegExp(`\\b${s.name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(addr)) {
+        return s;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Automatically determines Indian GST supply type (`intrastate` -> CGST+SGST,
+ * `ut` -> CGST+UTGST, `interstate` -> IGST, `export` -> international) from seller
+ * and buyer state/GSTIN/country details.
+ */
+export function resolveTaxSupplyType(
+  seller: { gstin?: string | null; stateCode?: string | null; state?: string | null; address?: string | null; country?: string | null },
+  buyer: { gstin?: string | null; stateCode?: string | null; state?: string | null; address?: string | null; country?: string | null },
+): 'intrastate' | 'interstate' | 'ut' | 'export' | null {
+  const buyerCountry = (buyer.country ?? '').trim().toLowerCase();
+  const sellerCountry = (seller.country ?? '').trim().toLowerCase();
+  const buyerIsForeign =
+    Boolean(buyerCountry) && !/^(in|ind|india|republic of india)$/i.test(buyerCountry);
+  const sellerIsIndia =
+    !sellerCountry || /^(in|ind|india|republic of india)$/i.test(sellerCountry) || Boolean(resolveIndianGstState(seller));
+  if (buyerIsForeign && sellerIsIndia) {
+    return 'export';
+  }
+  const sellerState = resolveIndianGstState(seller);
+  const buyerState = resolveIndianGstState(buyer);
+  if (sellerState && buyerState) {
+    if (sellerState.code === buyerState.code) {
+      return sellerState.isUnionTerritory ? 'ut' : 'intrastate';
+    }
+    return 'interstate';
+  }
+  return null;
 }
 
 export interface FreightChargeInput {
@@ -337,6 +490,7 @@ export interface CommercialTotalsResult {
   grossSubtotal: string | null;
   /** Net subtotal after line & order discounts (grossSubtotal - discountTotal). */
   subtotal: string | null;
+  lineDiscountTotal?: string;
   discountTotal: string;
   orderDiscountMode?: 'none' | 'percent' | 'fixed';
   orderDiscountPct?: string | null;
@@ -344,6 +498,11 @@ export interface CommercialTotalsResult {
   freightMode?: FreightChargeInput['mode'];
   freightAmount?: string | null;
   freightTaxable?: boolean;
+  additionalCharges?: ComputedAdditionalCharge[];
+  additionalChargesTotal?: string;
+  additionalChargesTaxTotal?: string;
+  productTaxTotal?: string | null;
+  supplyType?: 'intrastate' | 'interstate' | 'ut' | 'export' | 'none' | null;
   taxConfirmed: boolean;
   taxInclusive: boolean;
   taxLabel: string;
@@ -354,10 +513,21 @@ export interface CommercialTotalsResult {
   unconfirmedReasons: string[];
 }
 
+function normalizeTaxRateDecimal(raw: string | number | null | undefined): Decimal | null {
+  if (raw === null || raw === undefined || String(raw).trim() === '') return null;
+  try {
+    const d = new Decimal(String(raw).trim().replace(/%/g, ''));
+    if (!d.isFinite() || d.lt(0)) return null;
+    return d.gt(1) ? d.div(100) : d;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Decimal-safe, currency-consistent total calculator.
- * Canonical order: line unit × qty → line discounts → allocated freight/charges →
- * statutory tax (with CGST/SGST/UTGST/IGST breakdown when configured) → grand total.
+ * Canonical order: line unit × qty → per-line discounts (% or fixed) → order discount (% or fixed) →
+ * per-line taxes + additional charges & their taxes → statutory CGST/SGST/UTGST/IGST breakdown → grand total.
  * Never invents zero tax or freight when unresolved, and never mixes currencies.
  */
 export function computeCommercialTotals(
@@ -372,12 +542,19 @@ export function computeCommercialTotals(
   },
   freight?: FreightChargeInput | null,
   orderDiscount?: OrderDiscountInput | null,
+  additionalCharges?: AdditionalChargeInput[] | null,
 ): CommercialTotalsResult {
   const active = lines.filter((l) => !l.excluded);
   const currencies = [...new Set(active.map((l) => l.currency?.trim().toUpperCase()).filter((c): c is string => Boolean(c)))];
   if (freight?.mode === 'chargeable' && freight.currency) {
     const fc = freight.currency.trim().toUpperCase();
     if (fc && !currencies.includes(fc)) currencies.push(fc);
+  }
+  for (const ch of additionalCharges ?? []) {
+    if (ch.currency) {
+      const cc = ch.currency.trim().toUpperCase();
+      if (cc && !currencies.includes(cc)) currencies.push(cc);
+    }
   }
   const unconfirmedReasons: string[] = [];
 
@@ -388,10 +565,15 @@ export function computeCommercialTotals(
       mixedCurrencies: currencies,
       grossSubtotal: null,
       subtotal: null,
+      lineDiscountTotal: '0.00',
       discountTotal: '0.00',
       freightMode: freight?.mode ?? 'inapplicable',
       freightAmount: null,
       freightTaxable: Boolean(freight?.taxable),
+      additionalCharges: [],
+      additionalChargesTotal: '0.00',
+      additionalChargesTaxTotal: '0.00',
+      supplyType: tax.supplyType ?? null,
       taxConfirmed: false,
       taxInclusive: tax.taxInclusive,
       taxLabel: tax.taxLabel,
@@ -404,8 +586,11 @@ export function computeCommercialTotals(
 
   let grossSubtotal = new Decimal(0);
   let subtotal = new Decimal(0);
+  let lineDiscountTotalDec = new Decimal(0);
   let discountTotal = new Decimal(0);
   let hasMissingPriceOrQty = false;
+
+  const lineNetRecords: Array<{ net: Decimal; taxRateOverride: Decimal | null }> = [];
 
   for (const line of active) {
     if (line.unitPrice === null || line.quantity === null) {
@@ -415,13 +600,25 @@ export function computeCommercialTotals(
     const qty = new Decimal(line.quantity);
     const unit = new Decimal(line.unitPrice);
     const discPct = line.discountPct ? new Decimal(line.discountPct) : new Decimal(0);
+    const fixedDisc =
+      line.discountAmount && String(line.discountAmount).trim() !== ''
+        ? Decimal.max(0, new Decimal(String(line.discountAmount).replace(/,/g, '')))
+        : new Decimal(0);
     const gross = unit.times(qty).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-    const disc = gross.times(discPct).div(100).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    const pctDisc = gross.times(discPct).div(100).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    const disc = Decimal.min(gross, pctDisc.plus(fixedDisc)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
     const net = gross.minus(disc).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
     grossSubtotal = grossSubtotal.plus(gross);
     subtotal = subtotal.plus(net);
+    lineDiscountTotalDec = lineDiscountTotalDec.plus(disc);
     discountTotal = discountTotal.plus(disc);
+    lineNetRecords.push({
+      net,
+      taxRateOverride: normalizeTaxRateDecimal(line.taxRatePct),
+    });
   }
+
+  const preOrderDiscountSubtotal = subtotal;
 
   // Optional order-level (total-sum) discount applied once on subtotal after any line-level discounts
   let orderDiscountMode: 'none' | 'percent' | 'fixed' = 'none';
@@ -469,13 +666,49 @@ export function computeCommercialTotals(
   }
   const freightTaxable = Boolean(freight?.taxable);
 
-  if (!tax.configured || tax.defaultRate === null) {
+  // Evaluate structured additional charges (shipping, freight, packaging, handling, installation, custom)
+  const validAdditionalCharges = (additionalCharges ?? []).filter((ch) => {
+    try {
+      return new Decimal(String(ch.amount ?? '0').replace(/,/g, '')).gte(0);
+    } catch {
+      return false;
+    }
+  });
+  let additionalChargesTotalDec = new Decimal(0);
+  let additionalChargesTaxTotalDec = new Decimal(0);
+  const computedAdditionalCharges: ComputedAdditionalCharge[] = [];
+
+  const defaultRateDec = tax.configured && tax.defaultRate !== null ? normalizeTaxRateDecimal(tax.defaultRate) : null;
+  const hasPerLineTaxOverrides = lineNetRecords.some((r) => r.taxRateOverride !== null);
+  const hasAnyChargeExplicitTax = validAdditionalCharges.some(
+    (ch) => ch.taxable !== false && normalizeTaxRateDecimal(ch.taxRatePct) !== null,
+  );
+
+  // Tax is confirmed when workspace/document tax is configured OR explicit per-line/charge tax rates are supplied
+  const effectiveTaxConfigured = Boolean((tax.configured && defaultRateDec !== null) || hasPerLineTaxOverrides || hasAnyChargeExplicitTax);
+
+  if (!effectiveTaxConfigured) {
+    for (const ch of validAdditionalCharges) {
+      const amt = new Decimal(String(ch.amount).replace(/,/g, '')).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      additionalChargesTotalDec = additionalChargesTotalDec.plus(amt);
+      computedAdditionalCharges.push({
+        id: ch.id,
+        category: ch.category,
+        label: ch.label,
+        amount: amt.toFixed(2),
+        taxable: Boolean(ch.taxable),
+        taxRatePct: null,
+        taxAmount: '0.00',
+        totalAmount: amt.toFixed(2),
+      });
+    }
     unconfirmedReasons.push('Workspace tax/GST rules are not configured; tax and final total remain unconfirmed.');
     return {
       currency: currencies[0] ?? null,
       mixedCurrencies: [],
       grossSubtotal: active.length > 0 ? grossSubtotal.toFixed(2) : null,
       subtotal: active.length > 0 ? subtotal.toFixed(2) : null,
+      lineDiscountTotal: lineDiscountTotalDec.toFixed(2),
       discountTotal: discountTotal.toFixed(2),
       orderDiscountMode,
       orderDiscountPct,
@@ -488,6 +721,11 @@ export function computeCommercialTotals(
             ? '0.00'
             : null,
       freightTaxable,
+      additionalCharges: computedAdditionalCharges,
+      additionalChargesTotal: additionalChargesTotalDec.toFixed(2),
+      additionalChargesTaxTotal: '0.00',
+      productTaxTotal: null,
+      supplyType: tax.supplyType ?? null,
       taxConfirmed: false,
       taxInclusive: tax.taxInclusive,
       taxLabel: tax.taxLabel || 'Tax unconfirmed',
@@ -498,54 +736,143 @@ export function computeCommercialTotals(
     };
   }
 
-  const rawRate = new Decimal(tax.defaultRate);
-  // Normalize percentage inputs (e.g. "18" -> 0.18) while keeping canonical fractions ("0.18" -> 0.18)
-  const rate = rawRate.gt(1) ? rawRate.div(100) : rawRate;
-  const taxableBase = freightTaxable && !freightUnresolved ? subtotal.plus(freightDec) : subtotal;
-  const nonTaxableFreight = !freightTaxable && !freightUnresolved ? freightDec : new Decimal(0);
-  let taxAmount: Decimal;
-  let grandTotal: Decimal;
-  if (tax.taxInclusive) {
-    const divisor = new Decimal(1).plus(rate);
-    const base = taxableBase.div(divisor).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-    taxAmount = taxableBase.minus(base).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-    grandTotal = taxableBase.plus(nonTaxableFreight).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  const fallbackRate = defaultRateDec ?? new Decimal(0);
+  // Bucket taxable bases by exact tax rate so multi-rate lines + charges compute with 100% accounting precision
+  const rateBuckets = new Map<string, { rate: Decimal; taxableBase: Decimal; taxAmount: Decimal }>();
+  const addTaxToBucket = (rate: Decimal, base: Decimal, taxAmt: Decimal) => {
+    const key = rate.toFixed(6);
+    const existing = rateBuckets.get(key);
+    if (existing) {
+      existing.taxableBase = existing.taxableBase.plus(base);
+      existing.taxAmount = existing.taxAmount.plus(taxAmt);
+    } else {
+      rateBuckets.set(key, { rate, taxableBase: base, taxAmount: taxAmt });
+    }
+  };
+
+  let productTaxTotalDec = new Decimal(0);
+  if (!hasPerLineTaxOverrides) {
+    // Fast canonical path: single uniform rate on subtotal + taxable freight (100% bit-identical to legacy math)
+    const taxableProductAndFreight = freightTaxable && !freightUnresolved ? subtotal.plus(freightDec) : subtotal;
+    if (tax.taxInclusive) {
+      const divisor = new Decimal(1).plus(fallbackRate);
+      const base = taxableProductAndFreight.div(divisor).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      productTaxTotalDec = taxableProductAndFreight.minus(base).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      addTaxToBucket(fallbackRate, taxableProductAndFreight, productTaxTotalDec);
+    } else {
+      productTaxTotalDec = taxableProductAndFreight.times(fallbackRate).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      addTaxToBucket(fallbackRate, taxableProductAndFreight, productTaxTotalDec);
+    }
   } else {
-    taxAmount = taxableBase.times(rate).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-    grandTotal = taxableBase.plus(taxAmount).plus(nonTaxableFreight).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    // Per-line tax rate path (with proportional order-discount allocation)
+    const orderScale =
+      orderDiscountAmountDec.gt(0) && preOrderDiscountSubtotal.gt(0)
+        ? subtotal.div(preOrderDiscountSubtotal)
+        : new Decimal(1);
+    for (const rec of lineNetRecords) {
+      const effBase = rec.net.times(orderScale).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      const lineRate = rec.taxRateOverride ?? fallbackRate;
+      let lineTax: Decimal;
+      if (tax.taxInclusive) {
+        const base = effBase.div(new Decimal(1).plus(lineRate)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        lineTax = effBase.minus(base).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      } else {
+        lineTax = effBase.times(lineRate).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      }
+      productTaxTotalDec = productTaxTotalDec.plus(lineTax);
+      if (lineRate.gt(0)) addTaxToBucket(lineRate, effBase, lineTax);
+    }
+    if (freightTaxable && !freightUnresolved && freightDec.gt(0)) {
+      const frTax = tax.taxInclusive
+        ? freightDec.minus(freightDec.div(new Decimal(1).plus(fallbackRate)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP))
+        : freightDec.times(fallbackRate).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      productTaxTotalDec = productTaxTotalDec.plus(frTax);
+      if (fallbackRate.gt(0)) addTaxToBucket(fallbackRate, freightDec, frTax);
+    }
   }
 
+  // Evaluate each additional charge independently with its own tax rate (or fallback rate if taxable)
+  for (const ch of validAdditionalCharges) {
+    const amt = new Decimal(String(ch.amount).replace(/,/g, '')).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    additionalChargesTotalDec = additionalChargesTotalDec.plus(amt);
+    const isTaxable = ch.taxable !== false;
+    const chRate = isTaxable ? (normalizeTaxRateDecimal(ch.taxRatePct) ?? fallbackRate) : new Decimal(0);
+    let chTax = new Decimal(0);
+    if (isTaxable && chRate.gt(0)) {
+      if (tax.taxInclusive) {
+        const base = amt.div(new Decimal(1).plus(chRate)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        chTax = amt.minus(base).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      } else {
+        chTax = amt.times(chRate).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      }
+      addTaxToBucket(chRate, amt, chTax);
+    }
+    additionalChargesTaxTotalDec = additionalChargesTaxTotalDec.plus(chTax);
+    const chTotal = tax.taxInclusive ? amt : amt.plus(chTax).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    computedAdditionalCharges.push({
+      id: ch.id,
+      category: ch.category,
+      label: ch.label,
+      amount: amt.toFixed(2),
+      taxable: isTaxable,
+      taxRatePct: isTaxable && chRate.gt(0) ? chRate.times(100).toFixed(2).replace(/\.00$/, '') : null,
+      taxAmount: chTax.toFixed(2),
+      totalAmount: chTotal.toFixed(2),
+    });
+  }
+
+  const totalTaxDec = productTaxTotalDec.plus(additionalChargesTaxTotalDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  const nonTaxableFreight = !freightTaxable && !freightUnresolved ? freightDec : new Decimal(0);
+  const taxableFreight = freightTaxable && !freightUnresolved ? freightDec : new Decimal(0);
+
+  const grandTotal = tax.taxInclusive
+    ? subtotal.plus(taxableFreight).plus(nonTaxableFreight).plus(additionalChargesTotalDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+    : subtotal
+        .plus(taxableFreight)
+        .plus(nonTaxableFreight)
+        .plus(additionalChargesTotalDec)
+        .plus(totalTaxDec)
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
   const taxComponents: TaxBreakdownComponent[] = [];
-  if (rate.gt(0) && (tax.taxMode === 'gst' || /gst/i.test(tax.taxLabel))) {
-    const supply = tax.supplyType ?? null;
-    if (supply === 'intrastate' || supply === 'ut') {
-      const halfRate = rate.div(2);
-      const cgst = taxAmount.div(2).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-      const sgst = taxAmount.minus(cgst).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-      taxComponents.push(
-        {
-          code: 'CGST',
-          label: `CGST (${halfRate.times(100).toFixed(2).replace(/\.00$/, '')}%)`,
-          rate: halfRate.toString(),
-          taxableBase: taxableBase.toFixed(2),
-          amount: cgst.toFixed(2),
-        },
-        {
-          code: supply === 'ut' ? 'UTGST' : 'SGST',
-          label: `${supply === 'ut' ? 'UTGST' : 'SGST'} (${halfRate.times(100).toFixed(2).replace(/\.00$/, '')}%)`,
-          rate: halfRate.toString(),
-          taxableBase: taxableBase.toFixed(2),
-          amount: sgst.toFixed(2),
-        },
-      );
-    } else if (supply === 'interstate') {
-      taxComponents.push({
-        code: 'IGST',
-        label: `IGST (${rate.times(100).toFixed(2).replace(/\.00$/, '')}%)`,
-        rate: rate.toString(),
-        taxableBase: taxableBase.toFixed(2),
-        amount: taxAmount.toFixed(2),
-      });
+  const isGst = tax.taxMode === 'gst' || /gst/i.test(tax.taxLabel);
+  const supply = tax.supplyType ?? null;
+  if (totalTaxDec.gt(0) && isGst && (supply === 'intrastate' || supply === 'ut' || supply === 'interstate')) {
+    const sortedBuckets = [...rateBuckets.values()]
+      .filter((b) => b.rate.gt(0) && b.taxAmount.gt(0))
+      .sort((a, b) => a.rate.comparedTo(b.rate));
+    for (const bucket of sortedBuckets) {
+      if (supply === 'intrastate' || supply === 'ut') {
+        const halfRate = bucket.rate.div(2);
+        const halfLabel = halfRate.times(100).toFixed(2).replace(/\.00$/, '');
+        const cgst = bucket.taxAmount.div(2).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        const sgst = bucket.taxAmount.minus(cgst).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        taxComponents.push(
+          {
+            code: 'CGST',
+            label: `CGST (${halfLabel}%)`,
+            rate: halfRate.toString(),
+            taxableBase: bucket.taxableBase.toFixed(2),
+            amount: cgst.toFixed(2),
+          },
+          {
+            code: supply === 'ut' ? 'UTGST' : 'SGST',
+            label: `${supply === 'ut' ? 'UTGST' : 'SGST'} (${halfLabel}%)`,
+            rate: halfRate.toString(),
+            taxableBase: bucket.taxableBase.toFixed(2),
+            amount: sgst.toFixed(2),
+          },
+        );
+      } else {
+        const pctLabel = bucket.rate.times(100).toFixed(2).replace(/\.00$/, '');
+        taxComponents.push({
+          code: 'IGST',
+          label: `IGST (${pctLabel}%)`,
+          rate: bucket.rate.toString(),
+          taxableBase: bucket.taxableBase.toFixed(2),
+          amount: bucket.taxAmount.toFixed(2),
+        });
+      }
     }
   }
 
@@ -556,6 +883,7 @@ export function computeCommercialTotals(
     mixedCurrencies: [],
     grossSubtotal: active.length > 0 ? grossSubtotal.toFixed(2) : null,
     subtotal: active.length > 0 ? subtotal.toFixed(2) : null,
+    lineDiscountTotal: lineDiscountTotalDec.toFixed(2),
     discountTotal: discountTotal.toFixed(2),
     orderDiscountMode,
     orderDiscountPct,
@@ -568,11 +896,16 @@ export function computeCommercialTotals(
           ? '0.00'
           : null,
     freightTaxable,
+    additionalCharges: computedAdditionalCharges,
+    additionalChargesTotal: additionalChargesTotalDec.toFixed(2),
+    additionalChargesTaxTotal: additionalChargesTaxTotalDec.toFixed(2),
+    productTaxTotal: canComputeTotals ? productTaxTotalDec.toFixed(2) : null,
+    supplyType: supply,
     taxConfirmed: true,
     taxInclusive: tax.taxInclusive,
     taxLabel: tax.taxLabel,
-    taxRate: rate.toString(),
-    taxAmount: canComputeTotals ? taxAmount.toFixed(2) : null,
+    taxRate: fallbackRate.toString(),
+    taxAmount: canComputeTotals ? totalTaxDec.toFixed(2) : null,
     taxComponents: taxComponents.length > 0 ? taxComponents : undefined,
     grandTotal: canComputeTotals ? grandTotal.toFixed(2) : null,
     unconfirmedReasons,

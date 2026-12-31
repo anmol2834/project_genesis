@@ -1,9 +1,15 @@
 "use client";
 
 import * as React from "react";
-import { AlertCircle, CheckCircle2, Download, FileText, Loader2, Pencil, RefreshCw } from "lucide-react";
+import { AlertCircle, CheckCircle2, Download, FileText, Loader2, Pencil, RefreshCw, Sparkles, X } from "lucide-react";
 import type { Audience, TurnOwnedArtifactView } from "@/lib/conversations/api";
-import { getDraftPdfStatus, getQuoteDraftPdfUrl, retryDraftPdf } from "@/lib/commercial/api";
+import {
+  directEditDraftPdf,
+  getDraftPdfStatus,
+  getQuoteDraftPdfUrl,
+  retryDraftPdf,
+  type DirectPdfEditResponse,
+} from "@/lib/commercial/api";
 import { describeApiError } from "@/lib/api/errors";
 import { QuotePreviewEditorModal } from "./QuotePreviewEditorModal";
 
@@ -40,6 +46,11 @@ export function TurnArtifactCard({
   const [downloading, setDownloading] = React.useState(false);
   const [retrying, setRetrying] = React.useState(false);
   const [editorOpen, setEditorOpen] = React.useState(false);
+  const [directEditOpen, setDirectEditOpen] = React.useState(false);
+  const [directEditInstruction, setDirectEditInstruction] = React.useState("");
+  const [directEditing, setDirectEditing] = React.useState(false);
+  const [directEditResult, setDirectEditResult] = React.useState<DirectPdfEditResponse | null>(null);
+  const [directEditError, setDirectEditError] = React.useState<string | null>(null);
   const [overrideArtifact, setOverrideArtifact] = React.useState<{
     baseDraftId: string;
     artifact: TurnOwnedArtifactView;
@@ -128,6 +139,29 @@ export function TurnArtifactCard({
     }
   };
 
+  const handleDirectPdfEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cmd = directEditInstruction.trim();
+    if (!cmd || directEditing || readOnly || !isReady) return;
+    setDirectEditing(true);
+    setDirectEditError(null);
+    try {
+      const res = await directEditDraftPdf(workspaceId, activeArtifact.draftVersionId, {
+        audience,
+        instruction: cmd,
+      });
+      setDirectEditResult(res);
+      setDirectEditInstruction("");
+      onToast?.(
+        `Edited ${res.editsApplied.length} field(s) directly in PDF (${res.verification.passed ? "Verified · 0 overlaps" : "Review warnings"}).`,
+      );
+    } catch (err) {
+      setDirectEditError(describeApiError(err, "Could not apply direct PDF edit."));
+    } finally {
+      setDirectEditing(false);
+    }
+  };
+
   const handleRetry = async () => {
     if (readOnly || retrying) return;
     setRetrying(true);
@@ -204,6 +238,25 @@ export function TurnArtifactCard({
         </div>
 
         <div className="flex items-center gap-2">
+          {!readOnly && isReady ? (
+            <button
+              type="button"
+              onClick={() => {
+                setDirectEditOpen((v) => !v);
+                setDirectEditError(null);
+              }}
+              data-testid="direct-pdf-edit-btn"
+              title="Edit text directly inside the generated PDF using coordinate detection, redaction & overlay"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                directEditOpen
+                  ? "border-indigo-500 bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300"
+                  : "border-[var(--border-default)] bg-[var(--surface-card-subtle)] text-[var(--text-primary)] hover:border-indigo-400"
+              }`}
+            >
+              <Sparkles size={12} aria-hidden="true" />
+              <span>AI PDF Edit</span>
+            </button>
+          ) : null}
           {!readOnly && activeArtifact.reviewId ? (
             <button
               type="button"
@@ -245,6 +298,69 @@ export function TurnArtifactCard({
           )}
         </div>
       </div>
+
+      {directEditOpen && isReady && !readOnly ? (
+        <div className="rounded-xl border border-indigo-200/80 dark:border-indigo-800/70 bg-indigo-50/40 dark:bg-indigo-950/25 p-3 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-indigo-900 dark:text-indigo-200">
+              <Sparkles size={12} />
+              <span>Direct PDF Coordinate Edit (Redact + Overlay + Visual Check)</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDirectEditOpen(false)}
+              className="rounded p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200"
+              aria-label="Close direct PDF editor"
+            >
+              <X size={13} />
+            </button>
+          </div>
+          <form onSubmit={(e) => void handleDirectPdfEdit(e)} className="flex items-center gap-2">
+            <input
+              type="text"
+              value={directEditInstruction}
+              onChange={(e) => setDirectEditInstruction(e.target.value)}
+              placeholder='e.g. "Quotation No ke aage wali value QT-999 kar do" or "Replace Rahul Mehta with Priya Sharma"'
+              className="flex-1 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={directEditing || !directEditInstruction.trim()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+            >
+              {directEditing ? <Loader2 size={12} className="animate-spin" /> : null}
+              <span>{directEditing ? "Applying…" : "Apply"}</span>
+            </button>
+          </form>
+          {directEditError ? (
+            <div className="text-[11px] text-red-600 dark:text-red-400">{directEditError}</div>
+          ) : null}
+          {directEditResult ? (
+            <div className="space-y-1 rounded-lg border border-emerald-200/80 dark:border-emerald-800/60 bg-white/90 dark:bg-zinc-900/80 p-2 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                  {directEditResult.verification.passed
+                    ? `Visual Check Passed · ${directEditResult.verification.overlapsDetected} overlaps · ${directEditResult.verification.iterations} pass`
+                    : `Applied with warnings (${directEditResult.verification.iterations} pass)`}
+                </span>
+                <span className="font-mono text-[10px] text-slate-400">{directEditResult.durationMs}ms</span>
+              </div>
+              {directEditResult.editsApplied.map((ed, i) => (
+                <div key={i} className="text-slate-600 dark:text-zinc-300">
+                  <span className="font-mono text-[10px] text-indigo-600 dark:text-indigo-400">
+                    p{ed.page} [{Math.round(ed.redactedBox.x1)},{Math.round(ed.redactedBox.y1)}]
+                  </span>{" "}
+                  <span className="line-through opacity-70">{ed.originalText || "box"}</span> →{" "}
+                  <strong className="text-slate-900 dark:text-zinc-100">{ed.replacementText}</strong>{" "}
+                  <span className="text-[10px] text-slate-400">
+                    ({ed.fontSize}pt · bg {ed.backgroundColorHex})
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {isFailed && pdfError ? (
         <div className="text-[11px] text-red-600 dark:text-red-400">{pdfError}</div>

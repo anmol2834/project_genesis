@@ -5,12 +5,18 @@ import { sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import { apiError } from '../../../common/utils/api-error.js';
 import { DatabaseService } from '../../../infrastructure/database/database.service.js';
+import {
+  PdfDirectEditorService,
+  type DirectPdfEditInput,
+} from '../../../infrastructure/pdf/pdf-direct-editor.service.js';
 import { PdfService } from '../../../infrastructure/pdf/pdf.service.js';
 import { StorageService } from '../../../infrastructure/storage/storage.service.js';
 import { audit, jsonb, one, q, uuidArray } from '../../knowledge/knowledge.db.js';
 import { KnowledgeRetrievalService, type Projection } from '../../knowledge/services/knowledge-retrieval.service.js';
 import {
   computeCommercialTotals,
+  resolveTaxSupplyType,
+  type AdditionalChargeInput,
   type FreightChargeInput,
   type OrderDiscountInput,
 } from '../../pricing/dto/pricing.contracts.js';
@@ -253,6 +259,7 @@ export class QuotationsService {
     @Inject(StorageService) private readonly storage: StorageService,
     @Inject(BrandAssetsService) private readonly brandAssets: BrandAssetsService,
     @Optional() @Inject(WorkspaceTemplateService) private readonly workspaceTemplates?: WorkspaceTemplateService,
+    @Optional() @Inject(PdfDirectEditorService) private readonly pdfDirectEditor?: PdfDirectEditorService,
   ) {
     this.workspaceTemplates?.registerCompanyInfoSyncListener((ws) => {
       this.sellerProfileCache.delete(ws);
@@ -563,6 +570,8 @@ export class QuotationsService {
       logoAssetHash?: string | null;
       freightCharge?: FreightChargeInput | null;
       orderDiscount?: OrderDiscountInput | null;
+      additionalCharges?: AdditionalChargeInput[] | null;
+      supplyType?: 'intrastate' | 'interstate' | 'ut' | 'export' | 'none' | null;
     },
   ) {
     const computed: ComputedLineRecord[] = [];
@@ -957,6 +966,8 @@ export class QuotationsService {
           : null;
 
       let unitPrice: string | null = null;
+      let catalogUnitPrice: string | null = priceRes.status === 'resolved' ? priceRes.effectiveAmount : null;
+      let priceOverridden = false;
       let currency: string | null = null;
       let billingBasis: string | null = raw.billingBasis ?? null;
       let priceEvidenceId: string | null = null;
@@ -965,6 +976,8 @@ export class QuotationsService {
 
       if (manualUnitPrice !== null) {
         unitPrice = new Decimal(manualUnitPrice).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2);
+        priceOverridden =
+          catalogUnitPrice === null || !new Decimal(unitPrice).equals(new Decimal(catalogUnitPrice));
         currency =
           manualCurrency ??
           (priceRes.status === 'resolved' ? priceRes.chosen.currency : null) ??
@@ -978,6 +991,7 @@ export class QuotationsService {
         }
       } else if (priceRes.status === 'resolved') {
         unitPrice = priceRes.effectiveAmount;
+        catalogUnitPrice = priceRes.effectiveAmount;
         currency = priceRes.chosen.currency;
         billingBasis = priceRes.chosen.basis ?? billingBasis;
         priceEvidenceId = priceRes.chosen.evidenceId;
@@ -1154,10 +1168,24 @@ export class QuotationsService {
         stockStatus = manualStockStatus;
       }
 
+      const lineDiscountAmount =
+        typeof lineMeta.discountAmount === 'string' && lineMeta.discountAmount.trim()
+          ? lineMeta.discountAmount.trim()
+          : null;
+      const lineTaxRatePct =
+        lineMeta.taxRatePct !== undefined && lineMeta.taxRatePct !== null && String(lineMeta.taxRatePct).trim() !== ''
+          ? Number(lineMeta.taxRatePct)
+          : null;
+      const lineHsnSacCode =
+        typeof lineMeta.hsnSacCode === 'string' && lineMeta.hsnSacCode.trim()
+          ? lineMeta.hsnSacCode.trim().toUpperCase()
+          : null;
+
       const canonicalAmt = computeCanonicalLineAmounts({
         unitPrice,
         quotedQuantity: qtyStr,
         discountPct,
+        discountAmount: lineDiscountAmount,
       });
       const lineSubtotal = canonicalAmt.lineSubtotal;
       const resolvedUnit = raw.unit ?? (stockSnap ? stockSnap.unit : null);
@@ -1218,6 +1246,11 @@ export class QuotationsService {
         status,
         metadataJson: {
           ...(raw.metadata ?? {}),
+          ...(catalogUnitPrice !== null ? { catalogUnitPrice } : {}),
+          priceOverridden,
+          ...(lineDiscountAmount !== null ? { discountAmount: lineDiscountAmount } : {}),
+          ...(lineTaxRatePct !== null && Number.isFinite(lineTaxRatePct) ? { taxRatePct: lineTaxRatePct } : {}),
+          ...(lineHsnSacCode !== null ? { hsnSacCode: lineHsnSacCode } : {}),
           stockSourceKind: stockSnap ? stockSnap.sourceKind : null,
           stockVerifiedAt,
           stockIsStale,
@@ -1253,23 +1286,34 @@ export class QuotationsService {
 
     const includedPriced = computed.filter((l) => !l.excluded && l.unitPrice !== null && l.quotedQuantity !== null && Number(l.quotedQuantity) > 0);
     const totals = computeCommercialTotals(
-      includedPriced.map((l) => ({
-        lineId: l.id ?? `ordinal:${l.ordinal}`,
-        quantity: l.quotedQuantity,
-        unitPrice: l.unitPrice,
-        discountPct: l.discountPct,
-        currency: l.currency ?? detectedCurrency,
-        excluded: false,
-      })),
+      includedPriced.map((l) => {
+        const lm = (l.metadataJson ?? {}) as Record<string, unknown>;
+        return {
+          lineId: l.id ?? `ordinal:${l.ordinal}`,
+          quantity: l.quotedQuantity,
+          unitPrice: l.unitPrice,
+          discountPct: l.discountPct,
+          discountAmount: typeof lm.discountAmount === 'string' ? lm.discountAmount : null,
+          taxRatePct:
+            typeof lm.taxRatePct === 'number' || typeof lm.taxRatePct === 'string' ? lm.taxRatePct : null,
+          hsnSacCode: typeof lm.hsnSacCode === 'string' ? lm.hsnSacCode : null,
+          catalogUnitPrice: typeof lm.catalogUnitPrice === 'string' ? lm.catalogUnitPrice : null,
+          priceOverridden: Boolean(lm.priceOverridden),
+          currency: l.currency ?? detectedCurrency,
+          excluded: false,
+        };
+      }),
       {
         configured: taxSettings.configured,
         defaultRate: taxSettings.defaultRate,
         taxLabel: taxSettings.taxLabel,
         taxInclusive: taxSettings.taxInclusive,
         taxMode: taxSettings.taxMode,
+        supplyType: extraDeps?.supplyType ?? null,
       },
       freightCharge,
       extraDeps?.orderDiscount ?? null,
+      extraDeps?.additionalCharges ?? null,
     );
 
     const hasBlocking = unresolved.some((u) => u.severity === 'blocking');
@@ -1530,12 +1574,19 @@ export class QuotationsService {
           location: 'default',
           siteName: typeof r.commercial_summary?.siteName === 'string' ? r.commercial_summary.siteName : null,
           shortfallResolution: null,
-          discountPct: 0,
+          discountPct:
+            typeof r.conditions?.discountPct === 'number' && Number.isFinite(r.conditions.discountPct)
+              ? r.conditions.discountPct
+              : 0,
           excluded,
           excludedAcknowledged: excluded,
           overrideReason: excluded ? 'Excluded during RFQ review' : null,
           proposedCandidates,
-          metadata: provenanceMeta,
+          metadata: {
+            ...provenanceMeta,
+            ...(typeof r.conditions?.taxRatePct === 'number' ? { taxRatePct: r.conditions.taxRatePct } : {}),
+            ...(typeof r.conditions?.hsnSacCode === 'string' ? { hsnSacCode: r.conditions.hsnSacCode } : {}),
+          },
         });
       }
     }
@@ -1573,6 +1624,8 @@ export class QuotationsService {
           siteName: l.siteName ?? null,
           shortfallResolution: l.shortfallResolution ?? null,
           discountPct: l.discountPct ?? 0,
+          unitPriceOverride: l.unitPriceOverride ?? null,
+          currencyOverride: l.currencyOverride ?? null,
           excluded: l.excluded ?? false,
           excludedAcknowledged: l.excludedAcknowledged ?? false,
           overrideReason: l.overrideReason ?? null,
@@ -1584,6 +1637,11 @@ export class QuotationsService {
             proposedCandidates: l.proposedCandidates ?? [],
             substitutionPending: hasPendingSub,
             acceptedSubstitution: acceptedSub,
+            ...(l.discountAmount ? { discountAmount: l.discountAmount } : {}),
+            ...(l.taxRatePct !== undefined && l.taxRatePct !== null ? { taxRatePct: l.taxRatePct } : {}),
+            ...(l.hsnSacCode ? { hsnSacCode: l.hsnSacCode.toUpperCase() } : {}),
+            ...(l.unitPriceOverride ? { manualUnitPrice: l.unitPriceOverride } : {}),
+            ...(l.currencyOverride ? { manualCurrency: l.currencyOverride } : {}),
             ...(l.requiredSpecs?.length ? { requiredSpecs: l.requiredSpecs } : {}),
             ...(l.acknowledgeSpecVariance ? { acknowledgeSpecVariance: true } : {}),
           },
@@ -1592,9 +1650,12 @@ export class QuotationsService {
     }
 
     // Resolve workspace active template first (cached 0ms) so template taxDefaults apply seamlessly
-    const templatePick = await this.resolveWorkspaceTemplateSelection(ws, input.templateId ?? null, {
-      preferWorkspaceActive: !input.templateId,
-    });
+    const [templatePick, sellerProfileForCreate] = await Promise.all([
+      this.resolveWorkspaceTemplateSelection(ws, input.templateId ?? null, {
+        preferWorkspaceActive: !input.templateId,
+      }),
+      this.resolveSellerProfile(ws),
+    ]);
     const initialDocConfig =
       ((input.terms as { documentConfig?: QuoteDocumentConfig | null } | undefined)?.documentConfig ?? null);
     const effectiveTaxSettings = this.resolveEffectiveTaxSettings(
@@ -1602,6 +1663,34 @@ export class QuotationsService {
       initialDocConfig,
       templatePick.schema,
     );
+
+    const resolvedBuyerName = input.buyerName ?? rfqCarriedFacts?.buyerName ?? null;
+    const resolvedBuyerDetails = {
+      ...(rfqCarriedFacts?.buyerContactName ? { contactName: rfqCarriedFacts.buyerContactName } : {}),
+      ...(rfqCarriedFacts?.buyerPhone ? { phone: rfqCarriedFacts.buyerPhone } : {}),
+      ...(rfqCarriedFacts?.buyerEmail ? { email: rfqCarriedFacts.buyerEmail } : {}),
+      ...(rfqCarriedFacts?.buyerAddress ? { address: rfqCarriedFacts.buyerAddress } : {}),
+      ...(rfqCarriedFacts?.buyerTaxId ? { taxId: rfqCarriedFacts.buyerTaxId } : {}),
+      ...(input.buyerDetails ?? {}),
+    };
+    const initialSupplyType = resolveTaxSupplyType(
+      {
+        gstin: sellerProfileForCreate?.taxId,
+        address: sellerProfileForCreate?.address,
+        country: sellerProfileForCreate?.country,
+      },
+      {
+        gstin: resolvedBuyerDetails.taxId,
+        state: (resolvedBuyerDetails as { state?: string | null }).state,
+        stateCode: (resolvedBuyerDetails as { stateCode?: string | null }).stateCode,
+        address: resolvedBuyerDetails.address,
+        country: (resolvedBuyerDetails as { country?: string | null }).country,
+      },
+    );
+    const initialAdditionalCharges: AdditionalChargeInput[] = (input.additionalCharges ?? []).map((c) => ({
+      ...c,
+      taxable: c.taxable ?? true,
+    }));
 
     const [activeLogo, evaluatedInitial] = await Promise.all([
       this.brandAssets.resolveSellerLogo(ws),
@@ -1615,26 +1704,21 @@ export class QuotationsService {
         {
           freightCharge: input.freightCharge ?? rfqCarriedFacts?.freightCharge ?? null,
           orderDiscount: input.orderDiscount ?? null,
+          additionalCharges: initialAdditionalCharges.length > 0 ? initialAdditionalCharges : null,
+          supplyType: initialSupplyType,
         },
       ),
     ]);
     const activeLogoId = activeLogo.status === 'present' ? activeLogo.metadata.id : null;
     const activeLogoHash = activeLogo.status === 'present' ? activeLogo.metadata.sha256 : null;
-    const resolvedBuyerName = input.buyerName ?? rfqCarriedFacts?.buyerName ?? null;
-    const resolvedBuyerDetails = {
-      ...(rfqCarriedFacts?.buyerContactName ? { contactName: rfqCarriedFacts.buyerContactName } : {}),
-      ...(rfqCarriedFacts?.buyerPhone ? { phone: rfqCarriedFacts.buyerPhone } : {}),
-      ...(rfqCarriedFacts?.buyerEmail ? { email: rfqCarriedFacts.buyerEmail } : {}),
-      ...(rfqCarriedFacts?.buyerAddress ? { address: rfqCarriedFacts.buyerAddress } : {}),
-      ...(rfqCarriedFacts?.buyerTaxId ? { taxId: rfqCarriedFacts.buyerTaxId } : {}),
-      ...(input.buyerDetails ?? {}),
-    };
     const initialFreight: FreightChargeInput | null = input.freightCharge ?? rfqCarriedFacts?.freightCharge ?? null;
     const initialOrderDiscount: OrderDiscountInput | null = input.orderDiscount ?? null;
     const initialTerms = {
       ...(rfqCarriedFacts?.paymentTerms ? { paymentTerms: rfqCarriedFacts.paymentTerms } : {}),
       ...(input.terms ?? {}),
       ...(initialFreight ? { freightCharge: initialFreight } : {}),
+      ...(initialAdditionalCharges.length > 0 ? { additionalCharges: initialAdditionalCharges } : {}),
+      ...(input.bankDetails ? { bankDetails: input.bankDetails } : {}),
       ...(initialOrderDiscount && initialOrderDiscount.mode !== 'none' ? { orderDiscount: initialOrderDiscount } : {}),
     };
 
@@ -2043,6 +2127,7 @@ export class QuotationsService {
     reviewId: string,
     input: z.infer<typeof patchQuoteReviewSchema>,
     canViewAll = false,
+    opts?: { canManageAdminFields?: boolean; skipRevisionHistory?: boolean },
   ) {
     const existing = await this.getReview(ws, reviewId, effectiveAudience, { userId, canViewAll });
     if (existing.createdBy && existing.createdBy !== userId) {
@@ -2062,6 +2147,42 @@ export class QuotationsService {
         `Quote review has changed (current revision ${existing.revision}, expected ${input.expectedRevision}). Refresh before saving.`,
         { currentRevision: existing.revision },
       );
+    }
+
+    // Strict server-side RBAC for Admin-controlled company/policy fields
+    if (opts?.canManageAdminFields === false) {
+      const prevTerms = (existing.terms ?? {}) as Record<string, unknown>;
+      const prevDocCfg = (prevTerms.documentConfig ?? {}) as Record<string, unknown>;
+      const prevSellerOvr = JSON.stringify(prevDocCfg.sellerOverrides ?? null);
+      const restrictedViolations: string[] = [];
+
+      if (input.terms?.paymentTerms !== undefined && input.terms.paymentTerms !== (prevTerms.paymentTerms ?? undefined)) {
+        restrictedViolations.push('paymentTerms');
+      }
+      if (input.terms?.deliveryTerms !== undefined && input.terms.deliveryTerms !== (prevTerms.deliveryTerms ?? undefined)) {
+        restrictedViolations.push('deliveryTerms');
+      }
+      if (input.terms?.validityDays !== undefined && input.terms.validityDays !== (prevTerms.validityDays ?? undefined)) {
+        restrictedViolations.push('validityDays');
+      }
+      if (input.terms?.warrantyTerms !== undefined && input.terms.warrantyTerms !== (prevTerms.warrantyTerms ?? undefined)) {
+        restrictedViolations.push('warrantyTerms');
+      }
+      if (input.bankDetails !== undefined && JSON.stringify(input.bankDetails ?? null) !== JSON.stringify(prevTerms.bankDetails ?? null)) {
+        restrictedViolations.push('bankDetails');
+      }
+      const incomingSellerOvr = input.documentConfig?.sellerOverrides ?? input.terms?.documentConfig?.sellerOverrides;
+      if (incomingSellerOvr !== undefined && JSON.stringify(incomingSellerOvr ?? null) !== prevSellerOvr) {
+        restrictedViolations.push('sellerOverrides');
+      }
+      if (restrictedViolations.length > 0) {
+        throw apiError(
+          HttpStatus.FORBIDDEN,
+          'admin_authorization_required',
+          `Only Workspace Admins can modify company/policy fields (${restrictedViolations.join(', ')}).`,
+          { restrictedFields: restrictedViolations },
+        );
+      }
     }
 
     if (input.cancel) {
@@ -2202,6 +2323,18 @@ export class QuotationsService {
       if (patch?.stockStatus !== undefined) {
         nextMeta = { ...nextMeta, manualStockStatus: patch.stockStatus };
       }
+      if (patch?.discountAmount !== undefined) {
+        if (patch.discountAmount === null || patch.discountAmount === '') delete nextMeta.discountAmount;
+        else nextMeta = { ...nextMeta, discountAmount: patch.discountAmount };
+      }
+      if (patch?.taxRatePct !== undefined) {
+        if (patch.taxRatePct === null) delete nextMeta.taxRatePct;
+        else nextMeta = { ...nextMeta, taxRatePct: patch.taxRatePct };
+      }
+      if (patch?.hsnSacCode !== undefined) {
+        if (!patch.hsnSacCode) delete nextMeta.hsnSacCode;
+        else nextMeta = { ...nextMeta, hsnSacCode: patch.hsnSacCode.toUpperCase() };
+      }
 
       return {
         id: l.id,
@@ -2250,6 +2383,9 @@ export class QuotationsService {
         }
         if (add.itemTitle?.trim()) addMeta.manualItemTitle = add.itemTitle.trim();
         if (add.itemCode !== undefined) addMeta.manualItemCode = add.itemCode;
+        if (add.discountAmount) addMeta.discountAmount = add.discountAmount;
+        if (add.taxRatePct !== undefined && add.taxRatePct !== null) addMeta.taxRatePct = add.taxRatePct;
+        if (add.hsnSacCode) addMeta.hsnSacCode = add.hsnSacCode.toUpperCase();
         mergedRawLines.push({
           id: undefined,
           ordinal: maxOrd,
@@ -2298,6 +2434,17 @@ export class QuotationsService {
       (existing.terms as { orderDiscount?: OrderDiscountInput } | null)?.orderDiscount ?? null;
     const nextOrderDiscount: OrderDiscountInput | null =
       input.orderDiscount !== undefined ? input.orderDiscount : existingOrderDiscount;
+    const existingAdditionalCharges = Array.isArray(
+      (existing.terms as { additionalCharges?: AdditionalChargeInput[] } | null)?.additionalCharges,
+    )
+      ? ((existing.terms as { additionalCharges: AdditionalChargeInput[] }).additionalCharges)
+      : [];
+    const nextAdditionalCharges: AdditionalChargeInput[] =
+      input.additionalCharges !== undefined
+        ? input.additionalCharges.map((c) => ({ ...c, taxable: c.taxable ?? true }))
+        : existingAdditionalCharges;
+    const existingBankDetails = (existing.terms as { bankDetails?: Record<string, unknown> | null } | null)?.bankDetails ?? null;
+    const nextBankDetails = input.bankDetails !== undefined ? input.bankDetails : existingBankDetails;
 
     const existingDocConfig =
       ((existing.terms as { documentConfig?: QuoteDocumentConfig | null } | null)?.documentConfig ?? null);
@@ -2348,6 +2495,25 @@ export class QuotationsService {
       resolvedTpl.schema,
     );
 
+    const nextBuyerName = input.buyerName !== undefined ? input.buyerName : existing.buyerName;
+    const nextBuyerDetails = input.buyerDetails
+      ? { ...(existing.buyerDetails as Record<string, unknown>), ...input.buyerDetails }
+      : existing.buyerDetails;
+    const nextSupplyType = resolveTaxSupplyType(
+      {
+        gstin: nextDocConfig?.sellerOverrides?.taxId ?? existing.sellerProfile?.taxId,
+        address: nextDocConfig?.sellerOverrides?.address ?? existing.sellerProfile?.address,
+        country: existing.sellerProfile?.country,
+      },
+      {
+        gstin: (nextBuyerDetails as { taxId?: string | null })?.taxId,
+        state: (nextBuyerDetails as { state?: string | null })?.state,
+        stateCode: (nextBuyerDetails as { stateCode?: string | null })?.stateCode,
+        address: (nextBuyerDetails as { address?: string | null })?.address,
+        country: (nextBuyerDetails as { country?: string | null })?.country,
+      },
+    );
+
     const evaluatedInitial = await this.evaluateLines(
       ws,
       existing.effectiveAudience,
@@ -2359,13 +2525,154 @@ export class QuotationsService {
         logoAssetHash: effectiveLogoHash,
         freightCharge: nextFreight,
         orderDiscount: nextOrderDiscount,
+        additionalCharges: nextAdditionalCharges.length > 0 ? nextAdditionalCharges : null,
+        supplyType: nextSupplyType,
       },
     );
+
+    // Build structured field-level revision history entry + undo snapshot
+    const prevRevisionHistory = Array.isArray(
+      (existing.terms as { revisionHistory?: unknown[] } | null)?.revisionHistory,
+    )
+      ? ([...((existing.terms as { revisionHistory: Array<Record<string, unknown>> }).revisionHistory)] as Array<Record<string, unknown>>)
+      : [];
+    const fieldChanges: Array<{ field: string; previousValue: unknown; newValue: unknown }> = [];
+    if (nextBuyerName !== existing.buyerName) {
+      fieldChanges.push({ field: 'buyerName', previousValue: existing.buyerName, newValue: nextBuyerName });
+    }
+    if (input.buyerDetails) {
+      const prevBd = (existing.buyerDetails ?? {}) as Record<string, unknown>;
+      for (const [k, v] of Object.entries(input.buyerDetails)) {
+        if (v !== undefined && prevBd[k] !== v) {
+          fieldChanges.push({ field: `buyerDetails.${k}`, previousValue: prevBd[k] ?? null, newValue: v });
+        }
+      }
+    }
+    if (input.additionalCharges !== undefined && JSON.stringify(existingAdditionalCharges) !== JSON.stringify(nextAdditionalCharges)) {
+      fieldChanges.push({
+        field: 'additionalCharges',
+        previousValue: existingAdditionalCharges,
+        newValue: nextAdditionalCharges,
+      });
+    }
+    if (input.orderDiscount !== undefined && JSON.stringify(existingOrderDiscount) !== JSON.stringify(nextOrderDiscount)) {
+      fieldChanges.push({
+        field: 'orderDiscount',
+        previousValue: existingOrderDiscount,
+        newValue: nextOrderDiscount,
+      });
+    }
+    if (input.freightCharge !== undefined && JSON.stringify(existingFreight) !== JSON.stringify(nextFreight)) {
+      fieldChanges.push({
+        field: 'freightCharge',
+        previousValue: existingFreight,
+        newValue: nextFreight,
+      });
+    }
+    for (const lu of input.lineUpdates ?? []) {
+      const prevLine = existing.lines.find((x) => x.id === lu.lineId);
+      if (!prevLine) continue;
+      if (lu.quotedQuantity !== undefined && lu.quotedQuantity !== prevLine.quotedQuantity) {
+        fieldChanges.push({
+          field: `line[${prevLine.ordinal}].quotedQuantity`,
+          previousValue: prevLine.quotedQuantity,
+          newValue: lu.quotedQuantity,
+        });
+      }
+      if (lu.unitPriceOverride !== undefined && lu.unitPriceOverride !== prevLine.unitPrice) {
+        fieldChanges.push({
+          field: `line[${prevLine.ordinal}].unitPrice`,
+          previousValue: prevLine.unitPrice,
+          newValue: lu.unitPriceOverride,
+        });
+      }
+      if (lu.discountPct !== undefined && Number(lu.discountPct) !== Number(prevLine.discountPct)) {
+        fieldChanges.push({
+          field: `line[${prevLine.ordinal}].discountPct`,
+          previousValue: Number(prevLine.discountPct),
+          newValue: lu.discountPct,
+        });
+      }
+      if (lu.excluded !== undefined && lu.excluded !== prevLine.excluded) {
+        fieldChanges.push({
+          field: `line[${prevLine.ordinal}].excluded`,
+          previousValue: prevLine.excluded,
+          newValue: lu.excluded,
+        });
+      }
+    }
+    if (input.addLines?.length) {
+      fieldChanges.push({
+        field: 'lines.added',
+        previousValue: existing.lines.length,
+        newValue: existing.lines.length + input.addLines.length,
+      });
+    }
+    if (existing.totals?.grandTotal !== evaluatedInitial.totals.grandTotal) {
+      fieldChanges.push({
+        field: 'totals.grandTotal',
+        previousValue: existing.totals?.grandTotal ?? null,
+        newValue: evaluatedInitial.totals.grandTotal ?? null,
+      });
+    }
+
+    const nextRevisionHistory = opts?.skipRevisionHistory
+      ? prevRevisionHistory
+      : [
+          ...prevRevisionHistory.slice(-39),
+          {
+            id: `rev_${existing.revision + 1}_${Date.now()}`,
+            quotationId: reviewId,
+            revision: existing.revision + 1,
+            fromRevision: existing.revision,
+            timestamp: new Date().toISOString(),
+            userId,
+            source: input.editSource ?? 'manual',
+            changes: fieldChanges,
+            snapshotBefore: {
+              buyerName: existing.buyerName,
+              buyerDetails: existing.buyerDetails ?? {},
+              freightCharge: existingFreight,
+              orderDiscount: existingOrderDiscount,
+              additionalCharges: existingAdditionalCharges,
+              lines: existing.lines.map((l) => ({
+                lineId: l.id,
+                ordinal: l.ordinal,
+                quotedQuantity: l.quotedQuantity,
+                unitPriceOverride:
+                  typeof (l.metadata as Record<string, unknown>)?.manualUnitPrice === 'string'
+                    ? ((l.metadata as Record<string, unknown>).manualUnitPrice as string)
+                    : null,
+                discountPct: Number(l.discountPct ?? 0),
+                discountAmount:
+                  typeof (l.metadata as Record<string, unknown>)?.discountAmount === 'string'
+                    ? ((l.metadata as Record<string, unknown>).discountAmount as string)
+                    : null,
+                taxRatePct:
+                  typeof (l.metadata as Record<string, unknown>)?.taxRatePct === 'number'
+                    ? ((l.metadata as Record<string, unknown>).taxRatePct as number)
+                    : null,
+                hsnSacCode:
+                  typeof (l.metadata as Record<string, unknown>)?.hsnSacCode === 'string'
+                    ? ((l.metadata as Record<string, unknown>).hsnSacCode as string)
+                    : null,
+                excluded: l.excluded,
+              })),
+            },
+          },
+        ];
 
     const nextTermsBase = {
       ...(input.terms ? { ...existing.terms, ...input.terms } : existing.terms),
       ...(nextFreight ? { freightCharge: nextFreight } : {}),
+      additionalCharges: nextAdditionalCharges,
+      revisionHistory: nextRevisionHistory,
     } as Record<string, unknown>;
+    if (nextBankDetails) {
+      nextTermsBase.bankDetails = nextBankDetails;
+    } else if (input.bankDetails === null) {
+      delete nextTermsBase.bankDetails;
+    }
     if (nextDocConfig) {
       nextTermsBase.documentConfig = nextDocConfig;
     } else {
@@ -2377,10 +2684,6 @@ export class QuotationsService {
       delete nextTermsBase.orderDiscount;
     }
     const nextTerms = nextTermsBase;
-    const nextBuyerName = input.buyerName !== undefined ? input.buyerName : existing.buyerName;
-    const nextBuyerDetails = input.buyerDetails
-      ? { ...(existing.buyerDetails as Record<string, unknown>), ...input.buyerDetails }
-      : existing.buyerDetails;
     const nextLocale = input.locale ?? existing.locale ?? 'en-IN';
 
     const nextTemplateId: QuoteTemplateId = resolvedTpl.selectedId;
@@ -2497,8 +2800,149 @@ export class QuotationsService {
           action: 'quote.review.updated',
           targetType: 'quote_review',
           targetId: reviewId,
-          metadata: { revision: nextRev, status: evaluated.reviewStatus },
+          metadata: {
+            revision: nextRev,
+            status: evaluated.reviewStatus,
+            source: input.editSource ?? 'manual',
+            changesCount: fieldChanges.length,
+            changes: fieldChanges.slice(0, 20),
+          },
         });
+      },
+      { userId },
+    );
+
+    return this.getReview(ws, reviewId, effectiveAudience);
+  }
+
+  /* ------------------- Revision History & Undo ---------------------------- */
+
+  async getRevisionHistory(
+    ws: string,
+    reviewId: string,
+    effectiveAudience: Projection,
+    actor?: ConversationActorScope,
+  ) {
+    const rev = await this.getReview(ws, reviewId, effectiveAudience, actor);
+    const rawHistory = Array.isArray((rev.terms as { revisionHistory?: unknown[] } | null)?.revisionHistory)
+      ? ((rev.terms as { revisionHistory: Array<Record<string, unknown>> }).revisionHistory)
+      : [];
+    return {
+      quotationId: rev.id,
+      currentRevision: rev.revision,
+      entries: [...rawHistory]
+        .reverse()
+        .map((e) => ({
+          id: String(e.id ?? ''),
+          quotationId: rev.id,
+          revision: Number(e.revision ?? 0),
+          fromRevision: Number(e.fromRevision ?? 0),
+          timestamp: String(e.timestamp ?? ''),
+          userId: typeof e.userId === 'string' ? e.userId : null,
+          source: e.source === 'ai' ? ('ai' as const) : ('manual' as const),
+          changes: Array.isArray(e.changes)
+            ? (e.changes as Array<{ field: string; previousValue: unknown; newValue: unknown }>)
+            : [],
+          canUndo: Boolean(e.snapshotBefore),
+        })),
+    };
+  }
+
+  async undoLastRevision(
+    ws: string,
+    userId: string,
+    effectiveAudience: Projection,
+    reviewId: string,
+    expectedRevision: number,
+    canViewAll = false,
+    opts?: { canManageAdminFields?: boolean },
+  ) {
+    const rev = await this.getReview(ws, reviewId, effectiveAudience, { userId, canViewAll });
+    const rawHistory = Array.isArray((rev.terms as { revisionHistory?: unknown[] } | null)?.revisionHistory)
+      ? ([...((rev.terms as { revisionHistory: Array<Record<string, unknown>> }).revisionHistory)])
+      : [];
+    const lastEntry = rawHistory.pop();
+    const snap = (lastEntry?.snapshotBefore ?? null) as {
+      buyerName?: string | null;
+      buyerDetails?: Record<string, unknown>;
+      freightCharge?: FreightChargeInput | null;
+      orderDiscount?: OrderDiscountInput | null;
+      additionalCharges?: AdditionalChargeInput[];
+      lines?: Array<{
+        lineId: string;
+        ordinal: number;
+        quotedQuantity: string | null;
+        unitPriceOverride?: string | null;
+        discountPct: number;
+        discountAmount?: string | null;
+        taxRatePct?: number | null;
+        hsnSacCode?: string | null;
+        excluded: boolean;
+      }>;
+    } | null;
+    if (!snap) {
+      throw apiError(HttpStatus.BAD_REQUEST, 'no_revision_to_undo', 'No previous revision snapshot is available to undo.');
+    }
+
+    const existingLineIds = new Set(rev.lines.map((l) => l.id));
+    const snapLineMap = new Map((snap.lines ?? []).map((l) => [l.lineId, l]));
+    const lineUpdates = rev.lines.map((l) => {
+      const prev = snapLineMap.get(l.id);
+      if (prev && existingLineIds.has(l.id)) {
+        return {
+          lineId: l.id,
+          ordinal: prev.ordinal,
+          quotedQuantity: prev.quotedQuantity,
+          unitPriceOverride: prev.unitPriceOverride ?? undefined,
+          discountPct: prev.discountPct,
+          discountAmount: prev.discountAmount ?? null,
+          taxRatePct: prev.taxRatePct ?? null,
+          hsnSacCode: prev.hsnSacCode ?? null,
+          excluded: prev.excluded,
+          excludedAcknowledged: prev.excluded,
+        };
+      }
+      // Line was added in the undone revision -> mark excluded cleanly
+      return { lineId: l.id, excluded: true, excludedAcknowledged: true };
+    });
+
+    const restored = await this.patchReview(
+      ws,
+      userId,
+      effectiveAudience,
+      reviewId,
+      {
+        expectedRevision,
+        audience: effectiveAudience,
+        buyerName: snap.buyerName ?? null,
+        buyerDetails: (snap.buyerDetails ?? {}) as z.infer<typeof patchQuoteReviewSchema>['buyerDetails'],
+        ...(snap.freightCharge ? { freightCharge: snap.freightCharge as z.infer<typeof patchQuoteReviewSchema>['freightCharge'] } : {}),
+        orderDiscount: (snap.orderDiscount ?? { mode: 'none', value: '0' }) as z.infer<typeof patchQuoteReviewSchema>['orderDiscount'],
+        additionalCharges: (snap.additionalCharges ?? []).map((c) => ({
+          id: c.id,
+          category: c.category,
+          label: c.label,
+          amount: c.amount,
+          currency: c.currency ?? null,
+          taxable: c.taxable ?? true,
+          taxRatePct: c.taxRatePct !== undefined && c.taxRatePct !== null ? Number(c.taxRatePct) : null,
+        })),
+        lineUpdates,
+        editSource: 'manual',
+      },
+      canViewAll,
+      { canManageAdminFields: opts?.canManageAdminFields, skipRevisionHistory: true },
+    );
+
+    // Trim the undone entry from persisted revisionHistory
+    await this.database.withTenant(
+      ws,
+      async (tx) => {
+        const nextTerms = { ...(restored.terms ?? {}), revisionHistory: rawHistory };
+        await tx.execute(sql`
+          UPDATE quote_reviews
+          SET terms_json = ${JSON.stringify(nextTerms)}::jsonb, updated_at = now()
+          WHERE workspace_id = ${ws} AND id = ${reviewId}`);
       },
       { userId },
     );
@@ -2675,6 +3119,25 @@ export class QuotationsService {
         logoAssetHash,
         freightCharge: (review.terms as { freightCharge?: FreightChargeInput } | null)?.freightCharge ?? null,
         orderDiscount: (review.terms as { orderDiscount?: OrderDiscountInput } | null)?.orderDiscount ?? null,
+        additionalCharges: Array.isArray(
+          (review.terms as { additionalCharges?: AdditionalChargeInput[] } | null)?.additionalCharges,
+        )
+          ? (review.terms as { additionalCharges: AdditionalChargeInput[] }).additionalCharges
+          : null,
+        supplyType: resolveTaxSupplyType(
+          {
+            gstin: sellerProfile?.taxId,
+            address: sellerProfile?.address,
+            country: sellerProfile?.country,
+          },
+          {
+            gstin: (review.buyerDetails as { taxId?: string | null } | null)?.taxId,
+            state: (review.buyerDetails as { state?: string | null } | null)?.state,
+            stateCode: (review.buyerDetails as { stateCode?: string | null } | null)?.stateCode,
+            address: (review.buyerDetails as { address?: string | null } | null)?.address,
+            country: (review.buyerDetails as { country?: string | null } | null)?.country,
+          },
+        ),
       },
     );
 
@@ -2799,8 +3262,19 @@ export class QuotationsService {
         location: l.location,
         siteName: l.siteName,
         unitPrice: l.unitPrice,
+        catalogUnitPrice:
+          typeof l.metadataJson?.catalogUnitPrice === 'string' ? l.metadataJson.catalogUnitPrice : null,
+        priceOverridden: Boolean(l.metadataJson?.priceOverridden),
         currency: l.currency,
         discountPct: l.discountPct,
+        discountAmount:
+          typeof l.metadataJson?.discountAmount === 'string' ? l.metadataJson.discountAmount : null,
+        taxRatePct:
+          typeof l.metadataJson?.taxRatePct === 'number' || typeof l.metadataJson?.taxRatePct === 'string'
+            ? l.metadataJson.taxRatePct
+            : null,
+        hsnSacCode:
+          typeof l.metadataJson?.hsnSacCode === 'string' ? l.metadataJson.hsnSacCode : null,
         lineSubtotal: l.lineSubtotal,
         stockStatus: l.stockStatus,
         stockObservationId: l.stockObservationId,
@@ -4361,7 +4835,8 @@ export class QuotationsService {
       const unitPrice = typeof l.unitPrice === 'string' ? l.unitPrice : null;
       const quotedQuantity = typeof l.quotedQuantity === 'string' ? l.quotedQuantity : null;
       const discountPct = String(l.discountPct ?? '0');
-      const calc = computeCanonicalLineAmounts({ unitPrice, quotedQuantity, discountPct });
+      const discountAmount = typeof l.discountAmount === 'string' ? l.discountAmount : null;
+      const calc = computeCanonicalLineAmounts({ unitPrice, quotedQuantity, discountPct, discountAmount });
       return {
         ordinal: idx + 1,
         itemCode: typeof l.itemCode === 'string' ? l.itemCode : null,
@@ -4369,6 +4844,7 @@ export class QuotationsService {
         itemKind: typeof l.itemKind === 'string' ? l.itemKind : 'product_variant',
         requirementText: String(l.requirementText ?? ''),
         description: typeof l.description === 'string' ? l.description : null,
+        hsnSacCode: typeof l.hsnSacCode === 'string' ? l.hsnSacCode : null,
         requestedQuantity: quotedQuantity,
         quotedQuantity,
         unit: typeof l.unit === 'string' ? l.unit : null,
@@ -4376,8 +4852,12 @@ export class QuotationsService {
         location: typeof l.location === 'string' ? l.location : 'default',
         siteName: typeof l.siteName === 'string' ? l.siteName : null,
         unitPrice,
+        catalogUnitPrice: typeof l.catalogUnitPrice === 'string' ? l.catalogUnitPrice : null,
+        priceOverridden: Boolean(l.priceOverridden),
         currency: typeof l.currency === 'string' ? l.currency : draft.currency,
         discountPct,
+        discountAmount,
+        taxRatePct: l.taxRatePct !== undefined && l.taxRatePct !== null ? String(l.taxRatePct) : null,
         lineGross: calc.lineGross,
         lineDiscount: calc.lineDiscount,
         lineSubtotal: typeof l.lineSubtotal === 'string' ? l.lineSubtotal : calc.lineSubtotal,
@@ -4432,21 +4912,34 @@ export class QuotationsService {
           email: buyerDetails.email ?? null,
           phone: buyerDetails.phone ?? null,
           address: buyerDetails.address ?? null,
+          city: buyerDetails.city ?? null,
+          state: buyerDetails.state ?? null,
+          stateCode: buyerDetails.stateCode ?? null,
+          postalCode: buyerDetails.postalCode ?? null,
           cityStateZip: buyerDetails.cityStateZip ?? null,
           country: buyerDetails.country ?? null,
           taxId: buyerDetails.taxId ?? null,
         },
         shipTo:
-          buyerDetails.shipToName || buyerDetails.shipToAddress
+          buyerDetails.shipToName || buyerDetails.shipToAddress || buyerDetails.shipToCity
             ? {
                 legalName: buyerDetails.shipToName || draft.buyerName || 'Ship-To',
+                contactName: buyerDetails.shipToContactName ?? null,
+                phone: buyerDetails.shipToPhone ?? null,
+                taxId: buyerDetails.shipToTaxId ?? null,
                 address: buyerDetails.shipToAddress ?? null,
+                city: buyerDetails.shipToCity ?? null,
+                state: buyerDetails.shipToState ?? null,
+                stateCode: buyerDetails.shipToStateCode ?? null,
+                postalCode: buyerDetails.shipToPostalCode ?? null,
+                country: buyerDetails.shipToCountry ?? null,
               }
             : null,
         includedLines,
         excludedLines,
         totals,
         terms: termsObj,
+        bankDetails: ((snap.terms as { bankDetails?: QuoteDocument['bankDetails'] } | null)?.bankDetails ?? null),
         signatory: {
           name: buyerDetails.signatoryName?.trim() || null,
           title: buyerDetails.signatoryTitle?.trim() || null,
@@ -4801,12 +5294,14 @@ export class QuotationsService {
     const includedLines = review.lines
       .filter((l) => !l.excluded)
       .map((l, idx) => {
+        const lMeta = (l.metadata ?? {}) as Record<string, unknown>;
+        const discountAmount = typeof lMeta.discountAmount === 'string' ? lMeta.discountAmount : null;
         const calc = computeCanonicalLineAmounts({
           unitPrice: l.unitPrice,
           quotedQuantity: l.quotedQuantity,
           discountPct: l.discountPct,
+          discountAmount,
         });
-        const lMeta = (l.metadata ?? {}) as Record<string, unknown>;
         return {
           ordinal: idx + 1,
           itemCode: l.itemCode,
@@ -4814,6 +5309,7 @@ export class QuotationsService {
           itemKind: l.itemKind,
           requirementText: l.requirementText,
           description: typeof lMeta.manualDescription === 'string' ? lMeta.manualDescription : null,
+          hsnSacCode: typeof lMeta.hsnSacCode === 'string' ? lMeta.hsnSacCode : null,
           requestedQuantity: l.requestedQuantity,
           quotedQuantity: l.quotedQuantity,
           unit: l.unit,
@@ -4821,8 +5317,15 @@ export class QuotationsService {
           location: l.location,
           siteName: l.siteName,
           unitPrice: l.unitPrice,
+          catalogUnitPrice: typeof lMeta.catalogUnitPrice === 'string' ? lMeta.catalogUnitPrice : null,
+          priceOverridden: Boolean(lMeta.priceOverridden),
           currency: l.currency ?? review.currency,
           discountPct: l.discountPct,
+          discountAmount,
+          taxRatePct:
+            typeof lMeta.taxRatePct === 'number' || typeof lMeta.taxRatePct === 'string'
+              ? String(lMeta.taxRatePct)
+              : null,
           lineGross: calc.lineGross,
           lineDiscount: calc.lineDiscount,
           lineSubtotal: l.lineSubtotal ?? calc.lineSubtotal,
@@ -4868,9 +5371,22 @@ export class QuotationsService {
                 taxLabel: previewEffectiveTax.taxLabel,
                 taxInclusive: previewEffectiveTax.taxInclusive,
                 taxMode: previewEffectiveTax.taxMode,
+                supplyType: resolveTaxSupplyType(
+                  { gstin: seller?.taxId, address: seller?.address, country: seller?.country },
+                  {
+                    gstin: buyerDetails.taxId,
+                    state: buyerDetails.state,
+                    stateCode: buyerDetails.stateCode,
+                    address: buyerDetails.address,
+                    country: buyerDetails.country,
+                  },
+                ),
               },
               (review.terms as { freightCharge?: FreightChargeInput } | null)?.freightCharge ?? null,
               (review.terms as { orderDiscount?: OrderDiscountInput } | null)?.orderDiscount ?? null,
+              Array.isArray((review.terms as { additionalCharges?: AdditionalChargeInput[] } | null)?.additionalCharges)
+                ? (review.terms as { additionalCharges: AdditionalChargeInput[] }).additionalCharges
+                : null,
             ) as unknown as Record<string, unknown>,
             includedLines,
           )
@@ -4900,21 +5416,34 @@ export class QuotationsService {
         email: buyerDetails.email ?? null,
         phone: buyerDetails.phone ?? null,
         address: buyerDetails.address ?? null,
+        city: buyerDetails.city ?? null,
+        state: buyerDetails.state ?? null,
+        stateCode: buyerDetails.stateCode ?? null,
+        postalCode: buyerDetails.postalCode ?? null,
         cityStateZip: buyerDetails.cityStateZip ?? null,
         country: buyerDetails.country ?? null,
         taxId: buyerDetails.taxId ?? null,
       },
       shipTo:
-        buyerDetails.shipToName || buyerDetails.shipToAddress
+        buyerDetails.shipToName || buyerDetails.shipToAddress || buyerDetails.shipToCity
           ? {
               legalName: buyerDetails.shipToName || review.buyerName || 'Ship-To',
+              contactName: buyerDetails.shipToContactName ?? null,
+              phone: buyerDetails.shipToPhone ?? null,
+              taxId: buyerDetails.shipToTaxId ?? null,
               address: buyerDetails.shipToAddress ?? null,
+              city: buyerDetails.shipToCity ?? null,
+              state: buyerDetails.shipToState ?? null,
+              stateCode: buyerDetails.shipToStateCode ?? null,
+              postalCode: buyerDetails.shipToPostalCode ?? null,
+              country: buyerDetails.shipToCountry ?? null,
             }
           : null,
       includedLines,
       excludedLines: [],
       totals: previewTotals,
       terms: previewTerms,
+      bankDetails: ((review.terms as { bankDetails?: QuoteDocument['bankDetails'] } | null)?.bankDetails ?? null),
       signatory: {
         name: buyerDetails.signatoryName?.trim() || null,
         title: buyerDetails.signatoryTitle?.trim() || null,
@@ -5003,6 +5532,171 @@ export class QuotationsService {
     };
   }
 
+  /* ------------------- ChatGPT-Style Direct PDF Coordinate Edit Engine --- */
+
+  private async loadOrRenderDraftPdfBytes(
+    ws: string,
+    userId: string,
+    draftId: string,
+    effectiveAudience: Projection,
+    actor?: ConversationActorScope,
+  ): Promise<{ draft: Awaited<ReturnType<QuotationsService['getDraft']>>; pdf: Buffer }> {
+    let draft = await this.getDraft(ws, draftId, effectiveAudience, actor);
+    const preferredKey =
+      draft.lifecycleState === 'issued' && draft.issuedObjectKey ? draft.issuedObjectKey : draft.pdfObjectKey;
+    let pdf: Buffer | null = null;
+    if (preferredKey) {
+      try {
+        pdf = await this.storage.getObjectBuffer(preferredKey);
+      } catch {
+        pdf = null;
+      }
+    }
+    if (!pdf) {
+      const rendered = await this.renderDraftPdfArtifact(ws, userId, draft.id, effectiveAudience);
+      if (rendered.pdfStatus !== 'ready') {
+        throw apiError(
+          HttpStatus.INTERNAL_SERVER_ERROR,
+          'draft_pdf_render_failed',
+          rendered.error || 'Could not render draft PDF.',
+        );
+      }
+      draft = await this.getDraft(ws, draftId, effectiveAudience, actor);
+      pdf = await this.storage.getObjectBuffer(draft.pdfObjectKey!);
+    }
+    return { draft, pdf };
+  }
+
+  async inspectDraftPdfLayout(
+    ws: string,
+    userId: string,
+    draftId: string,
+    effectiveAudience: Projection,
+    actor?: ConversationActorScope,
+  ) {
+    if (!this.pdfDirectEditor) {
+      throw apiError(HttpStatus.SERVICE_UNAVAILABLE, 'pdf_direct_editor_unavailable', 'Direct PDF editor is unavailable.');
+    }
+    const { draft, pdf } = await this.loadOrRenderDraftPdfBytes(ws, userId, draftId, effectiveAudience, actor);
+    const layout = await this.pdfDirectEditor.inspectLayout(pdf);
+    return {
+      draftId: draft.id,
+      draftCode: draft.draftCode,
+      pageCount: layout.pageCount,
+      hasScannedPages: layout.hasScannedPages,
+      pages: layout.pages.map((p) => ({
+        page: p.page,
+        width: p.width,
+        height: p.height,
+        isScanned: p.isScanned,
+        tokenCount: p.tokens.length,
+        fieldPairs: p.fieldPairs,
+        lines: p.lines.map((l) => ({
+          lineIndex: l.lineIndex,
+          text: l.text,
+          x1: Number(l.x1.toFixed(2)),
+          y1: Number(l.y1.toFixed(2)),
+          x2: Number(l.x2.toFixed(2)),
+          y2: Number(l.y2.toFixed(2)),
+          fontSize: Number(l.fontSize.toFixed(2)),
+        })),
+      })),
+    };
+  }
+
+  async directEditDraftPdf(
+    ws: string,
+    userId: string,
+    draftId: string,
+    effectiveAudience: Projection,
+    input: DirectPdfEditInput,
+    actor?: ConversationActorScope,
+  ) {
+    if (!this.pdfDirectEditor) {
+      throw apiError(HttpStatus.SERVICE_UNAVAILABLE, 'pdf_direct_editor_unavailable', 'Direct PDF editor is unavailable.');
+    }
+    const { draft, pdf } = await this.loadOrRenderDraftPdfBytes(ws, userId, draftId, effectiveAudience, actor);
+    if (draft.createdBy && draft.createdBy !== userId) {
+      throw apiError(HttpStatus.FORBIDDEN, 'quote_read_only', 'You can only edit your own quotation drafts.');
+    }
+    if (draft.lifecycleState === 'issued') {
+      throw apiError(
+        HttpStatus.CONFLICT,
+        'issued_pdf_immutable',
+        'Issued quotation PDFs are immutable. Create a new revision before editing.',
+      );
+    }
+
+    const result = await this.pdfDirectEditor.editPdf(pdf, input);
+    if (result.editsApplied.length === 0) {
+      throw apiError(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'pdf_edit_target_not_found',
+        result.verification.warnings[0] ||
+          'Could not locate the requested label or text in the generated PDF. Try naming the exact label or existing value.',
+        { unresolvedRequests: result.unresolvedRequests },
+      );
+    }
+
+    const nextSha = createHash('sha256').update(result.pdf).digest('hex');
+    const objectKey = `workspaces/${ws}/quotations/drafts/${draft.id}-direct-${nextSha.slice(0, 12)}.pdf`;
+    await this.storage.putObject(objectKey, result.pdf, 'application/pdf');
+
+    await this.database.withTenant(
+      ws,
+      async (tx) => {
+        await tx.execute(sql`
+          UPDATE quote_draft_versions
+          SET pdf_object_key = ${objectKey},
+              pdf_sha256 = ${nextSha},
+              pdf_size_bytes = ${result.pdf.length},
+              pdf_page_count = ${result.pageCount},
+              pdf_status = 'ready',
+              pdf_error = NULL,
+              pdf_rendered_at = now()
+          WHERE workspace_id = ${ws} AND id = ${draft.id}`);
+
+        await audit(tx, {
+          workspaceId: ws,
+          userId,
+          action: 'quote.draft.direct_pdf_edited',
+          targetType: 'quote_draft_version',
+          targetId: draft.id,
+          metadata: {
+            draftCode: draft.draftCode,
+            instruction: input.instruction ?? null,
+            editsCount: result.editsApplied.length,
+            editsApplied: result.editsApplied.map((e) => ({
+              page: e.page,
+              matchedBy: e.matchedBy,
+              anchorLabel: e.anchorLabel,
+              originalText: e.originalText,
+              replacementText: e.replacementText,
+              redactedBox: e.redactedBox,
+            })),
+            verification: result.verification,
+            pdfSha256: nextSha,
+            durationMs: result.durationMs,
+          },
+        });
+      },
+      { userId },
+    );
+
+    return {
+      draftId: draft.id,
+      draftCode: draft.draftCode,
+      pdfStatus: 'ready' as const,
+      pdfSha256: nextSha,
+      pdfSizeBytes: result.pdf.length,
+      pageCount: result.pageCount,
+      editsApplied: result.editsApplied,
+      unresolvedRequests: result.unresolvedRequests,
+      verification: result.verification,
+      durationMs: result.durationMs,
+    };
+  }
+
   /* ---------------------------------------- Phase 6 Unified Command & Lifecycle -- */
 
   /**
@@ -5017,6 +5711,7 @@ export class QuotationsService {
     reviewId: string,
     input: z.infer<typeof quoteTypedCommandSchema>,
     canViewAll = false,
+    opts?: { canManageAdminFields?: boolean },
   ): Promise<{
     review: Awaited<ReturnType<QuotationsService['patchReview']>>;
     diff: {
@@ -5187,9 +5882,65 @@ export class QuotationsService {
         };
         break;
       }
+      case 'override_price': {
+        const line = before.lines.find((l) => l.id === cmd.lineId);
+        if (!line) throw apiError(HttpStatus.NOT_FOUND, 'quote_line_not_found', 'Target quotation line not found.');
+        changes.push({ field: `line[${line.ordinal}].unitPrice`, before: line.unitPrice, after: cmd.unitPrice });
+        patchBody = {
+          expectedRevision: input.expectedRevision,
+          audience: effectiveAudience,
+          lineUpdates: [
+            {
+              lineId: line.id,
+              unitPriceOverride: cmd.unitPrice,
+              overrideReason: cmd.reason ?? 'quotation_price_override',
+            },
+          ],
+        };
+        break;
+      }
+      case 'update_additional_charges': {
+        changes.push({
+          field: 'additionalCharges',
+          before: JSON.stringify((before.terms as { additionalCharges?: unknown } | null)?.additionalCharges ?? []),
+          after: JSON.stringify(cmd.additionalCharges),
+        });
+        patchBody = {
+          expectedRevision: input.expectedRevision,
+          audience: effectiveAudience,
+          additionalCharges: cmd.additionalCharges,
+        };
+        break;
+      }
+      case 'update_order_discount': {
+        changes.push({
+          field: 'orderDiscount',
+          before: JSON.stringify((before.terms as { orderDiscount?: unknown } | null)?.orderDiscount ?? null),
+          after: JSON.stringify(cmd.orderDiscount ?? null),
+        });
+        patchBody = {
+          expectedRevision: input.expectedRevision,
+          audience: effectiveAudience,
+          orderDiscount: cmd.orderDiscount,
+        };
+        break;
+      }
+      case 'add_line': {
+        changes.push({
+          field: 'lines.added',
+          before: String(before.lines.length),
+          after: String(before.lines.length + 1),
+        });
+        patchBody = {
+          expectedRevision: input.expectedRevision,
+          audience: effectiveAudience,
+          addLines: [cmd.line],
+        };
+        break;
+      }
     }
 
-    const updated = await this.patchReview(ws, userId, effectiveAudience, reviewId, patchBody, canViewAll);
+    const updated = await this.patchReview(ws, userId, effectiveAudience, reviewId, patchBody, canViewAll, opts);
     if (before.totals.grandTotal !== updated.totals.grandTotal) {
       changes.push({ field: 'totals.grandTotal', before: before.totals.grandTotal, after: updated.totals.grandTotal });
     }

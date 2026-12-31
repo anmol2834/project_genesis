@@ -276,18 +276,23 @@ export class QuotationsController {
 
   @RequireWorkspace('quotes.review')
   @Get('reviews/:reviewId')
-  getReview(
+  async getReview(
     @CurrentUser() user: AuthContext,
     @CurrentWorkspace() access: WorkspaceAccess,
     @Param('reviewId', { schema: uuid }) reviewId: string,
     @Query({ schema: z.object({ audience: audienceSchema }) }) query: { audience: Projection },
   ) {
-    return this.quotations.getReview(
+    const rev = await this.quotations.getReview(
       access.workspaceId,
       reviewId,
       resolveAudience(access, query.audience),
       actorScopeFromAccess(user.userId, access),
     );
+    return {
+      ...rev,
+      canManageAdminFields:
+        access.capabilities.includes('workspace.update') || access.capabilities.includes('tax.manage'),
+    };
   }
 
   @RequireWorkspace('quotes.review')
@@ -305,6 +310,55 @@ export class QuotationsController {
       reviewId,
       body,
       access.capabilities.includes('conversations.view_all'),
+      {
+        canManageAdminFields:
+          access.capabilities.includes('workspace.update') || access.capabilities.includes('tax.manage'),
+      },
+    );
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Get('reviews/:reviewId/revisions')
+  getReviewRevisions(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('reviewId', { schema: uuid }) reviewId: string,
+    @Query({ schema: z.object({ audience: audienceSchema }) }) query: { audience: Projection },
+  ) {
+    return this.quotations.getRevisionHistory(
+      access.workspaceId,
+      reviewId,
+      resolveAudience(access, query.audience),
+      actorScopeFromAccess(user.userId, access),
+    );
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Post('reviews/:reviewId/undo')
+  @HttpCode(200)
+  undoReviewRevision(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('reviewId', { schema: uuid }) reviewId: string,
+    @Body({
+      schema: z.object({
+        expectedRevision: z.number().int().min(1),
+        audience: audienceSchema,
+      }),
+    })
+    body: { expectedRevision: number; audience: Projection },
+  ) {
+    return this.quotations.undoLastRevision(
+      access.workspaceId,
+      user.userId,
+      resolveAudience(access, body.audience),
+      reviewId,
+      body.expectedRevision,
+      access.capabilities.includes('conversations.view_all'),
+      {
+        canManageAdminFields:
+          access.capabilities.includes('workspace.update') || access.capabilities.includes('tax.manage'),
+      },
     );
   }
 
@@ -496,6 +550,87 @@ export class QuotationsController {
   }
 
   @RequireWorkspace('quotes.review')
+  @Get('drafts/:draftId/pdf-layout')
+  inspectDraftPdfLayout(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('draftId', { schema: uuid }) draftId: string,
+    @Query({ schema: z.object({ audience: audienceSchema }) }) query: { audience: Projection },
+  ) {
+    return this.quotations.inspectDraftPdfLayout(
+      access.workspaceId,
+      user.userId,
+      draftId,
+      resolveAudience(access, query.audience),
+      actorScopeFromAccess(user.userId, access),
+    );
+  }
+
+  @RequireWorkspace('quotes.review')
+  @Post('drafts/:draftId/direct-pdf-edit')
+  @HttpCode(200)
+  directEditDraftPdf(
+    @CurrentUser() user: AuthContext,
+    @CurrentWorkspace() access: WorkspaceAccess,
+    @Param('draftId', { schema: uuid }) draftId: string,
+    @Body({
+      schema: z.object({
+        audience: audienceSchema,
+        instruction: z.string().trim().min(2).max(2000).optional(),
+        edits: z
+          .array(
+            z.object({
+              mode: z.enum(['relative_to_label', 'table_cell', 'exact_text', 'bbox']).optional(),
+              page: z.number().int().min(1).max(100).optional(),
+              anchorLabel: z.string().trim().max(200).optional(),
+              direction: z.enum(['right', 'below', 'auto']).optional(),
+              rowAnchor: z.string().trim().max(200).optional(),
+              columnHeader: z.string().trim().max(120).optional(),
+              matchText: z.string().trim().max(300).optional(),
+              bbox: z.tuple([z.number(), z.number(), z.number(), z.number()]).optional(),
+              replacementText: z.string().trim().max(500),
+              fontSize: z.number().min(5).max(72).optional(),
+              colorHex: z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional(),
+              align: z.enum(['left', 'center', 'right']).optional(),
+            }),
+          )
+          .max(40)
+          .optional(),
+      }),
+    })
+    body: {
+      audience: Projection;
+      instruction?: string;
+      edits?: Array<{
+        mode?: 'relative_to_label' | 'table_cell' | 'exact_text' | 'bbox';
+        page?: number;
+        anchorLabel?: string;
+        direction?: 'right' | 'below' | 'auto';
+        rowAnchor?: string;
+        columnHeader?: string;
+        matchText?: string;
+        bbox?: [number, number, number, number];
+        replacementText: string;
+        fontSize?: number;
+        colorHex?: string;
+        align?: 'left' | 'center' | 'right';
+      }>;
+    },
+  ) {
+    return this.quotations.directEditDraftPdf(
+      access.workspaceId,
+      user.userId,
+      draftId,
+      resolveAudience(access, body.audience),
+      {
+        instruction: body.instruction,
+        edits: body.edits,
+      },
+      actorScopeFromAccess(user.userId, access),
+    );
+  }
+
+  @RequireWorkspace('quotes.review')
   @Post('reviews/:reviewId/command')
   @HttpCode(200)
   applyCommand(
@@ -511,6 +646,10 @@ export class QuotationsController {
       reviewId,
       body,
       access.capabilities.includes('conversations.view_all'),
+      {
+        canManageAdminFields:
+          access.capabilities.includes('workspace.update') || access.capabilities.includes('tax.manage'),
+      },
     );
   }
 
